@@ -59,8 +59,8 @@ class ChannelInputBackend implements InputBackend {
   }
 
   @override
-  Future<void> arm(Set<String> sides) =>
-      _ch.invokeMethod('arm', {'sides': sides.toList()});
+  Future<void> arm(Map<String, List<double>> edges) =>
+      _ch.invokeMethod('arm', {'edges': edges});
 
   @override
   Future<void> stopRemote(String side, double pos) =>
@@ -69,6 +69,39 @@ class ChannelInputBackend implements InputBackend {
   @override
   Future<void> warpEdge(String side, double pos) =>
       _ch.invokeMethod('warpEdge', {'side': side, 'pos': pos});
+
+  @override
+  Future<List<double>?> virtualScreen() async {
+    final r = await _ch.invokeListMethod<Object?>('virtualScreen');
+    return r == null ? null : [for (final v in r) (v! as num).toDouble()];
+  }
+
+  @override
+  Future<bool> setVirtual({
+    required bool enable,
+    double w = 0,
+    double h = 0,
+    String name = '',
+    String? monitor,
+  }) async =>
+      await _ch.invokeMethod<bool>('setVirtual', {
+        'enable': enable,
+        'w': w,
+        'h': h,
+        'name': name,
+        'monitor': monitor,
+      }) ??
+      false;
+
+  @override
+  Future<List<Map<String, dynamic>>> monitors() async {
+    try {
+      final r = await _ch.invokeListMethod<Object?>('monitors') ?? [];
+      return [for (final m in r) Map<String, dynamic>.from(m! as Map)];
+    } on MissingPluginException {
+      return [];
+    }
+  }
 
   @override
   Future<void> move(double dx, double dy) =>

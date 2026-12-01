@@ -6,6 +6,7 @@
 #include <flutter/method_channel.h>
 #include <windows.h>
 
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -39,8 +40,11 @@ class InputController {
   void EnterRemote();
   void StopRemote(const std::string& side, double pos);
 
-  std::vector<RECT> Monitors() const;
+  std::vector<RECT> Monitors() const;  // real ones (not the stand-in)
   RECT Desktop() const;
+  bool IsVirtual(HMONITOR mon) const;
+  bool VirtualRect(RECT* out) const;
+  POINT ClampToMonitors(POINT p) const;
   bool OnScreen(POINT p) const;
   double ScaleAt(POINT p) const;
   double Fraction(POINT p, const std::string& side) const;
@@ -57,7 +61,10 @@ class InputController {
   HWND window_;
   HHOOK mouse_hook_ = nullptr;
   HHOOK keyboard_hook_ = nullptr;
-  std::set<std::string> armed_;
+  std::map<std::string, std::pair<double, double>> armed_;
+  // Device name (\\.\DISPLAYn) of the monitor standing in for the other
+  // computer, e.g. from a virtual display driver. Empty = none.
+  std::string virtual_device_;
   bool remote_ = false;
   bool cursor_hidden_ = false;
   POINT park_{0, 0};

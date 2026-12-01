@@ -8,8 +8,9 @@ import 'package:omnidrop/core/kvm.dart';
 import 'package:omnidrop/core/secure_link.dart';
 
 class FakeBackend implements InputBackend {
-  FakeBackend(this.name);
+  FakeBackend(this.name, this.size);
   final String name;
+  final List<double> size;
   final calls = <String>[];
   final _ev = StreamController<Map<String, dynamic>>.broadcast();
   void fire(Map<String, dynamic> e) => _ev.add(e);
@@ -20,17 +21,36 @@ class FakeBackend implements InputBackend {
   Future<bool> start() async => true;
   @override
   Future<List<List<double>>> screens() async => [
-    [0, 0, 1920, 1080],
+    [0, 0, ...size],
   ];
   @override
-  Future<void> arm(Set<String> sides) async =>
-      calls.add('arm ${sides.join(',')}');
+  Future<void> arm(Map<String, List<double>> edges) async => calls.add(
+    'arm ${edges.entries.map((e) => '${e.key} ${e.value.map((v) => v.toStringAsFixed(2)).join('-')}').join(',')}',
+  );
   @override
   Future<void> stopRemote(String side, double pos) async =>
       calls.add('stopRemote $side ${pos.toStringAsFixed(2)}');
   @override
   Future<void> warpEdge(String side, double pos) async =>
       calls.add('warpEdge $side ${pos.toStringAsFixed(2)}');
+  List<double>? virtual;
+  @override
+  Future<List<double>?> virtualScreen() async => virtual;
+  @override
+  Future<bool> setVirtual({
+    required bool enable,
+    double w = 0,
+    double h = 0,
+    String name = '',
+    String? monitor,
+  }) async {
+    calls.add('setVirtual $enable ${w.round()}x${h.round()}');
+    virtual = enable ? [size[0], 0, w, h] : null; // macOS puts it to the right
+    return true;
+  }
+
+  @override
+  Future<List<Map<String, dynamic>>> monitors() async => [];
   @override
   Future<void> move(double dx, double dy) async => calls.add('move $dx $dy');
   @override
@@ -56,7 +76,8 @@ Future<void> until(bool Function() f, String what) async {
 }
 
 Future<void> main() async {
-  final ma = FakeBackend('mac'), mb = FakeBackend('win');
+  final ma = FakeBackend('mac', [1512, 982]); // MacBook
+  final mb = FakeBackend('win', [1920, 1080]); // PC
   String? codeA, codeB;
   String? clipB;
   late KvmService a, b;
@@ -105,14 +126,14 @@ Future<void> main() async {
     'PC:n vet att Macen är till vänster',
   );
   await until(
-    () => mb.calls.contains('arm left'),
+    () => mb.calls.contains('arm left 0.05-0.95'),
     'PC:n bevakar sin vänsterkant',
   );
 
   // 2. Mac cursor goes off the right edge → PC cursor appears at its left.
   ma.fire({'t': 'edge', 'side': 'right', 'pos': 0.4, 'src': 'local'});
   await until(
-    () => mb.calls.contains('warpEdge left 0.40'),
+    () => mb.calls.contains('warpEdge left 0.41'),
     'pekaren dyker upp på PC:ns vänsterkant',
   );
   check(
@@ -148,7 +169,7 @@ Future<void> main() async {
   mb.calls.clear();
   mb.fire({'t': 'edge', 'side': 'left', 'pos': 0.7, 'src': 'inject'});
   await until(
-    () => ma.calls.contains('stopRemote right 0.70'),
+    () => ma.calls.contains('stopRemote right 0.72'),
     'tillbaka på Macens högerkant, samma höjd',
   );
   check(
@@ -160,7 +181,7 @@ Future<void> main() async {
   // 5. The other way round: PC mouse into the Mac, Ctrl+C → ⌘C.
   mb.fire({'t': 'edge', 'side': 'left', 'pos': 0.2, 'src': 'local'});
   await until(
-    () => ma.calls.contains('warpEdge right 0.20'),
+    () => ma.calls.contains('warpEdge right 0.17'),
     'PC → Mac fungerar',
   );
   mb.fire({'t': 'key', 'code': 0x1D, 'd': true}); // Ctrl
@@ -174,7 +195,57 @@ Future<void> main() async {
     'nödutgång släpper hållna tangenter',
   );
 
-  // 7. An unpaired / wrong-key device is rejected.
+  // 7. Custom placement: PC moved down so it only touches the lower half
+  // of the Mac's right edge. The PC must get the mirror image.
+  await a.setLayout('right', 0.5, 1.0);
+  await until(
+    () => ma.calls.contains('arm right 0.50-1.00'),
+    'Macen bevakar bara nedre halvan av kanten',
+  );
+  await until(
+    () => b.pairs['aaa']!.start == -1.0 && b.pairs['aaa']!.end == 1.0,
+    'PC:n får spegelvänd placering',
+  );
+  ma.fire({'t': 'edge', 'side': 'right', 'pos': 0.75, 'src': 'local'});
+  await until(
+    () => mb.calls.contains('warpEdge left 0.50'),
+    '3/4 ner på Macen blir mitten på PC:n',
+  );
+  mb.fire({'t': 'edge', 'side': 'left', 'pos': 0.0, 'src': 'inject'});
+  await until(
+    () => ma.calls.contains('stopRemote right 0.50'),
+    'PC:ns överkant leder tillbaka till Macens mitt',
+  );
+
+  // 8. Virtual display: the Mac creates a stand-in the size of the PC, the
+  // user drags it in System Settings, and both computers follow.
+  await a.setVirtualMode(true);
+  await until(
+    () => ma.calls.contains('setVirtual true 1920x1080'),
+    'Macen skapar en virtuell skärm i PC:ns storlek',
+  );
+  ma.virtual = [
+    -1920,
+    982 - 1080,
+    1920,
+    1080,
+  ]; // dragged to the left, bottom-aligned
+  ma.fire({'t': 'screens'});
+  await until(
+    () => a.activePair!.side == 'left' && b.pairs['aaa']!.side == 'right',
+    'flytt i Systeminställningar syns på båda datorerna',
+  );
+  check(
+    (a.activePair!.end - 1).abs() < 0.001,
+    'nederkanterna i linje (${a.activePair!.start.toStringAsFixed(3)}–${a.activePair!.end.toStringAsFixed(3)})',
+  );
+  await a.setVirtualMode(false);
+  await until(
+    () => ma.calls.contains('setVirtual false 0x0'),
+    'virtuell skärm tas bort när den stängs av',
+  );
+
+  // 9. An unpaired / wrong-key device is rejected.
   Object? err;
   try {
     await SecureLink.connect(
@@ -193,13 +264,14 @@ Future<void> main() async {
   check(err != null, 'okänd enhet nekas ($err)');
   check(b.activePeer == 'aaa' && b.connected, 'den riktiga länken lever kvar');
 
-  // 8. Disconnect while controlling: cursor must come back.
-  mb.fire({'t': 'edge', 'side': 'left', 'pos': 0.5, 'src': 'local'});
+  // 10. Disconnect while controlling: cursor must come back.
+  final pcSide = b.pairs['aaa']!.side; // moved by step 8
+  mb.fire({'t': 'edge', 'side': pcSide, 'pos': 0.5, 'src': 'local'});
   await until(() => b.role == KvmRole.controlling, 'PC styr igen');
   mb.calls.clear();
   await a.stop();
   await until(
-    () => mb.calls.any((c) => c.startsWith('stopRemote left')),
+    () => mb.calls.any((c) => c.startsWith('stopRemote $pcSide')),
     'tappad anslutning ger tillbaka pekaren',
   );
 

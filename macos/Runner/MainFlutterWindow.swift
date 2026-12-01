@@ -56,7 +56,11 @@ final class InputController {
 
   private let channel: FlutterMethodChannel
   private var tap: CFMachPort?
-  private var armed = Set<String>()
+  private var armed: [String: (Double, Double)] = [:]
+
+  // Stand-in display for the other computer (System Settings → Displays).
+  private var virtualDisplay: CGVirtualDisplay?
+  private var virtualID: CGDirectDisplayID?
   private var remote = false
   private var cursorHidden = false
   private var escTimes: [TimeInterval] = []
@@ -93,8 +97,27 @@ final class InputController {
         result(self.start())
       case "screens":
         result(self.displays().map { [$0.minX, $0.minY, $0.width, $0.height] })
+      case "monitors":
+        result([])
+      case "virtualScreen":
+        if let id = self.virtualID {
+          let r = CGDisplayBounds(id)
+          result([r.minX, r.minY, r.width, r.height])
+        } else {
+          result(nil)
+        }
+      case "setVirtual":
+        result(
+          self.setVirtual(
+            enable: a["enable"] as? Bool ?? false,
+            w: Int(a["w"] as? Double ?? 0), h: Int(a["h"] as? Double ?? 0),
+            name: a["name"] as? String ?? "OmniDrop"))
       case "arm":
-        self.armed = Set(a["sides"] as? [String] ?? [])
+        var edges: [String: (Double, Double)] = [:]
+        for (side, r) in a["edges"] as? [String: [Double]] ?? [:] where r.count == 2 {
+          edges[side] = (r[0], r[1])
+        }
+        self.armed = edges
         result(nil)
       case "stopRemote":
         self.stopRemote(side: a["side"] as? String ?? "right", pos: a["pos"] as? Double ?? 0.5)
@@ -175,6 +198,18 @@ final class InputController {
     let dy = event.getDoubleValueField(.mouseEventDeltaY)
 
     if !remote {
+      // The cursor never stays on the stand-in display: entering it means
+      // crossing to the other computer, otherwise it is pushed back.
+      if isMove, let vid = virtualID, CGDisplayBounds(vid).contains(event.location) {
+        let back = clampToScreens(event.location)
+        if let (side, pos) = edgePush(at: back, dx: dx, dy: dy) {
+          enterRemote()
+          emit(["t": "edge", "side": side, "pos": pos, "src": "local"])
+        } else {
+          CGWarpMouseCursorPosition(back)
+        }
+        return nil
+      }
       if isMove, !armed.isEmpty, let (side, pos) = edgePush(at: event.location, dx: dx, dy: dy) {
         enterRemote()
         emit(["t": "edge", "side": side, "pos": pos, "src": "local"])
@@ -243,7 +278,7 @@ final class InputController {
     escTimes = escTimes.filter { now - $0 < 1.0 } + [now]
     guard escTimes.count >= 3 else { return false }
     escTimes = []
-    stopRemote(side: armed.first ?? "right", pos: 0.5)
+    stopRemote(side: armed.keys.first ?? "right", pos: 0.5)
     emit(["t": "exit"])
     return true
   }
@@ -276,7 +311,37 @@ final class InputController {
     var ids = [CGDirectDisplayID](repeating: 0, count: 16)
     var n: UInt32 = 0
     CGGetActiveDisplayList(16, &ids, &n)
-    return ids.prefix(Int(n)).map { CGDisplayBounds($0) }
+    return ids.prefix(Int(n)).filter { $0 != virtualID }.map { CGDisplayBounds($0) }
+  }
+
+  // MARK: - Virtual display
+
+  private func setVirtual(enable: Bool, w: Int, h: Int, name: String) -> Bool {
+    virtualDisplay = nil  // releasing it removes the display
+    virtualID = nil
+    guard enable, w > 0, h > 0 else {
+      emit(["t": "screens"])
+      return true
+    }
+    let desc = CGVirtualDisplayDescriptor()
+    desc.queue = DispatchQueue.main
+    desc.name = name
+    desc.maxPixelsWide = UInt32(w)
+    desc.maxPixelsHigh = UInt32(h)
+    // ~96 dpi so macOS draws it at a sensible size in Settings.
+    desc.sizeInMillimeters = CGSize(width: Double(w) * 0.2646, height: Double(h) * 0.2646)
+    desc.vendorID = 0x4F44
+    desc.productID = 0x4D44
+    desc.serialNum = 1
+    desc.terminationHandler = { _, _ in }
+    let display = CGVirtualDisplay(descriptor: desc)
+    let settings = CGVirtualDisplaySettings()
+    settings.hiDPI = 0
+    settings.modes = [CGVirtualDisplayMode(width: UInt32(w), height: UInt32(h), refreshRate: 30)]
+    guard let d = display, d.apply(settings) else { return false }
+    virtualDisplay = d
+    virtualID = d.displayID
+    return true
   }
 
   private func desktop() -> CGRect {
@@ -298,7 +363,7 @@ final class InputController {
 
   /// If the cursor is pressed against an outer edge on an armed side.
   private func edgePush(at p: CGPoint, dx: Double, dy: Double) -> (String, Double)? {
-    for side in armed {
+    for (side, range) in armed {
       let probe: CGPoint
       let pushing: Bool
       switch side {
@@ -315,8 +380,10 @@ final class InputController {
         probe = CGPoint(x: p.x, y: p.y + 2)
         pushing = dy > 0
       }
-      if pushing && !onScreen(probe) {
-        return (side, fraction(p, side: side))
+      let f = fraction(p, side: side)
+      // Only where the other computer's screens actually touch ours.
+      if pushing && !onScreen(probe) && f >= range.0 && f <= range.1 {
+        return (side, f)
       }
     }
     return nil

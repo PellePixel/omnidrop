@@ -67,6 +67,56 @@ void RestoreSystemCursors() {
   SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
 }
 
+std::string Utf8(const wchar_t* w) {
+  int len = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+  if (len <= 1) return std::string();
+  std::string s(len, '\0');
+  WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), len, nullptr, nullptr);
+  s.resize(len - 1);  // drop the terminator
+  return s;
+}
+
+std::string DeviceOf(HMONITOR mon) {
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof(mi);
+  if (!GetMonitorInfoW(mon, &mi)) return std::string();
+  return Utf8(mi.szDevice);
+}
+
+// Graphics adapter name for a display device, e.g. "Virtual Display Driver".
+std::string AdapterOf(const std::wstring& device) {
+  DISPLAY_DEVICEW dd{};
+  dd.cb = sizeof(dd);
+  for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); i++) {
+    if (device == dd.DeviceName) return Utf8(dd.DeviceString);
+    dd.cb = sizeof(dd);
+  }
+  return std::string();
+}
+
+struct MonitorEntry {
+  HMONITOR handle;
+  RECT rect;
+  std::wstring device;
+  bool primary;
+};
+
+BOOL CALLBACK CollectAll(HMONITOR mon, HDC, LPRECT, LPARAM data) {
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof(mi);
+  if (GetMonitorInfoW(mon, &mi)) {
+    reinterpret_cast<std::vector<MonitorEntry>*>(data)->push_back(
+        {mon, mi.rcMonitor, mi.szDevice, (mi.dwFlags & MONITORINFOF_PRIMARY) != 0});
+  }
+  return TRUE;
+}
+
+std::vector<MonitorEntry> AllMonitors() {
+  std::vector<MonitorEntry> out;
+  EnumDisplayMonitors(nullptr, nullptr, CollectAll, reinterpret_cast<LPARAM>(&out));
+  return out;
+}
+
 double Dist(double v, double lo, double hi) {
   return v < lo ? lo - v : (v > hi ? v - hi : 0);
 }
@@ -110,22 +160,64 @@ void InputController::HandleCall(
     result->Success(EncodableValue(Start()));
   } else if (name == "screens") {
     EncodableList list;
+    // Logical sizes (pixels / scaling) so a 4K screen at 200% compares
+    // fairly with a Mac's points.
     for (const RECT& r : Monitors()) {
+      POINT c{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
+      const double s = ScaleAt(c);
       list.push_back(EncodableValue(EncodableList{
-          EncodableValue(static_cast<double>(r.left)),
-          EncodableValue(static_cast<double>(r.top)),
-          EncodableValue(static_cast<double>(r.right - r.left)),
-          EncodableValue(static_cast<double>(r.bottom - r.top))}));
+          EncodableValue(r.left / s), EncodableValue(r.top / s),
+          EncodableValue((r.right - r.left) / s),
+          EncodableValue((r.bottom - r.top) / s)}));
     }
     result->Success(EncodableValue(list));
+  } else if (name == "monitors") {
+    EncodableList list;
+    for (const auto& m : AllMonitors()) {
+      POINT c{(m.rect.left + m.rect.right) / 2, (m.rect.top + m.rect.bottom) / 2};
+      const double s = ScaleAt(c);
+      list.push_back(EncodableValue(EncodableMap{
+          {EncodableValue("device"), EncodableValue(Utf8(m.device.c_str()))},
+          {EncodableValue("adapter"), EncodableValue(AdapterOf(m.device))},
+          {EncodableValue("primary"), EncodableValue(m.primary)},
+          {EncodableValue("w"), EncodableValue((m.rect.right - m.rect.left) / s)},
+          {EncodableValue("h"), EncodableValue((m.rect.bottom - m.rect.top) / s)},
+      }));
+    }
+    result->Success(EncodableValue(list));
+  } else if (name == "virtualScreen") {
+    RECT r;
+    if (VirtualRect(&r)) {
+      POINT c{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
+      const double s = ScaleAt(c);
+      result->Success(EncodableValue(EncodableList{
+          EncodableValue(r.left / s), EncodableValue(r.top / s),
+          EncodableValue((r.right - r.left) / s),
+          EncodableValue((r.bottom - r.top) / s)}));
+    } else {
+      result->Success();
+    }
+  } else if (name == "setVirtual") {
+    virtual_device_ =
+        GetBool(a, "enable", false) ? GetString(a, "monitor", "") : std::string();
+    result->Success(EncodableValue(true));
+    OnDisplayChange();
   } else if (name == "arm") {
     armed_.clear();
     if (a) {
-      auto it = a->find(EncodableValue("sides"));
+      auto it = a->find(EncodableValue("edges"));
       if (it != a->end()) {
-        if (auto l = std::get_if<EncodableList>(&it->second)) {
-          for (const auto& v : *l) {
-            if (auto s = std::get_if<std::string>(&v)) armed_.insert(*s);
+        if (auto m = std::get_if<EncodableMap>(&it->second)) {
+          for (const auto& [k, v] : *m) {
+            const auto* side = std::get_if<std::string>(&k);
+            const auto* range = std::get_if<EncodableList>(&v);
+            if (!side || !range || range->size() != 2) continue;
+            auto num = [](const EncodableValue& x) {
+              if (auto d = std::get_if<double>(&x)) return *d;
+              if (auto i = std::get_if<int32_t>(&x)) return double(*i);
+              return 0.0;
+            };
+            armed_[*side] = {num((*range)[0]), num((*range)[1])};
           }
         }
       }
@@ -213,6 +305,31 @@ void InputController::OnDisplayChange() {
 
 LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,
                                             LPARAM lparam) {
+  // The cursor never stays on the stand-in monitor: entering it means
+  // crossing to the other computer, otherwise it is held back.
+  if (code == HC_ACTION && g_instance && !g_instance->remote_ &&
+      wparam == WM_MOUSEMOVE && !g_instance->virtual_device_.empty()) {
+    const auto* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lparam);
+    RECT vr;
+    if (!(m->flags & LLMHF_INJECTED) && g_instance->VirtualRect(&vr) &&
+        PtInRect(&vr, m->pt)) {
+      POINT cur;
+      GetCursorPos(&cur);
+      const POINT back = g_instance->ClampToMonitors(m->pt);
+      std::string side;
+      double pos;
+      if (g_instance->EdgePush(back, m->pt.x - cur.x, m->pt.y - cur.y, &side,
+                               &pos)) {
+        g_instance->EnterRemote();
+        g_instance->Emit(
+            EncodableMap{{EncodableValue("t"), EncodableValue("edge")},
+                         {EncodableValue("side"), EncodableValue(side)},
+                         {EncodableValue("pos"), EncodableValue(pos)},
+                         {EncodableValue("src"), EncodableValue("local")}});
+      }
+      return 1;
+    }
+  }
   if (code == HC_ACTION && g_instance && g_instance->remote_) {
     const auto* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lparam);
     if (!(m->flags & LLMHF_INJECTED)) {
@@ -302,7 +419,7 @@ bool InputController::CheckEscapeHatch() {
   esc_times_.push_back(now);
   if (esc_times_.size() < 3) return false;
   esc_times_.clear();
-  StopRemote(armed_.empty() ? "right" : *armed_.begin(), 0.5);
+  StopRemote(armed_.empty() ? "right" : armed_.begin()->first, 0.5);
   Emit(EncodableMap{{EncodableValue("t"), EncodableValue("exit")}});
   return true;
 }
@@ -336,32 +453,63 @@ void InputController::StopRemote(const std::string& side, double pos) {
 
 // --------------------------------------------------------------- geometry
 
-static BOOL CALLBACK CollectMonitor(HMONITOR mon, HDC, LPRECT, LPARAM data) {
-  MONITORINFO mi{sizeof(mi)};
-  if (GetMonitorInfoW(mon, &mi)) {
-    reinterpret_cast<std::vector<RECT>*>(data)->push_back(mi.rcMonitor);
-  }
-  return TRUE;
-}
-
 std::vector<RECT> InputController::Monitors() const {
   std::vector<RECT> out;
-  EnumDisplayMonitors(nullptr, nullptr, CollectMonitor,
-                      reinterpret_cast<LPARAM>(&out));
+  for (const auto& m : AllMonitors()) {
+    if (virtual_device_.empty() || Utf8(m.device.c_str()) != virtual_device_) {
+      out.push_back(m.rect);
+    }
+  }
   return out;
 }
 
 RECT InputController::Desktop() const {
-  RECT r;
-  r.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-  r.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-  r.right = r.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
-  r.bottom = r.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
-  return r;
+  RECT u{0, 0, 0, 0};
+  bool first = true;
+  for (const RECT& r : Monitors()) {
+    if (first) {
+      u = r;
+      first = false;
+    } else {
+      UnionRect(&u, &u, &r);
+    }
+  }
+  return u;
+}
+
+bool InputController::IsVirtual(HMONITOR mon) const {
+  return !virtual_device_.empty() && DeviceOf(mon) == virtual_device_;
+}
+
+bool InputController::VirtualRect(RECT* out) const {
+  if (virtual_device_.empty()) return false;
+  for (const auto& m : AllMonitors()) {
+    if (Utf8(m.device.c_str()) == virtual_device_) {
+      *out = m.rect;
+      return true;
+    }
+  }
+  return false;
+}
+
+POINT InputController::ClampToMonitors(POINT p) const {
+  POINT best = p;
+  double best_d = std::numeric_limits<double>::max();
+  for (const RECT& r : Monitors()) {
+    POINT c{std::clamp(p.x, r.left, r.right - 1),
+            std::clamp(p.y, r.top, r.bottom - 1)};
+    const double d = std::hypot(double(c.x - p.x), double(c.y - p.y));
+    if (d < best_d) {
+      best_d = d;
+      best = c;
+    }
+  }
+  return best;
 }
 
 bool InputController::OnScreen(POINT p) const {
-  return MonitorFromPoint(p, MONITOR_DEFAULTTONULL) != nullptr;
+  HMONITOR mon = MonitorFromPoint(p, MONITOR_DEFAULTTONULL);
+  return mon != nullptr && !IsVirtual(mon);
 }
 
 double InputController::ScaleAt(POINT p) const {
@@ -381,7 +529,7 @@ double InputController::Fraction(POINT p, const std::string& side) const {
 
 bool InputController::EdgePush(POINT p, double dx, double dy, std::string* side,
                                double* pos) const {
-  for (const std::string& s : armed_) {
+  for (const auto& [s, range] : armed_) {
     POINT probe = p;
     bool pushing = false;
     if (s == "right") {
@@ -397,9 +545,11 @@ bool InputController::EdgePush(POINT p, double dx, double dy, std::string* side,
       probe.y += 2;
       pushing = dy > 0;
     }
-    if (pushing && !OnScreen(probe)) {
+    const double f = Fraction(p, s);
+    // Only where the other computer's screens actually touch ours.
+    if (pushing && !OnScreen(probe) && f >= range.first && f <= range.second) {
       *side = s;
-      *pos = Fraction(p, s);
+      *pos = f;
       return true;
     }
   }
@@ -454,11 +604,7 @@ void InputController::InjectMove(double dx, double dy) {
   move_rest_y_ -= iy;
   POINT p{cur.x + ix, cur.y + iy};
   if (!OnScreen(p)) {
-    HMONITOR mon = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO mi{sizeof(mi)};
-    GetMonitorInfoW(mon, &mi);
-    p.x = std::clamp(p.x, mi.rcMonitor.left, mi.rcMonitor.right - 1);
-    p.y = std::clamp(p.y, mi.rcMonitor.top, mi.rcMonitor.bottom - 1);
+    p = ClampToMonitors(p);
     std::string side;
     double pos;
     if (EdgePush(p, dx, dy, &side, &pos)) {
@@ -468,7 +614,12 @@ void InputController::InjectMove(double dx, double dy) {
                         {EncodableValue("src"), EncodableValue("inject")}});
     }
   }
-  RECT u = Desktop();
+  // Absolute coordinates are relative to the whole virtual desktop.
+  RECT u;
+  u.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+  u.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+  u.right = u.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+  u.bottom = u.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
   INPUT in{};
   in.type = INPUT_MOUSE;
   in.mi.dx = MulDiv(p.x - u.left, 65535, std::max<LONG>(u.right - u.left - 1, 1));

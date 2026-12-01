@@ -21,14 +21,33 @@ abstract class InputBackend {
   /// Each screen as [x, y, w, h] in desktop coordinates.
   Future<List<List<double>>> screens();
 
-  /// Sides where pushing the cursor past the edge should leave this computer.
-  Future<void> arm(Set<String> sides);
+  /// Edges where pushing the cursor out should leave this computer:
+  /// side → [from, to] as fractions along that edge (where the other
+  /// computer's screens touch ours).
+  Future<void> arm(Map<String, List<double>> edges);
 
   /// Leave "controlling" mode: show the cursor just inside [side] at [pos].
   Future<void> stopRemote(String side, double pos);
 
   /// Being controlled: place the cursor just inside [side] at [pos].
   Future<void> warpEdge(String side, double pos);
+
+  /// The stand-in display for the other computer, if any ([x, y, w, h]).
+  Future<List<double>?> virtualScreen();
+
+  /// macOS: create/remove a virtual display of [w]×[h] points.
+  /// Windows: use [monitor] (from a virtual display driver) as stand-in.
+  Future<bool> setVirtual({
+    required bool enable,
+    double w = 0,
+    double h = 0,
+    String name = '',
+    String? monitor,
+  });
+
+  /// Windows: monitors that could be the stand-in
+  /// ({device, adapter, x, y, w, h, primary}).
+  Future<List<Map<String, dynamic>>> monitors();
 
   Future<void> move(double dx, double dy);
   Future<void> button(int b, bool down);
@@ -50,6 +69,9 @@ class PairInfo {
     required this.os,
     required this.key,
     this.side = 'right',
+    this.start = 0,
+    this.end = 1,
+    this.spanSet = false,
   });
 
   factory PairInfo.fromJson(Map<String, dynamic> j) => PairInfo(
@@ -58,6 +80,9 @@ class PairInfo {
     os: j['os'] as String? ?? '',
     key: base64Decode(j['key'] as String),
     side: j['side'] as String? ?? 'right',
+    start: (j['start'] as num?)?.toDouble() ?? 0,
+    end: (j['end'] as num?)?.toDouble() ?? 1,
+    spanSet: j['spanSet'] as bool? ?? false,
   );
 
   final String id;
@@ -68,16 +93,67 @@ class PairInfo {
   /// Where this peer's screens sit relative to ours.
   String side;
 
+  /// The peer's edge expressed in fractions of OUR edge on [side]: e.g.
+  /// 0.25..0.75 means it is half as tall as us and centred. Values may go
+  /// outside 0..1 when the peer is bigger.
+  double start;
+  double end;
+
+  /// False until the user (or the peer) placed it; then sizes decide.
+  bool spanSet;
+
+  /// Converts a fraction along the PEER's edge to one along ours.
+  double fromPeer(double f) => (start + f * (end - start)).clamp(0.0, 1.0);
+
   Map<String, dynamic> toJson() => {
     'id': id,
     'name': name,
     'os': os,
     'key': base64Encode(key),
     'side': side,
+    'start': start,
+    'end': end,
+    'spanSet': spanSet,
   };
 }
 
 enum KvmRole { idle, controlling, controlled }
+
+/// Side and span of a stand-in display [v] next to the [real] screens, i.e.
+/// where the user put the other computer in the OS display settings.
+(String, double, double)? layoutFromVirtual(
+  List<List<double>> real,
+  List<double> v,
+) {
+  if (real.isEmpty || v.length < 4) return null;
+  var l = double.infinity, t = double.infinity;
+  var r = double.negativeInfinity, b = double.negativeInfinity;
+  for (final s in real) {
+    l = s[0] < l ? s[0] : l;
+    t = s[1] < t ? s[1] : t;
+    r = s[0] + s[2] > r ? s[0] + s[2] : r;
+    b = s[1] + s[3] > b ? s[1] + s[3] : b;
+  }
+  final vl = v[0], vt = v[1], vr = v[0] + v[2], vb = v[1] + v[3];
+  String side;
+  if (vl >= r - 1) {
+    side = 'right';
+  } else if (vr <= l + 1) {
+    side = 'left';
+  } else if (vt >= b - 1) {
+    side = 'bottom';
+  } else if (vb <= t + 1) {
+    side = 'top';
+  } else {
+    final dx = (vl + vr) / 2 - (l + r) / 2, dy = (vt + vb) / 2 - (t + b) / 2;
+    side = dx.abs() / (r - l) > dy.abs() / (b - t)
+        ? (dx > 0 ? 'right' : 'left')
+        : (dy > 0 ? 'bottom' : 'top');
+  }
+  return side == 'left' || side == 'right'
+      ? (side, (vt - t) / (b - t), (vb - t) / (b - t))
+      : (side, (vl - l) / (r - l), (vr - l) / (r - l));
+}
 
 class KvmService {
   KvmService({
@@ -121,6 +197,14 @@ class KvmService {
   List<List<double>> myScreens = [];
   List<List<double>> peerScreens = [];
 
+  /// Place the other computer via a stand-in display in OS settings.
+  bool virtualMode = false;
+
+  /// Windows: device name (\\.\DISPLAYn) of the virtual display driver's monitor.
+  String? virtualMonitor;
+  List<double>? virtualRect;
+  String? _virtualApplied;
+
   final _changes = StreamController<void>.broadcast();
   Stream<void> get changes => _changes.stream;
   void _notify() => _changes.add(null);
@@ -160,7 +244,7 @@ class KvmService {
     if (nativeReady) return;
     try {
       nativeReady = await backend.start();
-      if (nativeReady) myScreens = await backend.screens();
+      if (nativeReady) await _applyVirtual(force: true);
     } on Object {
       nativeReady = false;
     }
@@ -234,7 +318,7 @@ class KvmService {
     activePeer = peerId;
     persist();
     await _adopt(link);
-    await link.send({'t': 'layout', 'side': side});
+    await _sendLayout();
   }
 
   void setActive(String? peerId) {
@@ -243,6 +327,72 @@ class KvmService {
       _dropLink();
     }
     persist();
+    unawaited(_applyVirtual());
+    _notify();
+  }
+
+  Future<void> setVirtualMode(bool on, {String? monitor}) async {
+    virtualMode = on;
+    virtualMonitor = monitor ?? virtualMonitor;
+    persist();
+    await _applyVirtual();
+    _notify();
+  }
+
+  /// Creates/removes the stand-in display to match the current settings.
+  Future<void> _applyVirtual({bool force = false}) async {
+    if (!nativeReady) return;
+    final p = activePair;
+    var key = 'off';
+    var w = 0.0, h = 0.0;
+    if (virtualMode && p != null) {
+      if (myOs == 'windows') {
+        key = 'mon:$virtualMonitor';
+      } else if (peerScreens.isNotEmpty) {
+        w = _span(peerScreens, false);
+        h = _span(peerScreens, true);
+        key = '${w.round()}x${h.round()}:${p.name}';
+      } else {
+        key = _virtualApplied ?? 'off'; // wait for the peer's screen sizes
+      }
+    }
+    if (force || key != _virtualApplied) {
+      _virtualApplied = key;
+      try {
+        await backend.setVirtual(
+          enable: key != 'off',
+          w: w,
+          h: h,
+          name: p == null ? 'OmniDrop' : 'OmniDrop – ${p.name}',
+          monitor: virtualMonitor,
+        );
+      } on Object {
+        // unsupported here
+      }
+    }
+    await _refreshScreens();
+  }
+
+  /// Re-reads our screens; in virtual mode the OS arrangement is the layout.
+  Future<void> _refreshScreens() async {
+    if (!nativeReady) return;
+    myScreens = await backend.screens();
+    virtualRect = virtualMode ? await backend.virtualScreen() : null;
+    final p = activePair;
+    final v = virtualRect;
+    if (p != null && v != null) {
+      final l = layoutFromVirtual(myScreens, v);
+      if (l != null &&
+          (l.$1 != p.side ||
+              (l.$2 - p.start).abs() > 0.002 ||
+              (l.$3 - p.end).abs() > 0.002 ||
+              !p.spanSet)) {
+        await setLayout(l.$1, l.$2, l.$3);
+        return;
+      }
+    }
+    _defaultSpan();
+    await _arm();
     _notify();
   }
 
@@ -251,18 +401,62 @@ class KvmService {
     if (activePeer == peerId) activePeer = null;
     if (_link?.peerId == peerId) _dropLink();
     persist();
+    unawaited(_applyVirtual());
     _notify();
   }
 
-  /// Moves the peer to another side of our screens (synced to the peer).
-  Future<void> setSide(String side) async {
+  /// Places the peer's screens on [side] of ours, covering [start]..[end]
+  /// of our edge (synced to the peer, which stores the mirror image).
+  Future<void> setLayout(String side, double start, double end) async {
     final p = activePair;
-    if (p == null) return;
-    p.side = side;
+    if (p == null || end - start < 0.01) return;
+    p
+      ..side = side
+      ..start = start
+      ..end = end
+      ..spanSet = true;
     persist();
     await _arm();
-    await _link?.send({'t': 'layout', 'side': side});
+    await _sendLayout();
     _notify();
+  }
+
+  Future<void> _sendLayout() async {
+    final p = activePair;
+    if (p == null) return;
+    await _link?.send({
+      't': 'layout',
+      'side': p.side,
+      'start': p.start,
+      'end': p.end,
+      'set': p.spanSet,
+    });
+  }
+
+  static double _span(List<List<double>> screens, bool vertical) {
+    if (screens.isEmpty) return 0;
+    var lo = double.infinity, hi = double.negativeInfinity;
+    for (final s in screens) {
+      final a = vertical ? s[1] : s[0];
+      final b = a + (vertical ? s[3] : s[2]);
+      if (a < lo) lo = a;
+      if (b > hi) hi = b;
+    }
+    return hi - lo;
+  }
+
+  /// Until placed by hand, size the peer by real screen sizes, centred.
+  void _defaultSpan() {
+    final p = activePair;
+    if (p == null || p.spanSet) return;
+    final vertical = p.side == 'left' || p.side == 'right';
+    final mine = _span(myScreens, vertical),
+        theirs = _span(peerScreens, vertical);
+    if (mine <= 0 || theirs <= 0) return;
+    final r = theirs / mine;
+    p
+      ..start = (1 - r) / 2
+      ..end = (1 + r) / 2;
   }
 
   // -------------------------------------------------------------- linking
@@ -316,13 +510,20 @@ class KvmService {
     unawaited(_readLoop(link));
     if (myScreens.isEmpty && nativeReady) myScreens = await backend.screens();
     await link.send({'t': 'screens', 'screens': myScreens});
+    if (pairs[link.peerId]?.spanSet ?? false) await _sendLayout();
     await _arm();
   }
 
   Future<void> _arm() async {
     final p = activePair;
     if (!nativeReady) return;
-    await backend.arm(_link != null && p != null ? {p.side} : {});
+    if (_link == null || p == null) {
+      await backend.arm({});
+      return;
+    }
+    await backend.arm({
+      p.side: [p.start.clamp(0.0, 1.0), p.end.clamp(0.0, 1.0)],
+    });
   }
 
   void _dropLink() {
@@ -430,7 +631,7 @@ class KvmService {
           _notify();
         }
       case 'screens':
-        myScreens = await backend.screens();
+        await _refreshScreens();
         await link?.send({'t': 'screens', 'screens': myScreens});
         _notify();
     }
@@ -448,7 +649,10 @@ class KvmService {
           await backend.stopRemote(p.side, 0.5);
         }
         role = KvmRole.controlled;
-        await backend.warpEdge(p.side, (m['pos'] as num).toDouble());
+        await backend.warpEdge(
+          p.side,
+          p.fromPeer((m['pos'] as num).toDouble()),
+        );
         _notify();
       case 'move':
         if (role == KvmRole.controlled) {
@@ -482,7 +686,10 @@ class KvmService {
       case 'leave':
         if (role == KvmRole.controlling && p != null) {
           role = KvmRole.idle;
-          await backend.stopRemote(p.side, (m['pos'] as num).toDouble());
+          await backend.stopRemote(
+            p.side,
+            p.fromPeer((m['pos'] as num).toDouble()),
+          );
           _notify();
         }
       case 'abort':
@@ -500,10 +707,23 @@ class KvmService {
           for (final s in m['screens'] as List)
             [for (final v in s as List) (v as num).toDouble()],
         ];
+        _defaultSpan();
+        await _applyVirtual();
         _notify();
       case 'layout':
         if (p != null) {
-          p.side = oppositeSide(m['side'] as String);
+          // The peer sent where WE are on ITS side; store the mirror image.
+          final s0 = (m['start'] as num?)?.toDouble() ?? 0;
+          final e0 = (m['end'] as num?)?.toDouble() ?? 1;
+          final len = e0 - s0;
+          if (len <= 0) return;
+          p
+            ..side = oppositeSide(m['side'] as String)
+            ..start = -s0 / len
+            ..end = (1 - s0) / len
+            ..spanSet = m['set'] as bool? ?? true;
+          // Not placed by hand yet: derive from real screen sizes instead.
+          _defaultSpan();
           persist();
           await _arm();
           _notify();

@@ -111,6 +111,8 @@ class AppState {
         k.pairs[info.id] = info;
       }
       k.activePeer = j['active'] as String?;
+      k.virtualMode = j['virtual'] as bool? ?? false;
+      k.virtualMonitor = j['virtualMonitor'] as String?;
     } on Object {
       // first run
     }
@@ -129,6 +131,8 @@ class AppState {
       _kvmFile.writeAsString(
         jsonEncode({
           'active': k.activePeer,
+          'virtual': k.virtualMode,
+          'virtualMonitor': k.virtualMonitor,
           'pairs': [for (final p in k.pairs.values) p.toJson()],
         }),
       ),

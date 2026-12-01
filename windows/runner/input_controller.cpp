@@ -174,6 +174,27 @@ void InputController::HandleCall(
           EncodableValue((r.bottom - r.top) / s)}));
     }
     result->Success(EncodableValue(list));
+  } else if (name == "debug") {
+    EncodableMap armed;
+    for (const auto& [side, range] : armed_) {
+      armed[EncodableValue(side)] = EncodableValue(EncodableList{
+          EncodableValue(range.first), EncodableValue(range.second)});
+    }
+    POINT cur;
+    GetCursorPos(&cur);
+    result->Success(EncodableValue(EncodableMap{
+        {EncodableValue("hooks"), EncodableValue(mouse_hook_ != nullptr &&
+                                                 keyboard_hook_ != nullptr)},
+        {EncodableValue("armed"), EncodableValue(armed)},
+        {EncodableValue("remote"), EncodableValue(remote_)},
+        {EncodableValue("virtualDevice"), EncodableValue(virtual_device_)},
+        {EncodableValue("vddInstalled"), EncodableValue(vdd::IsInstalled())},
+        {EncodableValue("cursor"),
+         EncodableValue(EncodableList{EncodableValue(static_cast<double>(cur.x)),
+                                      EncodableValue(static_cast<double>(cur.y))})},
+    }));
+  } else if (name == "placeVirtual") {
+    result->Success();  // Windows arranges its monitors itself for now.
   } else if (name == "vddInstalled") {
     result->Success(EncodableValue(vdd::IsInstalled()));
   } else if (name == "vddInstall" || name == "vddUninstall") {

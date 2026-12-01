@@ -21,6 +21,14 @@ class FakeBackend implements InputBackend {
   @override
   Future<bool> start() async => ok;
   @override
+  Future<Map<String, dynamic>> debug() async => {};
+  @override
+  Future<void> placeVirtual(double x, double y) async {
+    calls.add('placeVirtual ${x.round()},${y.round()}');
+    if (virtual != null) virtual = [x, y, virtual![2], virtual![3]];
+  }
+
+  @override
   Future<List<List<double>>> screens() async => [
     [0, 0, ...size],
   ];
@@ -225,6 +233,13 @@ Future<void> main() async {
     () => ma.calls.contains('setVirtual true 1920x1080'),
     'Macen skapar en virtuell skärm i PC:ns storlek',
   );
+  // Step 7 put the PC at the lower half of the Mac's right edge: the new
+  // virtual display must be moved there instead of macOS' default spot.
+  await until(
+    () => ma.calls.contains('placeVirtual 1512,491'),
+    'virtuella skärmen placeras där PC:n redan står',
+  );
+  check(a.activePair!.side == 'right', 'befintlig placering behålls');
   ma.virtual = [
     -1920,
     982 - 1080,

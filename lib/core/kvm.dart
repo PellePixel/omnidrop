@@ -49,6 +49,12 @@ abstract class InputBackend {
   /// ({device, adapter, x, y, w, h, primary}).
   Future<List<Map<String, dynamic>>> monitors();
 
+  /// Moves the stand-in display so its top-left is at [x], [y].
+  Future<void> placeVirtual(double x, double y) async {}
+
+  /// Native state for diagnostics.
+  Future<Map<String, dynamic>> debug() async => {};
+
   Future<void> move(double dx, double dy);
   Future<void> button(int b, bool down);
   Future<void> wheel(double dx, double dy);
@@ -198,6 +204,51 @@ class KvmService {
   /// without the Accessibility permission cannot). We never hand over the
   /// mouse to a computer that can't move it.
   bool peerReady = false;
+
+  /// Recent decisions, newest last (shown in diagnostics).
+  final log = <String>[];
+  void _log(String m) {
+    final t = DateTime.now().toIso8601String().substring(11, 19);
+    log.add('$t $m');
+    if (log.length > 40) log.removeAt(0);
+  }
+
+  /// Everything needed to see why the mouse does or doesn't cross.
+  Future<Map<String, dynamic>> diagnostics() async {
+    Map<String, dynamic> native = {};
+    try {
+      native = await backend.debug();
+    } on Object catch (e) {
+      native = {'error': '$e'};
+    }
+    final p = activePair;
+    return {
+      'time': DateTime.now().toIso8601String(),
+      'os': myOs,
+      'nativeReady': nativeReady,
+      'connected': connected,
+      'peerReady': peerReady,
+      'role': role.name,
+      'status': status,
+      'activePeer': activePeer,
+      'pair': p == null
+          ? null
+          : {
+              'name': p.name,
+              'os': p.os,
+              'side': p.side,
+              'start': p.start,
+              'end': p.end,
+            },
+      'myScreens': myScreens,
+      'peerScreens': peerScreens,
+      'virtualMode': virtualMode,
+      'virtualRect': virtualRect,
+      'native': native,
+      'log': log,
+    };
+  }
+
   String? status;
   List<List<double>> myScreens = [];
   List<List<double>> peerScreens = [];
@@ -209,6 +260,49 @@ class KvmService {
   String? virtualMonitor;
   List<double>? virtualRect;
   String? _virtualApplied;
+
+  /// Where the stand-in display was last seen/placed; a different position
+  /// means the user moved it in the OS settings.
+  List<double>? _lastVirtualRect;
+
+  static bool _sameRect(List<double>? a, List<double>? b) {
+    if (a == null || b == null || a.length < 4 || b.length < 4) return false;
+    for (var i = 0; i < 4; i++) {
+      if ((a[i] - b[i]).abs() > 0.5) return false;
+    }
+    return true;
+  }
+
+  /// Puts the stand-in display where the current layout says the peer is.
+  Future<void> _placeVirtualFromLayout() async {
+    final p = activePair, v = virtualRect;
+    if (p == null || v == null || myScreens.isEmpty) return;
+    var l = double.infinity, t = double.infinity;
+    var r = double.negativeInfinity, b = double.negativeInfinity;
+    for (final s in myScreens) {
+      l = s[0] < l ? s[0] : l;
+      t = s[1] < t ? s[1] : t;
+      r = s[0] + s[2] > r ? s[0] + s[2] : r;
+      b = s[1] + s[3] > b ? s[1] + s[3] : b;
+    }
+    final w = v[2], h = v[3];
+    final (x, y) = switch (p.side) {
+      'right' => (r, t + p.start * (b - t)),
+      'left' => (l - w, t + p.start * (b - t)),
+      'top' => (l + p.start * (r - l), t - h),
+      _ => (l + p.start * (r - l), b),
+    };
+    final want = [x.roundToDouble(), y.roundToDouble(), w, h];
+    if (_sameRect(want, v)) {
+      _lastVirtualRect = v;
+      return;
+    }
+    _lastVirtualRect = want; // so the resulting screen event isn't a "move"
+    _log('placerar virtuell skärm vid ${want[0]},${want[1]}');
+    await backend.placeVirtual(want[0], want[1]);
+    virtualRect = await backend.virtualScreen();
+    _lastVirtualRect = virtualRect ?? want;
+  }
 
   final _changes = StreamController<void>.broadcast();
   Stream<void> get changes => _changes.stream;
@@ -391,15 +485,22 @@ class KvmService {
     virtualRect = virtualMode ? await backend.virtualScreen() : null;
     final p = activePair;
     final v = virtualRect;
+    if (v == null) _lastVirtualRect = null;
     if (p != null && v != null) {
-      final l = layoutFromVirtual(myScreens, v);
-      if (l != null &&
-          (l.$1 != p.side ||
-              (l.$2 - p.start).abs() > 0.002 ||
-              (l.$3 - p.end).abs() > 0.002 ||
-              !p.spanSet)) {
-        await setLayout(l.$1, l.$2, l.$3);
-        return;
+      if (_lastVirtualRect == null && p.spanSet) {
+        // Just created: put it where the computers are already arranged.
+        await _placeVirtualFromLayout();
+      } else if (!_sameRect(v, _lastVirtualRect)) {
+        // The user moved it in the display settings: that is the layout now.
+        _lastVirtualRect = v;
+        final l = layoutFromVirtual(myScreens, v);
+        if (l != null) {
+          _log(
+            'virtuell skärm flyttad → ${l.$1} ${l.$2.toStringAsFixed(2)}–${l.$3.toStringAsFixed(2)}',
+          );
+          await setLayout(l.$1, l.$2, l.$3);
+          return;
+        }
       }
     }
     _defaultSpan();
@@ -540,9 +641,11 @@ class KvmService {
       await backend.arm({});
       return;
     }
-    await backend.arm({
+    final edges = {
       p.side: [p.start.clamp(0.0, 1.0), p.end.clamp(0.0, 1.0)],
-    });
+    };
+    _log('bevakar kant: $edges');
+    await backend.arm(edges);
   }
 
   void _dropLink() {
@@ -609,6 +712,10 @@ class KvmService {
           return;
         }
         // Local cursor left our screens (native already captures input).
+        _log(
+          'kant $side ${pos.toStringAsFixed(2)} (lokal) – ansluten=${link != null} '
+          'redo=$peerReady sida=${p?.side} roll=${role.name}',
+        );
         if (link == null ||
             p == null ||
             side != p.side ||
@@ -664,6 +771,7 @@ class KvmService {
     final p = activePair;
     switch (m['t']) {
       case 'enter':
+        _log('motparten för över musen hit (${m['pos']})');
         if (p == null) return;
         if (role == KvmRole.controlling) {
           // Both pushed at once: let the incoming side win.
@@ -721,6 +829,7 @@ class KvmService {
         }
       case 'ready':
         peerReady = m['ok'] == true;
+        _log('motparten kan ta emot musen: $peerReady');
         if (!peerReady && role == KvmRole.controlling && p != null) {
           role = KvmRole.idle;
           await backend.stopRemote(p.side, 0.5);
@@ -754,6 +863,10 @@ class KvmService {
           // Not placed by hand yet: derive from real screen sizes instead.
           _defaultSpan();
           persist();
+          _log(
+            'placering från ${p.name}: ${p.side} ${p.start.toStringAsFixed(2)}–${p.end.toStringAsFixed(2)}',
+          );
+          await _placeVirtualFromLayout();
           await _arm();
           _notify();
         }

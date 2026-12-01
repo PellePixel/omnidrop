@@ -97,6 +97,21 @@ class ChannelInputBackend implements InputBackend {
   }
 
   @override
+  Future<void> placeVirtual(double x, double y) async {
+    try {
+      await _ch.invokeMethod('placeVirtual', {'x': x, 'y': y});
+    } on Object {
+      // not supported on this platform
+    }
+  }
+
+  @override
+  Future<Map<String, dynamic>> debug() async {
+    final r = await _ch.invokeMethod<Object?>('debug');
+    return r is Map ? Map<String, dynamic>.from(r) : {};
+  }
+
+  @override
   Future<List<double>?> virtualScreen() async {
     final r = await _ch.invokeListMethod<Object?>('virtualScreen');
     return r == null ? null : [for (final v in r) (v! as num).toDouble()];

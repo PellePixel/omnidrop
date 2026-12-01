@@ -30,6 +30,22 @@ class AppState {
 
   /// Shared mouse/keyboard (macOS and Windows only).
   KvmService? kvm;
+  KvmService? _kvm; // set before start so early saves aren't lost
+
+  Future<void> _writes = Future.value();
+
+  /// Saves one at a time, via a temp file + rename, so two quick saves can
+  /// never interleave into a corrupt file.
+  Future<void> _writeAtomic(File f, String content) {
+    final next = _writes.then((_) async {
+      final tmp = File('${f.path}.tmp');
+      await tmp.writeAsString(content, flush: true);
+      await tmp.rename(f.path);
+    });
+    _writes = next.catchError((Object _) {});
+    return next;
+  }
+
   ChannelInputBackend? input;
   late File _kvmFile;
 
@@ -116,19 +132,34 @@ class AppState {
     } on Object {
       // first run
     }
+    _kvm = k;
     try {
       await k.start();
       kvm = k;
+      // Diagnostics for troubleshooting: kvm-status.json next to settings.
+      final status = File('${_kvmFile.parent.path}/kvm-status.json');
+      Timer.periodic(const Duration(seconds: 2), (_) async {
+        try {
+          final d = await k.diagnostics();
+          await status.writeAsString(
+            const JsonEncoder.withIndent('  ').convert(d),
+          );
+        } on Object {
+          // ignore
+        }
+      });
     } on Object {
       kvm = null; // port taken (second instance)
+      _kvm = null;
     }
   }
 
   void _saveKvm() {
-    final k = kvm;
+    final k = _kvm;
     if (k == null) return;
     unawaited(
-      _kvmFile.writeAsString(
+      _writeAtomic(
+        _kvmFile,
         jsonEncode({
           'active': k.activePeer,
           'virtual': k.virtualMode,
@@ -140,7 +171,8 @@ class AppState {
   }
 
   Future<void> save() async {
-    await _settingsFile.writeAsString(
+    await _writeAtomic(
+      _settingsFile,
       jsonEncode({
         'id': id,
         'name': name,

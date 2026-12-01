@@ -99,6 +99,27 @@ final class InputController {
         result(self.displays().map { [$0.minX, $0.minY, $0.width, $0.height] })
       case "monitors":
         result([])
+      case "placeVirtual":
+        if let id = self.virtualID {
+          var cfg: CGDisplayConfigRef?
+          CGBeginDisplayConfiguration(&cfg)
+          CGConfigureDisplayOrigin(
+            cfg, id, Int32((a["x"] as? Double ?? 0).rounded()),
+            Int32((a["y"] as? Double ?? 0).rounded()))
+          CGCompleteDisplayConfiguration(cfg, .permanently)
+        }
+        result(nil)
+      case "debug":
+        result([
+          "trusted": AXIsProcessTrusted(),
+          "tapInstalled": self.tap != nil,
+          "tapEnabled": self.tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false,
+          "armed": self.armed.mapValues { [$0.0, $0.1] },
+          "remote": self.remote,
+          "virtualID": Int(self.virtualID ?? 0),
+          "displays": self.displays().map { [$0.minX, $0.minY, $0.width, $0.height] },
+          "cursor": { let p = CGEvent(source: nil)?.location ?? .zero; return [p.x, p.y] }(),
+        ])
       case "virtualScreen":
         if let id = self.virtualID {
           let r = CGDisplayBounds(id)

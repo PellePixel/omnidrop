@@ -1,0 +1,147 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:path_provider/path_provider.dart';
+
+import 'core/discovery.dart';
+import 'core/transfer.dart';
+import 'core/wire.dart';
+
+/// Wires settings, discovery and the transfer node together for the UI.
+class AppState {
+  late String id;
+  late String name;
+  late String downloadDir;
+  bool autoAccept = false;
+  List<String> addresses = [];
+
+  late Node node;
+  late Discovery discovery;
+  late File _settingsFile;
+
+  /// Set by the UI to show an accept dialog.
+  Future<bool> Function(IncomingOffer)? askUser;
+
+  Future<void> init() async {
+    final support = await getApplicationSupportDirectory();
+    await support.create(recursive: true);
+    _settingsFile = File('${support.path}/settings.json');
+    Map<String, dynamic> s = {};
+    if (await _settingsFile.exists()) {
+      try {
+        s = jsonDecode(await _settingsFile.readAsString())
+            as Map<String, dynamic>;
+      } on Object {
+        s = {};
+      }
+    }
+    final rnd = Random.secure();
+    id = s['id'] as String? ??
+        List.generate(16, (_) => rnd.nextInt(16).toRadixString(16)).join();
+    name = s['name'] as String? ?? _defaultName(id);
+    autoAccept = s['autoAccept'] as bool? ?? false;
+    downloadDir = s['downloadDir'] as String? ?? await _defaultDownloadDir();
+    await Directory(downloadDir).create(recursive: true);
+    await save();
+
+    node = Node(
+      id: id,
+      name: name,
+      downloadDir: downloadDir,
+      onOffer: (o) async {
+        if (autoAccept) return true;
+        return await askUser?.call(o) ?? false;
+      },
+    );
+    try {
+      await node.start();
+    } on SocketException {
+      // Port taken (e.g. second instance): use any free port.
+      node.port = 0;
+      await node.start();
+    }
+    discovery = Discovery(id: id, name: name, tcpPort: node.port);
+    await discovery.start();
+    addresses = await localAddresses();
+    Timer.periodic(const Duration(seconds: 10), (_) async {
+      addresses = await localAddresses();
+    });
+  }
+
+  Future<void> save() async {
+    await _settingsFile.writeAsString(jsonEncode({
+      'id': id,
+      'name': name,
+      'autoAccept': autoAccept,
+      'downloadDir': downloadDir,
+    }));
+  }
+
+  Future<void> rename(String n) async {
+    name = n.trim().isEmpty ? name : n.trim();
+    node.name = name;
+    discovery.name = name;
+    await save();
+  }
+
+  Future<void> setDownloadDir(String d) async {
+    downloadDir = d;
+    node.downloadDir = d;
+    await Directory(d).create(recursive: true);
+    await save();
+  }
+
+  /// Parses "1.2.3.4", "1.2.3.4:5000", "[::1]:5000" or a hostname.
+  Future<(InternetAddress, int)> resolve(String input) async {
+    var host = input.trim();
+    var port = kTcpPort;
+    final v6 = RegExp(r'^\[(.+)\]:(\d+)$').firstMatch(host);
+    if (v6 != null) {
+      host = v6.group(1)!;
+      port = int.parse(v6.group(2)!);
+    } else if (':'.allMatches(host).length == 1) {
+      final i = host.lastIndexOf(':');
+      port = int.parse(host.substring(i + 1));
+      host = host.substring(0, i);
+    }
+    final addr = InternetAddress.tryParse(host) ??
+        (await InternetAddress.lookup(host)).first;
+    return (addr, port);
+  }
+
+  static String _defaultName(String id) {
+    final tag = id.substring(0, 4).toUpperCase();
+    if (Platform.isAndroid) return 'Android $tag';
+    if (Platform.isIOS) return 'iPhone/iPad $tag';
+    final h = Platform.localHostname.replaceAll(RegExp(r'\.local$'), '');
+    return h.isEmpty || h == 'localhost' ? '${Platform.operatingSystem} $tag' : h;
+  }
+
+  static Future<String> _defaultDownloadDir() async {
+    if (Platform.isAndroid) {
+      return '/storage/emulated/0/Download/OmniDrop';
+    }
+    if (Platform.isIOS) {
+      // Visible in the Files app thanks to UIFileSharingEnabled.
+      return (await getApplicationDocumentsDirectory()).path;
+    }
+    final dl = await getDownloadsDirectory();
+    final home = Platform.environment['HOME'] ??
+        Platform.environment['USERPROFILE'] ??
+        '.';
+    return '${dl?.path ?? '$home/Downloads'}${Platform.pathSeparator}OmniDrop';
+  }
+}
+
+String fmtBytes(num b) {
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  var i = 0;
+  var v = b.toDouble();
+  while (v >= 1024 && i < u.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return '${v.toStringAsFixed(v < 10 && i > 0 ? 1 : 0)} ${u[i]}';
+}

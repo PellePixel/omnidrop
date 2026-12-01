@@ -1,0 +1,226 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'wire.dart';
+
+class Peer {
+  Peer({
+    required this.id,
+    required this.name,
+    required this.os,
+    required this.address,
+    required this.port,
+    this.manual = false,
+  }) : lastSeen = DateTime.now();
+
+  final String id;
+  String name;
+  String os;
+  InternetAddress address;
+  int port;
+  bool manual;
+  DateTime lastSeen;
+}
+
+/// Serverless LAN discovery.
+///
+/// Every device both broadcasts a probe and sweeps its /24 subnet with
+/// unicast probes. The unicast sweep makes discovery work even where
+/// broadcast/multicast is blocked (iOS without special entitlement,
+/// Android without multicast lock, guest Wi-Fi with client isolation off).
+class Discovery {
+  Discovery({
+    required this.id,
+    required this.name,
+    required this.tcpPort,
+    this.udpPort = kUdpPort,
+  });
+
+  final String id;
+  String name;
+  final int tcpPort;
+  final int udpPort;
+
+  final peers = <String, Peer>{};
+  final _changes = StreamController<void>.broadcast();
+  Stream<void> get changes => _changes.stream;
+
+  RawDatagramSocket? _sock;
+  Timer? _beat;
+  Timer? _sweepTimer;
+  int _tick = 0;
+
+  Map<String, dynamic> _me(String t) => {
+        't': t,
+        'app': 'omnidrop',
+        'v': kProtocolVersion,
+        'id': id,
+        'name': name,
+        'os': Platform.operatingSystem,
+        'port': tcpPort,
+      };
+
+  bool _stopped = false;
+
+  Future<void> _bind() async {
+    final s = await RawDatagramSocket.bind(
+      InternetAddress.anyIPv4,
+      udpPort,
+      reuseAddress: true,
+    );
+    s.broadcastEnabled = true;
+    s.listen(
+      (ev) {
+        if (ev != RawSocketEvent.read) return;
+        final dg = s.receive();
+        if (dg != null) _onDatagram(dg);
+      },
+      // Send errors (host down, no route…) arrive here during sweeps.
+      onError: (Object _) {},
+      cancelOnError: false,
+      onDone: () {
+        // Socket died (network change etc.) – rebind.
+        if (_sock == s) _sock = null;
+        if (!_stopped) {
+          Future<void>.delayed(const Duration(seconds: 1), () async {
+            if (!_stopped && _sock == null) {
+              try {
+                await _bind();
+              } on Object {
+                // Retry on next heartbeat.
+              }
+            }
+          });
+        }
+      },
+    );
+    _sock = s;
+  }
+
+  Future<void> start() async {
+    await _bind();
+    _beat = Timer.periodic(const Duration(seconds: 3), (_) async {
+      if (_sock == null && !_stopped) {
+        try {
+          await _bind();
+        } on Object {
+          return;
+        }
+      }
+      await _heartbeat();
+    });
+    _sweepTimer =
+        Timer.periodic(const Duration(seconds: 20), (_) => sweep());
+    unawaited(_heartbeat());
+    unawaited(sweep());
+  }
+
+  void _onDatagram(Datagram dg) {
+    Map<String, dynamic> m;
+    try {
+      m = jsonDecode(utf8.decode(dg.data)) as Map<String, dynamic>;
+    } on Object {
+      return;
+    }
+    if (m['app'] != 'omnidrop' || m['id'] == id) return;
+    final pid = m['id'] as String;
+    final p = peers[pid];
+    if (p == null) {
+      peers[pid] = Peer(
+        id: pid,
+        name: m['name'] as String? ?? 'Okänd',
+        os: m['os'] as String? ?? '',
+        address: dg.address,
+        port: m['port'] as int? ?? kTcpPort,
+      );
+    } else {
+      p
+        ..name = m['name'] as String? ?? p.name
+        ..os = m['os'] as String? ?? p.os
+        ..address = dg.address
+        ..port = m['port'] as int? ?? p.port
+        ..lastSeen = DateTime.now();
+    }
+    if (m['t'] == 'probe') _send(_me('here'), dg.address, dg.port);
+    _changes.add(null);
+  }
+
+  void _send(Map<String, dynamic> m, InternetAddress a, [int? port]) {
+    try {
+      _sock?.send(utf8.encode(jsonEncode(m)), a, port ?? kUdpPort);
+    } on Object {
+      // Unreachable networks etc. are expected while sweeping.
+    }
+  }
+
+  Future<void> _heartbeat() async {
+    _tick++;
+    final probe = _me('probe');
+    _send(probe, InternetAddress('255.255.255.255'));
+    for (final a in await localIPv4()) {
+      final o = a.rawAddress;
+      _send(probe, InternetAddress('${o[0]}.${o[1]}.${o[2]}.255'));
+    }
+    // Keep known peers alive with direct unicast (works without broadcast).
+    for (final p in peers.values) {
+      _send(probe, p.address);
+    }
+    final cutoff = DateTime.now().subtract(const Duration(seconds: 15));
+    final before = peers.length;
+    peers.removeWhere((_, p) => !p.manual && p.lastSeen.isBefore(cutoff));
+    if (peers.length != before || _tick == 1) _changes.add(null);
+  }
+
+  /// Unicast probe to every host on each local /24.
+  Future<void> sweep() async {
+    final probe = _me('probe');
+    for (final a in await localIPv4()) {
+      final o = a.rawAddress;
+      for (var i = 1; i < 255; i++) {
+        if (i == o[3]) continue;
+        _send(probe, InternetAddress('${o[0]}.${o[1]}.${o[2]}.$i'));
+        if (i % 32 == 0) {
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+        }
+      }
+    }
+  }
+
+  /// Probe a specific address (manual add).
+  void probe(InternetAddress a) => _send(_me('probe'), a);
+
+  void stop() {
+    _stopped = true;
+    _beat?.cancel();
+    _sweepTimer?.cancel();
+    _sock?.close();
+    _sock = null;
+  }
+}
+
+Future<List<InternetAddress>> localIPv4() async {
+  try {
+    final ifs = await NetworkInterface.list(type: InternetAddressType.IPv4);
+    return [
+      for (final i in ifs)
+        for (final a in i.addresses)
+          if (!a.isLoopback && !a.isLinkLocal) a,
+    ];
+  } on Object {
+    return [];
+  }
+}
+
+Future<List<String>> localAddresses() async {
+  try {
+    final ifs = await NetworkInterface.list();
+    return [
+      for (final i in ifs)
+        for (final a in i.addresses)
+          if (!a.isLoopback && !a.isLinkLocal) a.address,
+    ];
+  } on Object {
+    return [];
+  }
+}

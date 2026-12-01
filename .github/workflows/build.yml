@@ -19,6 +19,18 @@ jobs:
           channel: stable
           cache: true
       - run: flutter build windows --release
+      - name: Lägg med Virtual Display Driver (MIT, signerad av SignPath)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.7.23/VirtualDisplayDriver-x86.Driver.Only.zip"
+          Invoke-WebRequest $url -OutFile vdd.zip
+          $h = (Get-FileHash vdd.zip -Algorithm SHA256).Hash.ToLower()
+          if ($h -ne "e24210692b442b39af763536330ce78b423f19342b7a7792c26de3944e418b3a") { throw "Fel checksumma: $h" }
+          $dest = "build/windows/x64/runner/Release/vdd"
+          Expand-Archive vdd.zip -DestinationPath $dest -Force
+          Invoke-WebRequest "https://raw.githubusercontent.com/VirtualDrivers/Virtual-Display-Driver/25.7.23/LICENSE" -OutFile "$dest/LICENSE-VirtualDisplayDriver.txt"
+          Get-ChildItem -Recurse $dest | ForEach-Object { $_.FullName }
+          if (-not (Get-ChildItem -Recurse $dest -Filter MttVDD.inf)) { throw "MttVDD.inf saknas" }
       - uses: actions/upload-artifact@v5
         with:
           name: OmniDrop-Windows
@@ -68,6 +80,8 @@ jobs:
   macos:
     runs-on: macos-latest
     timeout-minutes: 30
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v5
       - uses: subosito/flutter-action@v2
@@ -82,14 +96,23 @@ jobs:
         with:
           name: OmniDrop-macOS
           path: OmniDrop-macOS.zip
+      # GitHub's Mac machines are often queued for a long time, so the release
+      # is published without waiting and the Mac zip is added when ready.
+      - name: Lägg till i releasen
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.0.${{ github.run_number }}"
+          for i in $(seq 1 60); do
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && break
+            sleep 30
+          done
+          gh release upload "$TAG" OmniDrop-macOS.zip --clobber --repo "$GITHUB_REPOSITORY"
 
   release:
-    needs: [windows, linux, android, macos]
-    # Publish even if GitHub had no free Mac runner; the Mac zip is then left out.
-    if: >-
-      !cancelled() && github.event_name == 'push' &&
-      needs.windows.result == 'success' && needs.linux.result == 'success' &&
-      needs.android.result == 'success'
+    needs: [windows, linux, android]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -97,13 +120,13 @@ jobs:
       - uses: actions/download-artifact@v5
         with:
           path: dl
+          pattern: OmniDrop-{Windows,Linux,Android}
       - name: Packa filer
         run: |
           mkdir out
           (cd dl/OmniDrop-Windows && zip -qr ../../out/OmniDrop-Windows.zip .)
           (cd dl/OmniDrop-Linux && tar -czf ../../out/OmniDrop-Linux.tar.gz .)
           cp dl/OmniDrop-Android/app-release.apk out/OmniDrop-Android.apk
-          if [ -f dl/OmniDrop-macOS/OmniDrop-macOS.zip ]; then cp dl/OmniDrop-macOS/OmniDrop-macOS.zip out/; fi
           ls -la out
       - name: Skapa release
         env:

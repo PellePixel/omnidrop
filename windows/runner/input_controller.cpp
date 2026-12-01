@@ -1,5 +1,7 @@
 #include "input_controller.h"
 
+#include "vdd_installer.h"
+
 #include <flutter/standard_method_codec.h>
 #include <shellscalingapi.h>
 
@@ -143,6 +145,7 @@ InputController::~InputController() {
   if (mouse_hook_) UnhookWindowsHookEx(mouse_hook_);
   if (keyboard_hook_) UnhookWindowsHookEx(keyboard_hook_);
   if (cursor_hidden_) RestoreSystemCursors();
+  if (vdd_process_) CloseHandle(vdd_process_);
   if (channel_) channel_->SetMethodCallHandler(nullptr);
   g_instance = nullptr;
 }
@@ -171,6 +174,36 @@ void InputController::HandleCall(
           EncodableValue((r.bottom - r.top) / s)}));
     }
     result->Success(EncodableValue(list));
+  } else if (name == "vddInstalled") {
+    result->Success(EncodableValue(vdd::IsInstalled()));
+  } else if (name == "vddInstall" || name == "vddUninstall") {
+    if (vdd_process_) {
+      result->Success(EncodableValue(false));  // already running
+      return;
+    }
+    std::wstring args = L"--uninstall-vdd";
+    if (name == "vddInstall") {
+      args = L"--install-vdd " + std::to_wstring(GetInt(a, "w", 0)) + L" " +
+             std::to_wstring(GetInt(a, "h", 0));
+    }
+    vdd_process_ = vdd::RunElevated(args);
+    result->Success(EncodableValue(vdd_process_ != nullptr));
+  } else if (name == "vddStatus") {
+    // null while running, otherwise the helper's exit code.
+    if (!vdd_process_) {
+      result->Success(EncodableValue(-1));
+      return;
+    }
+    DWORD code = STILL_ACTIVE;
+    GetExitCodeProcess(vdd_process_, &code);
+    if (code == STILL_ACTIVE) {
+      result->Success();
+      return;
+    }
+    CloseHandle(vdd_process_);
+    vdd_process_ = nullptr;
+    result->Success(EncodableValue(static_cast<int>(code)));
+    OnDisplayChange();
   } else if (name == "monitors") {
     EncodableList list;
     for (const auto& m : AllMonitors()) {

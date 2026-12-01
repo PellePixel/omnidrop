@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'app_state.dart';
 import 'core/discovery.dart';
 import 'core/kvm.dart';
+import 'input_backend.dart';
 
 /// "Mus & tangentbord": pair with another computer and arrange its screens.
 class KvmPage extends StatefulWidget {
@@ -242,7 +243,7 @@ class _KvmPageState extends State<KvmPage> {
             : kvm.setLayout,
       ),
       const SizedBox(height: 16),
-      _VirtualCard(kvm: kvm, peerName: pair.name),
+      _VirtualCard(kvm: kvm, input: widget.app.input, peerName: pair.name),
       const SizedBox(height: 16),
       Wrap(
         spacing: 8,
@@ -500,8 +501,13 @@ class _ArrangementState extends State<_Arrangement> {
 
 /// Lets the other computer show up as a real display in the OS settings.
 class _VirtualCard extends StatefulWidget {
-  const _VirtualCard({required this.kvm, required this.peerName});
+  const _VirtualCard({
+    required this.kvm,
+    required this.input,
+    required this.peerName,
+  });
   final KvmService kvm;
+  final ChannelInputBackend? input;
   final String peerName;
 
   @override
@@ -510,6 +516,8 @@ class _VirtualCard extends StatefulWidget {
 
 class _VirtualCardState extends State<_VirtualCard> {
   List<Map<String, dynamic>> _monitors = [];
+  bool _driverInstalled = false;
+  String? _installing; // progress text while the driver installs
 
   @override
   void initState() {
@@ -519,7 +527,65 @@ class _VirtualCardState extends State<_VirtualCard> {
 
   Future<void> _loadMonitors() async {
     final m = await widget.kvm.backend.monitors();
-    if (mounted) setState(() => _monitors = m);
+    final installed = await widget.input?.vddInstalled() ?? false;
+    if (mounted) {
+      setState(() {
+        _monitors = m;
+        _driverInstalled = installed;
+      });
+    }
+  }
+
+  /// One click: elevated install of the bundled driver, sized like the
+  /// other computer, then switch the feature on.
+  Future<void> _installDriver() async {
+    final input = widget.input;
+    if (input == null) return;
+    final peer = widget.kvm.peerScreens;
+    var w = 0.0, h = 0.0;
+    for (final s in peer) {
+      w = max(w, s[0] + s[2]);
+      h = max(h, s[1] + s[3]);
+    }
+    setState(() => _installing = 'Godkänn i Windows-rutorna som dyker upp…');
+    try {
+      if (!await input.vddInstall(w.round(), h.round())) {
+        setState(() => _installing = null);
+        return; // UAC declined
+      }
+      final code = await input.vddWait();
+      if (code == 1) {
+        _snack('Installationen misslyckades.');
+      } else {
+        setState(() => _installing = 'Startar den virtuella skärmen…');
+        String? mon;
+        for (var i = 0; i < 20 && mon == null; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 500));
+          await _loadMonitors();
+          mon = _suggested;
+        }
+        if (mon != null) await widget.kvm.setVirtualMode(true, monitor: mon);
+        if (code == 2) _snack('Klart! Starta om datorn om skärmen inte syns.');
+      }
+    } on Object catch (e) {
+      _snack('Installationen misslyckades: $e');
+    }
+    if (mounted) setState(() => _installing = null);
+  }
+
+  Future<void> _uninstallDriver() async {
+    final input = widget.input;
+    if (input == null) return;
+    await widget.kvm.setVirtualMode(false);
+    if (await input.vddUninstall()) {
+      await input.vddWait();
+    }
+    await _loadMonitors();
+  }
+
+  void _snack(String t) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t)));
   }
 
   /// A monitor that looks like it comes from a virtual display driver.
@@ -564,7 +630,9 @@ class _VirtualCardState extends State<_VirtualCard> {
                 mac
                     ? 'Skapar en virtuell skärm i samma storlek som '
                           '${widget.peerName}. Dra den på plats som en vanlig skärm.'
-                    : 'Kräver den kostnadsfria drivrutinen Virtual Display Driver.',
+                    : 'Windows får en virtuell skärm i samma storlek som '
+                          '${widget.peerName} som du placerar under '
+                          'Inställningar → System → Bildskärm.',
               ),
               value: on,
               onChanged: (v) async {
@@ -572,15 +640,7 @@ class _VirtualCardState extends State<_VirtualCard> {
                   await _loadMonitors();
                   final s = _suggested;
                   if (s == null) {
-                    if (!context.mounted) return;
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text(
-                          'Hittade ingen virtuell skärm. Installera drivrutinen '
-                          'först (länk nedan) och välj sedan skärmen i listan.',
-                        ),
-                      ),
-                    );
+                    await _installDriver();
                     return;
                   }
                   await kvm.setVirtualMode(true, monitor: s);
@@ -613,13 +673,32 @@ class _VirtualCardState extends State<_VirtualCard> {
                   ],
                   onChanged: (d) => kvm.setVirtualMode(true, monitor: d),
                 ),
-              TextButton.icon(
-                onPressed: () => _open(
-                  'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases',
+              if (_installing != null)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  child: Row(
+                    children: [
+                      const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(child: Text(_installing!)),
+                    ],
+                  ),
+                )
+              else if (!_driverInstalled)
+                FilledButton.icon(
+                  onPressed: _installDriver,
+                  icon: const Icon(Icons.add_to_queue),
+                  label: const Text('Installera virtuell skärm'),
+                )
+              else
+                TextButton(
+                  onPressed: _uninstallDriver,
+                  child: const Text('Avinstallera virtuell skärm'),
                 ),
-                icon: const Icon(Icons.download),
-                label: const Text('Hämta Virtual Display Driver'),
-              ),
             ],
             if (on) ...[
               const SizedBox(height: 4),

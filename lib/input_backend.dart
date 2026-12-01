@@ -70,6 +70,32 @@ class ChannelInputBackend implements InputBackend {
   Future<void> warpEdge(String side, double pos) =>
       _ch.invokeMethod('warpEdge', {'side': side, 'pos': pos});
 
+  // ---- Windows: bundled Virtual Display Driver ----
+
+  Future<bool> vddInstalled() async {
+    try {
+      return await _ch.invokeMethod<bool>('vddInstalled') ?? false;
+    } on Object {
+      return false;
+    }
+  }
+
+  /// Starts the elevated installer (UAC prompt). False if declined.
+  Future<bool> vddInstall(int w, int h) async =>
+      await _ch.invokeMethod<bool>('vddInstall', {'w': w, 'h': h}) ?? false;
+
+  Future<bool> vddUninstall() async =>
+      await _ch.invokeMethod<bool>('vddUninstall') ?? false;
+
+  /// Waits for the elevated helper: 0 ok, 1 failed, 2 restart needed.
+  Future<int> vddWait() async {
+    while (true) {
+      final r = await _ch.invokeMethod<int>('vddStatus');
+      if (r != null) return r;
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+    }
+  }
+
   @override
   Future<List<double>?> virtualScreen() async {
     final r = await _ch.invokeListMethod<Object?>('virtualScreen');

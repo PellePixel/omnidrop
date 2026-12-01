@@ -1,0 +1,192 @@
+#include "vdd_installer.h"
+
+// clang-format off
+#include <setupapi.h>
+#include <devguid.h>
+#include <newdev.h>
+#include <shellapi.h>
+// clang-format on
+
+#include <cwchar>
+#include <fstream>
+#include <sstream>
+#include <vector>
+
+namespace vdd {
+namespace {
+
+const wchar_t kHardwareId[] = L"Root\\MttVDD";
+const wchar_t kSettingsDir[] = L"C:\\VirtualDisplayDriver";
+
+std::wstring ExeDir() {
+  wchar_t path[MAX_PATH];
+  DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+  std::wstring p(path, n);
+  return p.substr(0, p.find_last_of(L"\\/"));
+}
+
+bool HasOurHardwareId(HDEVINFO set, SP_DEVINFO_DATA* d) {
+  wchar_t buf[2048];
+  DWORD type = 0, size = 0;
+  if (!SetupDiGetDeviceRegistryPropertyW(set, d, SPDRP_HARDWAREID, &type,
+                                         reinterpret_cast<BYTE*>(buf),
+                                         sizeof(buf) - 4, &size)) {
+    return false;
+  }
+  buf[size / sizeof(wchar_t)] = L'\0';
+  for (const wchar_t* p = buf; *p; p += wcslen(p) + 1) {
+    if (_wcsicmp(p, kHardwareId) == 0) return true;
+  }
+  return false;
+}
+
+// The driver reads its modes from C:\VirtualDisplayDriver\vdd_settings.xml.
+// One monitor; the other computer's size first, then common sizes.
+void WriteSettings(int width, int height) {
+  CreateDirectoryW(kSettingsDir, nullptr);
+  std::wstring path = std::wstring(kSettingsDir) + L"\\vdd_settings.xml";
+  std::vector<std::pair<int, int>> sizes;
+  if (width >= 640 && height >= 480) sizes.push_back({width, height});
+  for (auto s : std::vector<std::pair<int, int>>{{1280, 800},
+                                                 {1440, 900},
+                                                 {1512, 982},
+                                                 {1728, 1117},
+                                                 {1920, 1080},
+                                                 {2560, 1440}}) {
+    if (s.first != width || s.second != height) sizes.push_back(s);
+  }
+  std::ostringstream x;
+  x << "<?xml version='1.0' encoding='utf-8'?>\n"
+       "<vdd_settings>\n"
+       "  <monitors><count>1</count></monitors>\n"
+       "  <gpu><friendlyname>default</friendlyname></gpu>\n"
+       "  <global><g_refresh_rate>60</g_refresh_rate></global>\n"
+       "  <resolutions>\n";
+  for (const auto& s : sizes) {
+    x << "    <resolution><width>" << s.first << "</width><height>" << s.second
+      << "</height><refresh_rate>60</refresh_rate></resolution>\n";
+  }
+  x << "  </resolutions>\n</vdd_settings>\n";
+  std::ofstream f(path, std::ios::binary | std::ios::trunc);
+  f << x.str();
+}
+
+// Finds MttVDD.inf anywhere under [dir] (layout of the zip may vary).
+std::wstring FindInf(const std::wstring& dir, int depth = 0) {
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) return std::wstring();
+  std::wstring found;
+  do {
+    std::wstring name = fd.cFileName;
+    if (name == L"." || name == L"..") continue;
+    std::wstring full = dir + L"\\" + name;
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+      if (depth < 3) found = FindInf(full, depth + 1);
+    } else if (_wcsicmp(name.c_str(), L"MttVDD.inf") == 0) {
+      found = full;
+    }
+  } while (found.empty() && FindNextFileW(h, &fd));
+  FindClose(h);
+  return found;
+}
+
+int Install(int width, int height) {
+  const std::wstring inf = FindInf(ExeDir() + L"\\vdd");
+  if (inf.empty()) return kFailed;
+  WriteSettings(width, height);
+
+  if (!IsInstalled()) {
+    // A root-enumerated device node for the driver to attach to (what
+    // Device Manager's "Add legacy hardware" does).
+    HDEVINFO set = SetupDiCreateDeviceInfoList(&GUID_DEVCLASS_DISPLAY, nullptr);
+    if (set == INVALID_HANDLE_VALUE) return kFailed;
+    SP_DEVINFO_DATA d{};
+    d.cbSize = sizeof(d);
+    bool ok = SetupDiCreateDeviceInfoW(set, L"Display", &GUID_DEVCLASS_DISPLAY,
+                                       nullptr, nullptr, DICD_GENERATE_ID, &d);
+    // REG_MULTI_SZ: the literal's own terminator plus this one.
+    static const wchar_t ids[] = L"Root\\MttVDD\0";
+    ok = ok && SetupDiSetDeviceRegistryPropertyW(
+                   set, &d, SPDRP_HARDWAREID,
+                   reinterpret_cast<const BYTE*>(ids), sizeof(ids));
+    ok = ok && SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &d);
+    SetupDiDestroyDeviceInfoList(set);
+    if (!ok) return kFailed;
+  }
+
+  // Windows shows its own "install this device software?" prompt here,
+  // naming the publisher (SignPath Foundation).
+  BOOL reboot = FALSE;
+  if (!UpdateDriverForPlugAndPlayDevicesW(nullptr, kHardwareId, inf.c_str(),
+                                          INSTALLFLAG_FORCE, &reboot)) {
+    return kFailed;
+  }
+  return reboot ? kRebootNeeded : kOk;
+}
+
+int Uninstall() {
+  HDEVINFO set =
+      SetupDiGetClassDevsW(&GUID_DEVCLASS_DISPLAY, nullptr, nullptr, 0);
+  if (set == INVALID_HANDLE_VALUE) return kFailed;
+  SP_DEVINFO_DATA d{};
+  d.cbSize = sizeof(d);
+  BOOL any_reboot = FALSE;
+  for (DWORD i = 0; SetupDiEnumDeviceInfo(set, i, &d); i++) {
+    if (!HasOurHardwareId(set, &d)) continue;
+    BOOL reboot = FALSE;
+    DiUninstallDevice(nullptr, set, &d, 0, &reboot);
+    any_reboot = any_reboot || reboot;
+  }
+  SetupDiDestroyDeviceInfoList(set);
+  return any_reboot ? kRebootNeeded : kOk;
+}
+
+}  // namespace
+
+bool IsInstalled() {
+  HDEVINFO set =
+      SetupDiGetClassDevsW(&GUID_DEVCLASS_DISPLAY, nullptr, nullptr, 0);
+  if (set == INVALID_HANDLE_VALUE) return false;
+  SP_DEVINFO_DATA d{};
+  d.cbSize = sizeof(d);
+  bool found = false;
+  for (DWORD i = 0; !found && SetupDiEnumDeviceInfo(set, i, &d); i++) {
+    found = HasOurHardwareId(set, &d);
+  }
+  SetupDiDestroyDeviceInfoList(set);
+  return found;
+}
+
+int HandleCommandLine(const wchar_t* command_line) {
+  if (!command_line) return -1;
+  int argc = 0;
+  LPWSTR* argv = CommandLineToArgvW(command_line, &argc);
+  if (!argv) return -1;
+  int result = -1;
+  if (argc >= 1 && wcscmp(argv[0], L"--install-vdd") == 0) {
+    const int w = argc >= 2 ? _wtoi(argv[1]) : 0;
+    const int h = argc >= 3 ? _wtoi(argv[2]) : 0;
+    result = Install(w, h);
+  } else if (argc >= 1 && wcscmp(argv[0], L"--uninstall-vdd") == 0) {
+    result = Uninstall();
+  }
+  LocalFree(argv);
+  return result;
+}
+
+HANDLE RunElevated(const std::wstring& args) {
+  wchar_t exe[MAX_PATH];
+  GetModuleFileNameW(nullptr, exe, MAX_PATH);
+  SHELLEXECUTEINFOW sei{};
+  sei.cbSize = sizeof(sei);
+  sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+  sei.lpVerb = L"runas";
+  sei.lpFile = exe;
+  sei.lpParameters = args.c_str();
+  sei.nShow = SW_HIDE;
+  if (!ShellExecuteExW(&sei)) return nullptr;
+  return sei.hProcess;
+}
+
+}  // namespace vdd

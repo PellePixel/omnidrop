@@ -65,6 +65,7 @@ class InputController {
   // Device name (\\.\DISPLAYn) of the monitor standing in for the other
   // computer, e.g. from a virtual display driver. Empty = none.
   std::string virtual_device_;
+  HANDLE vdd_process_ = nullptr;  // elevated driver install in progress
   bool remote_ = false;
   bool cursor_hidden_ = false;
   POINT park_{0, 0};

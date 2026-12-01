@@ -145,7 +145,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _sendMenu(InternetAddress addr, int port, String name) async {
-    if (!isDesktop) return _sendTo(addr, port, name);
+    if (!isDesktop) return _sendGuarded(addr, port, name);
     final choice = await showModalBottomSheet<String>(
       context: context,
       builder: (c) => SafeArea(
@@ -162,7 +162,16 @@ class _HomePageState extends State<HomePage> {
       ),
     );
     if (choice != null) {
-      await _sendTo(addr, port, name, folder: choice == 'folder');
+      await _sendGuarded(addr, port, name, folder: choice == 'folder');
+    }
+  }
+
+  Future<void> _sendGuarded(InternetAddress addr, int port, String name,
+      {bool folder = false}) async {
+    try {
+      await _sendTo(addr, port, name, folder: folder);
+    } on Object catch (e) {
+      _snack('Kunde inte välja filer: $e');
     }
   }
 
@@ -232,10 +241,14 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _pickDownloadDir() async {
-    final d = await FilePicker.getDirectoryPath();
-    if (d != null) {
-      await app.setDownloadDir(d);
-      _refresh();
+    try {
+      final d = await FilePicker.getDirectoryPath();
+      if (d != null) {
+        await app.setDownloadDir(d);
+        _refresh();
+      }
+    } on Object catch (e) {
+      _snack('Kunde inte välja mapp: $e');
     }
   }
 

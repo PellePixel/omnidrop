@@ -119,10 +119,6 @@ std::vector<MonitorEntry> AllMonitors() {
   return out;
 }
 
-double Dist(double v, double lo, double hi) {
-  return v < lo ? lo - v : (v > hi ? v - hi : 0);
-}
-
 }  // namespace
 
 InputController::InputController(flutter::BinaryMessenger* messenger,
@@ -163,29 +159,31 @@ void InputController::HandleCall(
     result->Success(EncodableValue(Start()));
   } else if (name == "screens") {
     EncodableList list;
-    // Logical sizes (pixels / scaling) so a 4K screen at 200% compares
-    // fairly with a Mac's points.
+    // Physical pixels = the coordinates the cursor uses. The DPI scale is
+    // reported separately ("unitScale").
     for (const RECT& r : Monitors()) {
-      POINT c{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
-      const double s = ScaleAt(c);
       list.push_back(EncodableValue(EncodableList{
-          EncodableValue(r.left / s), EncodableValue(r.top / s),
-          EncodableValue((r.right - r.left) / s),
-          EncodableValue((r.bottom - r.top) / s)}));
+          EncodableValue(static_cast<double>(r.left)),
+          EncodableValue(static_cast<double>(r.top)),
+          EncodableValue(static_cast<double>(r.right - r.left)),
+          EncodableValue(static_cast<double>(r.bottom - r.top))}));
     }
     result->Success(EncodableValue(list));
   } else if (name == "debug") {
-    EncodableMap armed;
-    for (const auto& [side, range] : armed_) {
-      armed[EncodableValue(side)] = EncodableValue(EncodableList{
-          EncodableValue(range.first), EncodableValue(range.second)});
+    EncodableList armed;
+    if (armed_) {
+      armed = EncodableList{
+          EncodableValue(static_cast<double>(peer_rect_.left)),
+          EncodableValue(static_cast<double>(peer_rect_.top)),
+          EncodableValue(static_cast<double>(peer_rect_.right - peer_rect_.left)),
+          EncodableValue(static_cast<double>(peer_rect_.bottom - peer_rect_.top))};
     }
     POINT cur;
     GetCursorPos(&cur);
     result->Success(EncodableValue(EncodableMap{
         {EncodableValue("hooks"), EncodableValue(mouse_hook_ != nullptr &&
                                                  keyboard_hook_ != nullptr)},
-        {EncodableValue("armed"), EncodableValue(armed)},
+        {EncodableValue("peerRect"), EncodableValue(armed)},
         {EncodableValue("remote"), EncodableValue(remote_)},
         {EncodableValue("virtualDevice"), EncodableValue(virtual_device_)},
         {EncodableValue("vddInstalled"), EncodableValue(vdd::IsInstalled())},
@@ -194,7 +192,9 @@ void InputController::HandleCall(
                                       EncodableValue(static_cast<double>(cur.y))})},
     }));
   } else if (name == "placeVirtual") {
-    result->Success();  // Windows arranges its monitors itself for now.
+    result->Success(EncodableValue(
+        PlaceVirtual(static_cast<LONG>(GetDouble(a, "x", 0)),
+                     static_cast<LONG>(GetDouble(a, "y", 0)))));
   } else if (name == "vddInstalled") {
     result->Success(EncodableValue(vdd::IsInstalled()));
   } else if (name == "vddInstall" || name == "vddUninstall") {
@@ -242,12 +242,11 @@ void InputController::HandleCall(
   } else if (name == "virtualScreen") {
     RECT r;
     if (VirtualRect(&r)) {
-      POINT c{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
-      const double s = ScaleAt(c);
       result->Success(EncodableValue(EncodableList{
-          EncodableValue(r.left / s), EncodableValue(r.top / s),
-          EncodableValue((r.right - r.left) / s),
-          EncodableValue((r.bottom - r.top) / s)}));
+          EncodableValue(static_cast<double>(r.left)),
+          EncodableValue(static_cast<double>(r.top)),
+          EncodableValue(static_cast<double>(r.right - r.left)),
+          EncodableValue(static_cast<double>(r.bottom - r.top))}));
     } else {
       result->Success();
     }
@@ -257,31 +256,42 @@ void InputController::HandleCall(
     result->Success(EncodableValue(true));
     OnDisplayChange();
   } else if (name == "arm") {
-    armed_.clear();
+    armed_ = false;
     if (a) {
-      auto it = a->find(EncodableValue("edges"));
+      auto it = a->find(EncodableValue("rect"));
       if (it != a->end()) {
-        if (auto m = std::get_if<EncodableMap>(&it->second)) {
-          for (const auto& [k, v] : *m) {
-            const auto* side = std::get_if<std::string>(&k);
-            const auto* range = std::get_if<EncodableList>(&v);
-            if (!side || !range || range->size() != 2) continue;
-            auto num = [](const EncodableValue& x) {
-              if (auto d = std::get_if<double>(&x)) return *d;
-              if (auto i = std::get_if<int32_t>(&x)) return double(*i);
-              return 0.0;
-            };
-            armed_[*side] = {num((*range)[0]), num((*range)[1])};
+        if (auto l = std::get_if<EncodableList>(&it->second)) {
+          if (l->size() == 4) {
+            double v[4];
+            for (int k = 0; k < 4; k++) {
+              const auto& x = (*l)[k];
+              if (auto d = std::get_if<double>(&x)) {
+                v[k] = *d;
+              } else if (auto n = std::get_if<int32_t>(&x)) {
+                v[k] = *n;
+              } else {
+                v[k] = 0;
+              }
+            }
+            peer_rect_ = RECT{static_cast<LONG>(std::lround(v[0])),
+                              static_cast<LONG>(std::lround(v[1])),
+                              static_cast<LONG>(std::lround(v[0] + v[2])),
+                              static_cast<LONG>(std::lround(v[1] + v[3]))};
+            armed_ = v[2] > 0 && v[3] > 0;
           }
         }
       }
     }
     result->Success();
+  } else if (name == "unitScale") {
+    result->Success(EncodableValue(ScaleAt(POINT{0, 0})));
   } else if (name == "stopRemote") {
-    StopRemote(GetString(a, "side", "right"), GetDouble(a, "pos", 0.5));
+    StopRemote(POINT{static_cast<LONG>(GetDouble(a, "x", 0)),
+                     static_cast<LONG>(GetDouble(a, "y", 0))});
     result->Success();
-  } else if (name == "warpEdge") {
-    POINT p = EdgePoint(GetString(a, "side", "right"), GetDouble(a, "pos", 0.5));
+  } else if (name == "warpTo") {
+    POINT p = Inside(POINT{static_cast<LONG>(GetDouble(a, "x", 0)),
+                           static_cast<LONG>(GetDouble(a, "y", 0))});
     SetCursorPos(p.x, p.y);
     move_rest_x_ = move_rest_y_ = 0;
     result->Success();
@@ -326,7 +336,7 @@ void InputController::Emit(EncodableMap event) {
 // ---------------------------------------------------------------- capture
 
 void InputController::OnRawInput(LPARAM lparam) {
-  if (remote_ || armed_.empty()) return;
+  if (remote_ || !armed_) return;
   RAWINPUT raw;
   UINT size = sizeof(raw);
   if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lparam), RID_INPUT, &raw,
@@ -342,13 +352,12 @@ void InputController::OnRawInput(LPARAM lparam) {
   if (dx == 0 && dy == 0) return;
   POINT p;
   GetCursorPos(&p);
-  std::string side;
-  double pos;
-  if (EdgePush(p, dx, dy, &side, &pos)) {
-    EnterRemote();
+  POINT q;
+  if (EdgePush(p, dx, dy, &q)) {
+    EnterRemote(p);
     Emit(EncodableMap{{EncodableValue("t"), EncodableValue("edge")},
-                      {EncodableValue("side"), EncodableValue(side)},
-                      {EncodableValue("pos"), EncodableValue(pos)},
+                      {EncodableValue("x"), EncodableValue(double(q.x))},
+                      {EncodableValue("y"), EncodableValue(double(q.y))},
                       {EncodableValue("src"), EncodableValue("local")}});
   }
 }
@@ -367,21 +376,17 @@ LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,
     RECT vr;
     if (!(m->flags & LLMHF_INJECTED) && g_instance->VirtualRect(&vr) &&
         PtInRect(&vr, m->pt)) {
-      POINT cur;
-      GetCursorPos(&cur);
-      const POINT back = g_instance->ClampToMonitors(m->pt);
-      std::string side;
-      double pos;
-      if (g_instance->EdgePush(back, m->pt.x - cur.x, m->pt.y - cur.y, &side,
-                               &pos)) {
-        g_instance->EnterRemote();
+      if (g_instance->armed_) {
+        POINT cur;
+        GetCursorPos(&cur);
+        g_instance->EnterRemote(cur);
         g_instance->Emit(
             EncodableMap{{EncodableValue("t"), EncodableValue("edge")},
-                         {EncodableValue("side"), EncodableValue(side)},
-                         {EncodableValue("pos"), EncodableValue(pos)},
+                         {EncodableValue("x"), EncodableValue(double(m->pt.x))},
+                         {EncodableValue("y"), EncodableValue(double(m->pt.y))},
                          {EncodableValue("src"), EncodableValue("local")}});
       }
-      return 1;
+      return 1;  // the cursor never stays on the stand-in monitor
     }
   }
   if (code == HC_ACTION && g_instance && g_instance->remote_) {
@@ -473,13 +478,14 @@ bool InputController::CheckEscapeHatch() {
   esc_times_.push_back(now);
   if (esc_times_.size() < 3) return false;
   esc_times_.clear();
-  StopRemote(armed_.empty() ? "right" : armed_.begin()->first, 0.5);
+  StopRemote(left_at_);
   Emit(EncodableMap{{EncodableValue("t"), EncodableValue("exit")}});
   return true;
 }
 
-void InputController::EnterRemote() {
+void InputController::EnterRemote(POINT left_at) {
   remote_ = true;
+  left_at_ = left_at;
   POINT cur;
   GetCursorPos(&cur);
   HMONITOR mon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
@@ -495,13 +501,13 @@ void InputController::EnterRemote() {
   }
 }
 
-void InputController::StopRemote(const std::string& side, double pos) {
+void InputController::StopRemote(POINT at) {
   remote_ = false;
   if (cursor_hidden_) {
     RestoreSystemCursors();
     cursor_hidden_ = false;
   }
-  POINT p = EdgePoint(side, pos);
+  POINT p = Inside(at);
   SetCursorPos(p.x, p.y);
 }
 
@@ -515,20 +521,6 @@ std::vector<RECT> InputController::Monitors() const {
     }
   }
   return out;
-}
-
-RECT InputController::Desktop() const {
-  RECT u{0, 0, 0, 0};
-  bool first = true;
-  for (const RECT& r : Monitors()) {
-    if (first) {
-      u = r;
-      first = false;
-    } else {
-      UnionRect(&u, &u, &r);
-    }
-  }
-  return u;
 }
 
 bool InputController::IsVirtual(HMONITOR mon) const {
@@ -573,75 +565,70 @@ double InputController::ScaleAt(POINT p) const {
   return dx / 96.0;
 }
 
-double InputController::Fraction(POINT p, const std::string& side) const {
-  RECT u = Desktop();
-  double f = (side == "left" || side == "right")
-                 ? double(p.y - u.top) / std::max<LONG>(u.bottom - u.top, 1)
-                 : double(p.x - u.left) / std::max<LONG>(u.right - u.left, 1);
-  return std::clamp(f, 0.0, 1.0);
+bool InputController::InPeer(POINT p) const {
+  if (!armed_) return false;
+  RECT r = peer_rect_;
+  InflateRect(&r, 3, 3);
+  return PtInRect(&r, p) != FALSE;
 }
 
-bool InputController::EdgePush(POINT p, double dx, double dy, std::string* side,
-                               double* pos) const {
-  for (const auto& [s, range] : armed_) {
-    POINT probe = p;
-    bool pushing = false;
-    if (s == "right") {
-      probe.x += 2;
-      pushing = dx > 0;
-    } else if (s == "left") {
-      probe.x -= 2;
-      pushing = dx < 0;
-    } else if (s == "top") {
-      probe.y -= 2;
-      pushing = dy < 0;
-    } else {
-      probe.y += 2;
-      pushing = dy > 0;
-    }
-    const double f = Fraction(p, s);
-    // Only where the other computer's screens actually touch ours.
-    if (pushing && !OnScreen(probe) && f >= range.first && f <= range.second) {
-      *side = s;
-      *pos = f;
+bool InputController::EdgePush(POINT p, double dx, double dy,
+                               POINT* enter) const {
+  POINT probes[4];
+  int n = 0;
+  if (dx > 0) probes[n++] = POINT{p.x + 2, p.y};
+  if (dx < 0) probes[n++] = POINT{p.x - 2, p.y};
+  if (dy > 0) probes[n++] = POINT{p.x, p.y + 2};
+  if (dy < 0) probes[n++] = POINT{p.x, p.y - 2};
+  for (int i = 0; i < n; i++) {
+    if (!OnScreen(probes[i]) && InPeer(probes[i])) {
+      *enter = probes[i];
       return true;
     }
   }
   return false;
 }
 
-POINT InputController::EdgePoint(const std::string& side, double pos,
-                                 int inset) const {
-  RECT u = Desktop();
-  const bool horizontal = side == "left" || side == "right";
-  const double target = horizontal ? u.top + pos * (u.bottom - u.top)
-                                   : u.left + pos * (u.right - u.left);
-  const RECT* best = nullptr;
+POINT InputController::Inside(POINT p, int inset) const {
+  POINT best = p;
   double best_d = std::numeric_limits<double>::max();
-  std::vector<RECT> mons = Monitors();
-  for (const RECT& r : mons) {
-    bool touches = side == "right"  ? r.right >= u.right - 1
-                   : side == "left" ? r.left <= u.left + 1
-                   : side == "top"  ? r.top <= u.top + 1
-                                    : r.bottom >= u.bottom - 1;
-    if (!touches) continue;
-    double d = horizontal ? Dist(target, r.top, r.bottom)
-                          : Dist(target, r.left, r.right);
+  for (RECT r : Monitors()) {
+    InflateRect(&r, -std::min<LONG>(inset, (r.right - r.left) / 2 - 1),
+                -std::min<LONG>(inset, (r.bottom - r.top) / 2 - 1));
+    POINT c{std::clamp(p.x, r.left, r.right - 1),
+            std::clamp(p.y, r.top, r.bottom - 1)};
+    const double d = std::hypot(double(c.x - p.x), double(c.y - p.y));
     if (d < best_d) {
       best_d = d;
-      best = &r;
+      best = c;
     }
   }
-  RECT d = best ? *best : u;
-  POINT p;
-  if (horizontal) {
-    p.y = static_cast<LONG>(std::clamp(target, double(d.top + 1), double(d.bottom - 2)));
-    p.x = side == "right" ? d.right - inset : d.left + inset;
-  } else {
-    p.x = static_cast<LONG>(std::clamp(target, double(d.left + 1), double(d.right - 2)));
-    p.y = side == "bottom" ? d.bottom - inset : d.top + inset;
+  return best;
+}
+
+// Moves the stand-in monitor in Windows' display arrangement.
+bool InputController::PlaceVirtual(LONG x, LONG y) {
+  if (virtual_device_.empty()) return false;
+  std::wstring dev;
+  for (const auto& m : AllMonitors()) {
+    if (Utf8(m.device.c_str()) == virtual_device_) dev = m.device;
   }
-  return p;
+  if (dev.empty()) return false;
+  DEVMODEW dm{};
+  dm.dmSize = sizeof(dm);
+  if (!EnumDisplaySettingsW(dev.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
+    return false;
+  }
+  dm.dmPosition.x = x;
+  dm.dmPosition.y = y;
+  dm.dmFields = DM_POSITION;
+  if (ChangeDisplaySettingsExW(dev.c_str(), &dm, nullptr,
+                               CDS_UPDATEREGISTRY | CDS_NORESET,
+                               nullptr) != DISP_CHANGE_SUCCESSFUL) {
+    return false;
+  }
+  return ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr) ==
+         DISP_CHANGE_SUCCESSFUL;
 }
 
 // -------------------------------------------------------------- injection
@@ -658,13 +645,12 @@ void InputController::InjectMove(double dx, double dy) {
   move_rest_y_ -= iy;
   POINT p{cur.x + ix, cur.y + iy};
   if (!OnScreen(p)) {
+    const POINT want = p;
     p = ClampToMonitors(p);
-    std::string side;
-    double pos;
-    if (EdgePush(p, dx, dy, &side, &pos)) {
+    if (InPeer(want)) {
       Emit(EncodableMap{{EncodableValue("t"), EncodableValue("edge")},
-                        {EncodableValue("side"), EncodableValue(side)},
-                        {EncodableValue("pos"), EncodableValue(pos)},
+                        {EncodableValue("x"), EncodableValue(double(want.x))},
+                        {EncodableValue("y"), EncodableValue(double(want.y))},
                         {EncodableValue("src"), EncodableValue("inject")}});
     }
   }

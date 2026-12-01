@@ -55,7 +55,7 @@ class _KvmPageState extends State<KvmPage> {
       _error = null;
     });
     try {
-      await kvm.pairWith(p.id, p.address, 'right');
+      await kvm.pairWith(p.id, p.address);
     } on Object catch (e) {
       _error = '$e'.replaceFirst('SocketException: ', '');
     }
@@ -92,18 +92,6 @@ class _KvmPageState extends State<KvmPage> {
               ),
             ],
           ),
-        ),
-      ),
-    );
-  }
-
-  void _showUseSettings() {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          Platform.isMacOS
-              ? 'Placeringen styrs nu från Systeminställningar → Skärmar.'
-              : 'Placeringen styrs nu från Inställningar → System → Bildskärm.',
         ),
       ),
     );
@@ -242,21 +230,18 @@ class _KvmPageState extends State<KvmPage> {
       ),
       const SizedBox(height: 16),
       Text(
-        'Dra ${pair.name} dit den står på ditt skrivbord:',
+        'Dra ${pair.name} dit den står. Musen går över där skärmarna möts'
+        '${kvm.virtualMode ? ' – samma placering syns i systemets skärminställningar' : ''}:',
         style: TextStyle(color: cs.onSurfaceVariant),
       ),
       const SizedBox(height: 8),
       _Arrangement(
         mine: kvm.myScreens,
         theirs: kvm.peerScreens,
-        side: pair.side,
-        start: pair.start,
-        end: pair.end,
+        rect: pair.rect,
         myLabel: widget.app.name,
         theirLabel: pair.name,
-        onLayout: kvm.virtualRect != null
-            ? (_, _, _) async => _showUseSettings()
-            : kvm.setLayout,
+        onRect: kvm.setRect,
       ),
       const SizedBox(height: 16),
       _VirtualCard(kvm: kvm, input: widget.app.input, peerName: pair.name),
@@ -281,117 +266,130 @@ class _KvmPageState extends State<KvmPage> {
   }
 }
 
-/// Our desktop plus the other computer's, at true relative size. Drag the
-/// other one anywhere along any edge; it snaps to aligned positions.
+/// Our screens plus the other computer's, exactly where the cursor will
+/// travel between them – like the OS display arrangement. Drag the other
+/// computer; it snaps to the nearest screen edge.
 class _Arrangement extends StatefulWidget {
   const _Arrangement({
     required this.mine,
     required this.theirs,
-    required this.side,
-    required this.start,
-    required this.end,
+    required this.rect,
     required this.myLabel,
     required this.theirLabel,
-    required this.onLayout,
+    required this.onRect,
   });
 
   final List<List<double>> mine;
   final List<List<double>> theirs;
-  final String side;
-  final double start;
-  final double end;
+  final List<double>? rect;
   final String myLabel;
   final String theirLabel;
-  final Future<void> Function(String side, double start, double end) onLayout;
+  final Future<void> Function(List<double> rect) onRect;
 
   @override
   State<_Arrangement> createState() => _ArrangementState();
 }
 
 class _ArrangementState extends State<_Arrangement> {
-  static const _height = 300.0;
+  static const _height = 320.0;
+  Rect? _drag; // the other desktop while dragging, in our units
+  (double, Offset)? _frozen; // view transform frozen during a drag
 
-  /// While dragging: the other desktop's rect in OUR desktop units.
-  Rect? _drag;
+  static Rect _r(List<double> v) => Rect.fromLTWH(v[0], v[1], v[2], v[3]);
 
-  /// View transform frozen during a drag so nothing jumps around.
-  (double, Offset)? _frozen;
+  List<Rect> get _mine => [for (final s in widget.mine) _r(s)];
 
-  static Rect _bounds(List<List<double>> s) {
-    if (s.isEmpty) return const Rect.fromLTWH(0, 0, 1600, 1000);
-    var r = Rect.fromLTWH(s[0][0], s[0][1], s[0][2], s[0][3]);
-    for (final x in s.skip(1)) {
-      r = r.expandToInclude(Rect.fromLTWH(x[0], x[1], x[2], x[3]));
+  /// Nearest spot where [p] touches one of our screens without overlapping.
+  Rect _snap(Rect p, double tol) {
+    final screens = _mine;
+    bool overlaps(Rect c) =>
+        screens.any((m) => c.deflate(0.5).overlaps(m.deflate(0.5)));
+    Rect? best;
+    var bestD = double.infinity;
+    for (final m in screens) {
+      final minX = min(p.width, m.width) * 0.1;
+      final minY = min(p.height, m.height) * 0.1;
+      double y() {
+        var v = p.top.clamp(m.top - p.height + minY, m.bottom - minY);
+        for (final t in [
+          m.top,
+          m.bottom - p.height,
+          m.center.dy - p.height / 2,
+        ]) {
+          if ((v - t).abs() < tol) v = t; // align edges / centres
+        }
+        return v;
+      }
+
+      double x() {
+        var v = p.left.clamp(m.left - p.width + minX, m.right - minX);
+        for (final t in [
+          m.left,
+          m.right - p.width,
+          m.center.dx - p.width / 2,
+        ]) {
+          if ((v - t).abs() < tol) v = t;
+        }
+        return v;
+      }
+
+      for (final c in [
+        Rect.fromLTWH(m.right, y(), p.width, p.height),
+        Rect.fromLTWH(m.left - p.width, y(), p.width, p.height),
+        Rect.fromLTWH(x(), m.bottom, p.width, p.height),
+        Rect.fromLTWH(x(), m.top - p.height, p.width, p.height),
+      ]) {
+        if (overlaps(c)) continue;
+        final d = (c.topLeft - p.topLeft).distance;
+        if (d < bestD) {
+          bestD = d;
+          best = c;
+        }
+      }
     }
-    return r;
-  }
-
-  /// The other desktop in our units, from side + span.
-  Rect _peerRect(Rect mb, Rect tb, String side, double start, double end) {
-    final aspect = tb.width / tb.height;
-    switch (side) {
-      case 'left' || 'right':
-        final h = (end - start) * mb.height;
-        final w = h * aspect;
-        final y = mb.top + start * mb.height;
-        return Rect.fromLTWH(side == 'right' ? mb.right : mb.left - w, y, w, h);
-      default:
-        final w = (end - start) * mb.width;
-        final h = w / aspect;
-        final x = mb.left + start * mb.width;
-        return Rect.fromLTWH(
-          x,
-          side == 'bottom' ? mb.bottom : mb.top - h,
-          w,
-          h,
-        );
-    }
-  }
-
-  /// Nearest side + span for a freely dragged rect, keeping its size.
-  (String, double, double) _snap(Rect mb, Rect r) {
-    final v = r.center - mb.center;
-    final nx = v.dx / ((mb.width + r.width) / 2);
-    final ny = v.dy / ((mb.height + r.height) / 2);
-    final side = nx.abs() > ny.abs()
-        ? (nx > 0 ? 'right' : 'left')
-        : (ny > 0 ? 'bottom' : 'top');
-    final vertical = side == 'left' || side == 'right';
-    final edge = vertical ? mb.height : mb.width;
-    final len = (vertical ? r.height : r.width) / edge;
-    var start = ((vertical ? r.top - mb.top : r.left - mb.left)) / edge;
-    // Magnetic positions: aligned at start, centred, aligned at end.
-    for (final t in [0.0, (1 - len) / 2, 1 - len]) {
-      if ((start - t).abs() < 0.04) start = t;
-    }
-    // Always keep at least 10 % of the edges touching.
-    start = start.clamp(-len + 0.1, 0.9);
-    return (side, start, start + len);
+    return best ?? p;
   }
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final mineU = unionOf(widget.mine);
+    final theirU = unionOf(widget.theirs);
+    if (mineU == null || theirU == null || widget.rect == null) {
+      return Container(
+        height: 120,
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerHighest,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Text(
+          'Väntar på skärmarna från den andra datorn…',
+          style: TextStyle(color: cs.onSurfaceVariant),
+        ),
+      );
+    }
+    final mu = _r(mineU), tu = _r(theirU);
+    final placed = _r(widget.rect!);
+    final peer = _drag ?? placed;
+
     return LayoutBuilder(
       builder: (context, c) {
         final w = c.maxWidth;
-        final mb = _bounds(widget.mine), tb = _bounds(widget.theirs);
-        final placed = _peerRect(mb, tb, widget.side, widget.start, widget.end);
-        final peer = _drag ?? placed;
-
-        // Fit both desktops (plus room to drag) into the view.
         final (scale, origin) =
             _frozen ??
             (() {
-              final all = mb
+              final all = mu
                   .expandToInclude(placed)
-                  .inflate(max(placed.width, placed.height) * 0.15);
+                  .inflate(max(mu.longestSide, placed.longestSide) * 0.12);
               final sc = min(w / all.width, _height / all.height);
-              final off = Offset(
-                (w - all.width * sc) / 2 - all.left * sc,
-                (_height - all.height * sc) / 2 - all.top * sc,
+              return (
+                sc,
+                Offset(
+                  (w - all.width * sc) / 2 - all.left * sc,
+                  (_height - all.height * sc) / 2 - all.top * sc,
+                ),
               );
-              return (sc, off);
             })();
         Rect toView(Rect r) => Rect.fromLTWH(
           r.left * scale + origin.dx,
@@ -400,76 +398,59 @@ class _ArrangementState extends State<_Arrangement> {
           r.height * scale,
         );
 
-        Widget screensOf(
-          List<List<double>> screens,
-          Rect b,
-          Rect area,
-          bool mineSide,
-          String label,
-        ) {
-          // Peer screens are drawn in their own units, fitted into [area].
-          final k = area.width / b.width;
-          final list = screens.isEmpty
-              ? [
-                  [b.left, b.top, b.width, b.height],
-                ]
-              : screens;
-          return Positioned.fromRect(
-            rect: area,
-            child: Stack(
-              children: [
-                for (final s in list)
-                  Positioned(
-                    left: (s[0] - b.left) * k,
-                    top: (s[1] - b.top) * k,
-                    width: s[2] * k,
-                    height: s[3] * k,
-                    child: Container(
-                      margin: const EdgeInsets.all(1.5),
-                      decoration: BoxDecoration(
-                        color: mineSide
-                            ? cs.primaryContainer
-                            : cs.tertiaryContainer,
-                        border: Border.all(
-                          color: mineSide ? cs.primary : cs.tertiary,
-                          width: 2,
-                        ),
-                        borderRadius: BorderRadius.circular(5),
-                      ),
-                      alignment: Alignment.center,
-                      child: Text(
-                        '${s[2].round()}×${s[3].round()}',
-                        style: TextStyle(
-                          fontSize: 10,
-                          color: mineSide
-                              ? cs.onPrimaryContainer
-                              : cs.onTertiaryContainer,
-                        ),
-                      ),
-                    ),
+        // Peer screens: their coordinates → ours via the placed rect.
+        final k = peer.width / tu.width;
+        final theirs = [
+          for (final s in widget.theirs)
+            Rect.fromLTWH(
+              peer.left + (s[0] - tu.left) * k,
+              peer.top + (s[1] - tu.top) * k,
+              s[2] * k,
+              s[3] * k,
+            ),
+        ];
+
+        Widget screen(Rect r, bool mineSide, String size) =>
+            Positioned.fromRect(
+              rect: toView(r),
+              child: Container(
+                margin: const EdgeInsets.all(1),
+                decoration: BoxDecoration(
+                  color: mineSide ? cs.primaryContainer : cs.tertiaryContainer,
+                  border: Border.all(
+                    color: mineSide ? cs.primary : cs.tertiary,
+                    width: 2,
                   ),
-                Positioned(
-                  left: 0,
-                  right: 0,
-                  bottom: 4,
-                  child: Text(
-                    label,
-                    textAlign: TextAlign.center,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontWeight: FontWeight.w600,
-                      color: mineSide
-                          ? cs.onPrimaryContainer
-                          : cs.onTertiaryContainer,
-                    ),
+                  borderRadius: BorderRadius.circular(5),
+                ),
+                alignment: Alignment.center,
+                child: Text(
+                  size,
+                  style: TextStyle(
+                    fontSize: 10,
+                    color: mineSide
+                        ? cs.onPrimaryContainer
+                        : cs.onTertiaryContainer,
                   ),
                 ),
-              ],
-            ),
-          );
-        }
+              ),
+            );
 
-        final peerView = toView(peer);
+        Widget label(Rect r, String text, bool mineSide) => Positioned(
+          left: toView(r).left,
+          width: toView(r).width,
+          top: toView(r).bottom - 22,
+          child: Text(
+            text,
+            textAlign: TextAlign.center,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontWeight: FontWeight.w600,
+              color: mineSide ? cs.onPrimaryContainer : cs.onTertiaryContainer,
+            ),
+          ),
+        );
+
         return Container(
           height: _height,
           clipBehavior: Clip.hardEdge,
@@ -479,10 +460,18 @@ class _ArrangementState extends State<_Arrangement> {
           ),
           child: Stack(
             children: [
-              screensOf(widget.mine, mb, toView(mb), true, widget.myLabel),
-              screensOf(widget.theirs, tb, peerView, false, widget.theirLabel),
+              for (final s in widget.mine)
+                screen(_r(s), true, '${s[2].round()}×${s[3].round()}'),
+              for (var i = 0; i < theirs.length; i++)
+                screen(
+                  theirs[i],
+                  false,
+                  '${widget.theirs[i][2].round()}×${widget.theirs[i][3].round()}',
+                ),
+              label(mu, widget.myLabel, true),
+              label(peer, widget.theirLabel, false),
               Positioned.fromRect(
-                rect: peerView,
+                rect: toView(peer),
                 child: MouseRegion(
                   cursor: _drag == null
                       ? SystemMouseCursors.grab
@@ -496,13 +485,17 @@ class _ArrangementState extends State<_Arrangement> {
                       _drag = (_drag ?? placed).shift(d.delta / scale);
                     }),
                     onPanEnd: (_) {
-                      final r = _drag ?? placed;
-                      final (side, s0, e0) = _snap(mb, r);
+                      final snapped = _snap(_drag ?? placed, 10 / scale);
                       setState(() {
                         _drag = null;
                         _frozen = null;
                       });
-                      widget.onLayout(side, s0, e0);
+                      widget.onRect([
+                        snapped.left,
+                        snapped.top,
+                        snapped.width,
+                        snapped.height,
+                      ]);
                     },
                   ),
                 ),

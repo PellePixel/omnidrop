@@ -59,16 +59,25 @@ class ChannelInputBackend implements InputBackend {
   }
 
   @override
-  Future<void> arm(Map<String, List<double>> edges) =>
-      _ch.invokeMethod('arm', {'edges': edges});
+  Future<void> arm(List<double>? peerRect) =>
+      _ch.invokeMethod('arm', {'rect': peerRect});
 
   @override
-  Future<void> stopRemote(String side, double pos) =>
-      _ch.invokeMethod('stopRemote', {'side': side, 'pos': pos});
+  Future<double> unitScale() async {
+    try {
+      return await _ch.invokeMethod<double>('unitScale') ?? 1;
+    } on Object {
+      return 1;
+    }
+  }
 
   @override
-  Future<void> warpEdge(String side, double pos) =>
-      _ch.invokeMethod('warpEdge', {'side': side, 'pos': pos});
+  Future<void> stopRemote(double x, double y) =>
+      _ch.invokeMethod('stopRemote', {'x': x, 'y': y});
+
+  @override
+  Future<void> warpTo(double x, double y) =>
+      _ch.invokeMethod('warpTo', {'x': x, 'y': y});
 
   // ---- Windows: bundled Virtual Display Driver ----
 

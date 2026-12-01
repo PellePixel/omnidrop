@@ -56,7 +56,8 @@ final class InputController {
 
   private let channel: FlutterMethodChannel
   private var tap: CFMachPort?
-  private var armed: [String: (Double, Double)] = [:]
+  /// The other computer's desktop placed on ours (nil = don't cross).
+  private var peerRect: CGRect?
 
   // Stand-in display for the other computer (System Settings → Displays).
   private var virtualDisplay: CGVirtualDisplay?
@@ -114,7 +115,7 @@ final class InputController {
           "trusted": AXIsProcessTrusted(),
           "tapInstalled": self.tap != nil,
           "tapEnabled": self.tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false,
-          "armed": self.armed.mapValues { [$0.0, $0.1] },
+          "peerRect": self.peerRect.map { [$0.minX, $0.minY, $0.width, $0.height] } ?? [],
           "remote": self.remote,
           "virtualID": Int(self.virtualID ?? 0),
           "displays": self.displays().map { [$0.minX, $0.minY, $0.width, $0.height] },
@@ -134,17 +135,19 @@ final class InputController {
             w: Int(a["w"] as? Double ?? 0), h: Int(a["h"] as? Double ?? 0),
             name: a["name"] as? String ?? "OmniDrop"))
       case "arm":
-        var edges: [String: (Double, Double)] = [:]
-        for (side, r) in a["edges"] as? [String: [Double]] ?? [:] where r.count == 2 {
-          edges[side] = (r[0], r[1])
+        if let r = a["rect"] as? [Double], r.count == 4 {
+          self.peerRect = CGRect(x: r[0], y: r[1], width: r[2], height: r[3])
+        } else {
+          self.peerRect = nil
         }
-        self.armed = edges
         result(nil)
+      case "unitScale":
+        result(1.0)
       case "stopRemote":
-        self.stopRemote(side: a["side"] as? String ?? "right", pos: a["pos"] as? Double ?? 0.5)
+        self.stopRemote(at: CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0))
         result(nil)
-      case "warpEdge":
-        let p = self.edgePoint(side: a["side"] as? String ?? "right", pos: a["pos"] as? Double ?? 0.5)
+      case "warpTo":
+        let p = self.inside(CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0))
         CGWarpMouseCursorPosition(p)
         self.post(self.mouseEvent(type: .mouseMoved, at: p, button: .left))
         result(nil)
@@ -222,18 +225,18 @@ final class InputController {
       // The cursor never stays on the stand-in display: entering it means
       // crossing to the other computer, otherwise it is pushed back.
       if isMove, let vid = virtualID, CGDisplayBounds(vid).contains(event.location) {
-        let back = clampToScreens(event.location)
-        if let (side, pos) = edgePush(at: back, dx: dx, dy: dy) {
+        let at = event.location
+        if peerRect != nil {
           enterRemote()
-          emit(["t": "edge", "side": side, "pos": pos, "src": "local"])
+          emit(["t": "edge", "x": at.x, "y": at.y, "src": "local"])
         } else {
-          CGWarpMouseCursorPosition(back)
+          CGWarpMouseCursorPosition(clampToScreens(at))
         }
         return nil
       }
-      if isMove, !armed.isEmpty, let (side, pos) = edgePush(at: event.location, dx: dx, dy: dy) {
+      if isMove, peerRect != nil, let q = edgePush(at: event.location, dx: dx, dy: dy) {
         enterRemote()
-        emit(["t": "edge", "side": side, "pos": pos, "src": "local"])
+        emit(["t": "edge", "x": q.x, "y": q.y, "src": "local"])
         return nil
       }
       return Unmanaged.passUnretained(event)
@@ -299,7 +302,7 @@ final class InputController {
     escTimes = escTimes.filter { now - $0 < 1.0 } + [now]
     guard escTimes.count >= 3 else { return false }
     escTimes = []
-    stopRemote(side: armed.keys.first ?? "right", pos: 0.5)
+    stopRemote(at: CGEvent(source: nil)?.location ?? .zero)
     emit(["t": "exit"])
     return true
   }
@@ -315,10 +318,10 @@ final class InputController {
     }
   }
 
-  private func stopRemote(side: String, pos: Double) {
+  private func stopRemote(at p: CGPoint) {
     remote = false
     flushMove()
-    CGWarpMouseCursorPosition(edgePoint(side: side, pos: pos))
+    CGWarpMouseCursorPosition(inside(p))
     CGAssociateMouseAndMouseCursorPosition(1)
     if cursorHidden {
       CGDisplayShowCursor(CGMainDisplayID())
@@ -373,76 +376,32 @@ final class InputController {
     displays().contains { $0.contains(p) }
   }
 
-  /// Fraction along the desktop edge for [side].
-  private func fraction(_ p: CGPoint, side: String) -> Double {
-    let u = desktop()
-    let f =
-      (side == "left" || side == "right")
-      ? (p.y - u.minY) / max(u.height, 1) : (p.x - u.minX) / max(u.width, 1)
-    return min(max(f, 0), 1)
+  /// If the cursor at [p] is pushed off our screens into the other
+  /// computer's rectangle, the point where it enters it.
+  private func edgePush(at p: CGPoint, dx: Double, dy: Double) -> CGPoint? {
+    guard let r = peerRect?.insetBy(dx: -3, dy: -3) else { return nil }
+    var probes: [CGPoint] = []
+    if dx > 0 { probes.append(CGPoint(x: p.x + 2, y: p.y)) }
+    if dx < 0 { probes.append(CGPoint(x: p.x - 2, y: p.y)) }
+    if dy > 0 { probes.append(CGPoint(x: p.x, y: p.y + 2)) }
+    if dy < 0 { probes.append(CGPoint(x: p.x, y: p.y - 2)) }
+    return probes.first { !onScreen($0) && r.contains($0) }
   }
 
-  /// If the cursor is pressed against an outer edge on an armed side.
-  private func edgePush(at p: CGPoint, dx: Double, dy: Double) -> (String, Double)? {
-    for (side, range) in armed {
-      let probe: CGPoint
-      let pushing: Bool
-      switch side {
-      case "right":
-        probe = CGPoint(x: p.x + 2, y: p.y)
-        pushing = dx > 0
-      case "left":
-        probe = CGPoint(x: p.x - 2, y: p.y)
-        pushing = dx < 0
-      case "top":
-        probe = CGPoint(x: p.x, y: p.y - 2)
-        pushing = dy < 0
-      default:
-        probe = CGPoint(x: p.x, y: p.y + 2)
-        pushing = dy > 0
-      }
-      let f = fraction(p, side: side)
-      // Only where the other computer's screens actually touch ours.
-      if pushing && !onScreen(probe) && f >= range.0 && f <= range.1 {
-        return (side, f)
+  /// Nearest point on our screens, a few points inside the edge.
+  private func inside(_ p: CGPoint, inset: CGFloat = 3) -> CGPoint {
+    var best = p
+    var bestD = CGFloat.greatestFiniteMagnitude
+    for d in displays() {
+      let i = d.insetBy(dx: min(inset, d.width / 2 - 1), dy: min(inset, d.height / 2 - 1))
+      let c = CGPoint(x: min(max(p.x, i.minX), i.maxX), y: min(max(p.y, i.minY), i.maxY))
+      let dd = hypot(c.x - p.x, c.y - p.y)
+      if dd < bestD {
+        bestD = dd
+        best = c
       }
     }
-    return nil
-  }
-
-  /// A point just inside the outer edge [side] at fraction [pos].
-  private func edgePoint(side: String, pos: Double, inset: CGFloat = 3) -> CGPoint {
-    let u = desktop()
-    let ds = displays()
-    let horizontal = side == "left" || side == "right"
-    let target = horizontal ? u.minY + pos * u.height : u.minX + pos * u.width
-    // Displays touching that outer edge.
-    let edgeDs = ds.filter {
-      switch side {
-      case "right": return $0.maxX >= u.maxX - 1
-      case "left": return $0.minX <= u.minX + 1
-      case "top": return $0.minY <= u.minY + 1
-      default: return $0.maxY >= u.maxY - 1
-      }
-    }
-    let d =
-      edgeDs.min(by: { a, b in
-        dist(target, horizontal ? a.minY : a.minX, horizontal ? a.maxY : a.maxX)
-          < dist(target, horizontal ? b.minY : b.minX, horizontal ? b.maxY : b.maxX)
-      }) ?? u
-    let along =
-      horizontal
-      ? min(max(target, d.minY + 1), d.maxY - 2) : min(max(target, d.minX + 1), d.maxX - 2)
-    switch side {
-    case "right": return CGPoint(x: d.maxX - inset, y: along)
-    case "left": return CGPoint(x: d.minX + inset, y: along)
-    case "top": return CGPoint(x: along, y: d.minY + inset)
-    default: return CGPoint(x: along, y: d.maxY - inset)
-    }
-  }
-
-  private func dist(_ v: CGFloat, _ lo: CGFloat, _ hi: CGFloat) -> CGFloat {
-    v < lo ? lo - v : (v > hi ? v - hi : 0)
+    return best
   }
 
   private func clampToScreens(_ p: CGPoint) -> CGPoint {
@@ -479,8 +438,8 @@ final class InputController {
     var p = want
     if !onScreen(want) {
       p = clampToScreens(want)
-      if let (side, pos) = edgePush(at: p, dx: dx, dy: dy) {
-        emit(["t": "edge", "side": side, "pos": pos, "src": "inject"])
+      if let r = peerRect?.insetBy(dx: -3, dy: -3), r.contains(want) {
+        emit(["t": "edge", "x": want.x, "y": want.y, "src": "inject"])
       }
     }
     let type: CGEventType

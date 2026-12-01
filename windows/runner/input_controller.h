@@ -37,20 +37,19 @@ class InputController {
   void OnRemoteKey(WPARAM msg, const KBDLLHOOKSTRUCT* k);
   bool CheckEscapeHatch();
 
-  void EnterRemote();
-  void StopRemote(const std::string& side, double pos);
+  void EnterRemote(POINT left_at);
+  void StopRemote(POINT at);
 
   std::vector<RECT> Monitors() const;  // real ones (not the stand-in)
-  RECT Desktop() const;
   bool IsVirtual(HMONITOR mon) const;
   bool VirtualRect(RECT* out) const;
   POINT ClampToMonitors(POINT p) const;
   bool OnScreen(POINT p) const;
   double ScaleAt(POINT p) const;
-  double Fraction(POINT p, const std::string& side) const;
-  bool EdgePush(POINT p, double dx, double dy, std::string* side,
-                double* pos) const;
-  POINT EdgePoint(const std::string& side, double pos, int inset = 3) const;
+  bool InPeer(POINT p) const;
+  bool EdgePush(POINT p, double dx, double dy, POINT* enter) const;
+  POINT Inside(POINT p, int inset = 3) const;
+  bool PlaceVirtual(LONG x, LONG y);
 
   void InjectMove(double dx, double dy);
   void InjectButton(int b, bool down);
@@ -61,7 +60,10 @@ class InputController {
   HWND window_;
   HHOOK mouse_hook_ = nullptr;
   HHOOK keyboard_hook_ = nullptr;
-  std::map<std::string, std::pair<double, double>> armed_;
+  // The other computer's desktop placed on ours (physical pixels).
+  bool armed_ = false;
+  RECT peer_rect_{0, 0, 0, 0};
+  POINT left_at_{0, 0};  // where the cursor left for the other computer
   // Device name (\\.\DISPLAYn) of the monitor standing in for the other
   // computer, e.g. from a virtual display driver. Empty = none.
   std::string virtual_device_;

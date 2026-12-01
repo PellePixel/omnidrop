@@ -82,6 +82,9 @@ bool FlutterWindow::OnCreate() {
           result->NotImplemented();
         }
       });
+  input_ = std::make_unique<InputController>(
+      flutter_controller_->engine()->messenger(), GetHandle());
+
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -97,6 +100,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  input_ = nullptr;
   clipboard_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -109,6 +113,11 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (input_) {
+    if (message == WM_INPUT) input_->OnRawInput(lparam);
+    if (message == WM_DISPLAYCHANGE) input_->OnDisplayChange();
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

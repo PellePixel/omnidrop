@@ -8,6 +8,7 @@
 
 #include <memory>
 
+#include "input_controller.h"
 #include "win32_window.h"
 
 // A window that does nothing but host a Flutter view.
@@ -34,6 +35,9 @@ class FlutterWindow : public Win32Window {
   // Exposes files copied in Explorer (Ctrl+C) to Dart.
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       clipboard_channel_;
+
+  // Shared mouse/keyboard with another computer.
+  std::unique_ptr<InputController> input_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

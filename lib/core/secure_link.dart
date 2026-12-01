@@ -1,0 +1,313 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:cryptography/cryptography.dart';
+
+import 'wire.dart';
+
+/// Port for the shared mouse/keyboard link.
+const int kLinkPort = 47822;
+
+final _x25519 = X25519();
+final _aead = Chacha20.poly1305Aead();
+final _hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
+
+Uint8List randomBytes(int n) {
+  final r = Random.secure();
+  return Uint8List.fromList(List.generate(n, (_) => r.nextInt(256)));
+}
+
+Future<List<int>> _derive(List<int> secret, List<int> salt, String info) async {
+  final k = await _hkdf.deriveKey(
+    secretKey: SecretKey(secret),
+    nonce: salt,
+    info: utf8.encode(info),
+  );
+  return k.extractBytes();
+}
+
+/// Result of the unauthenticated part of a pairing handshake. Both users must
+/// see the same [code] for the pairing to be safe against a man in the middle.
+class PairingOffer {
+  PairingOffer(this.code, this.key, this.peerId, this.peerName, this.peerOs);
+  final String code;
+  final List<int> key; // long-term secret to store if confirmed
+  final String peerId;
+  final String peerName;
+  final String peerOs;
+}
+
+/// Asks the local user to compare [PairingOffer.code]. Return true to accept.
+typedef ConfirmPairing = Future<bool> Function(PairingOffer offer);
+
+/// Looks up the stored long-term key for a peer, or null if not paired.
+typedef KeyLookup = List<int>? Function(String peerId);
+
+/// An authenticated, encrypted, ordered message channel over TCP.
+///
+/// Handshake (plaintext JSON frames):
+///   → hello {id, name, os, nonce, [pub]}     (pub present = pairing)
+///   ← hello {id, name, os, nonce, [pub]}
+///   pairing only: both users compare a 6-digit code, then
+///   → pair {ok}  ← pair {ok}
+/// After that every frame is ChaCha20-Poly1305 with per-direction keys
+/// derived from the long-term key and both nonces, and a counter nonce, so
+/// frames cannot be forged, replayed or reordered.
+class SecureLink {
+  SecureLink._(this._sock, this._reader, this.peerId, this.peerName,
+      this.peerOs, this._txKey, this._rxKey);
+
+  final Socket _sock;
+  final SocketReader _reader;
+  final String peerId;
+  final String peerName;
+  final String peerOs;
+  final SecretKey _txKey;
+  final SecretKey _rxKey;
+  int _txCounter = 0;
+  int _rxCounter = 0;
+  Future<void> _sendChain = Future.value();
+  bool _closed = false;
+
+  /// Set when the link was created by pairing: the key to persist.
+  List<int>? newPairKey;
+
+  InternetAddress get remoteAddress => _sock.remoteAddress;
+
+  static List<int> _nonce(int dir, int counter) {
+    final b = ByteData(12)
+      ..setUint32(0, dir)
+      ..setUint64(4, counter);
+    return b.buffer.asUint8List();
+  }
+
+  /// Sends [msg]; frames are encrypted and written strictly in call order.
+  Future<void> send(Map<String, dynamic> msg) {
+    final f = _sendChain.then((_) async {
+      if (_closed) return;
+      final plain = utf8.encode(jsonEncode(msg));
+      final box = await _aead.encrypt(plain,
+          secretKey: _txKey, nonce: _nonce(1, _txCounter++));
+      final body = [...box.cipherText, ...box.mac.bytes];
+      final head = ByteData(4)..setUint32(0, body.length);
+      _sock
+        ..add(head.buffer.asUint8List())
+        ..add(body);
+    });
+    _sendChain = f.catchError((_) {});
+    return f;
+  }
+
+  /// Next decrypted message, or null when the peer closed the link.
+  Future<Map<String, dynamic>?> receive() async {
+    if (_reader.isDone) return null;
+    final Uint8List head;
+    try {
+      head = await _reader.takeExact(4);
+    } on Object {
+      return null;
+    }
+    final len = ByteData.sublistView(head).getUint32(0);
+    if (len < 16 || len > 16 * 1024 * 1024) {
+      throw const FormatException('Ogiltig ram');
+    }
+    final body = await _reader.takeExact(len);
+    final plain = await _aead.decrypt(
+      SecretBox(body.sublist(0, len - 16),
+          nonce: _nonce(1, _rxCounter++), mac: Mac(body.sublist(len - 16))),
+      secretKey: _rxKey,
+    );
+    return jsonDecode(utf8.decode(plain)) as Map<String, dynamic>;
+  }
+
+  void close() {
+    _closed = true;
+    _sock.destroy();
+  }
+
+  // ------------------------------------------------------------- handshake
+
+  /// Connects to a peer. If [lookup] has no key for the peer, pairing runs
+  /// and [confirm] is asked.
+  static Future<SecureLink> connect({
+    required InternetAddress host,
+    int port = kLinkPort,
+    required String myId,
+    required String myName,
+    required String myOs,
+    required String expectPeerId,
+    required KeyLookup lookup,
+    required ConfirmPairing confirm,
+  }) async {
+    final s = await Socket.connect(host, port,
+        timeout: const Duration(seconds: 5));
+    s.setOption(SocketOption.tcpNoDelay, true);
+    try {
+      return await _handshake(s, true, myId, myName, myOs, lookup, confirm,
+          expectPeerId: expectPeerId);
+    } on Object {
+      s.destroy();
+      rethrow;
+    }
+  }
+
+  /// Runs the responder side of the handshake on an accepted socket.
+  static Future<SecureLink> accept(
+    Socket s, {
+    required String myId,
+    required String myName,
+    required String myOs,
+    required KeyLookup lookup,
+    required ConfirmPairing confirm,
+  }) async {
+    s.setOption(SocketOption.tcpNoDelay, true);
+    try {
+      return await _handshake(s, false, myId, myName, myOs, lookup, confirm);
+    } on Object {
+      s.destroy();
+      rethrow;
+    }
+  }
+
+  static Future<SecureLink> _handshake(
+    Socket s,
+    bool initiator,
+    String myId,
+    String myName,
+    String myOs,
+    KeyLookup lookup,
+    ConfirmPairing confirm, {
+    String? expectPeerId,
+  }) async {
+    final r = SocketReader(s);
+    final myNonce = randomBytes(16);
+    SimpleKeyPair? kp;
+    Map<String, dynamic> hello(List<int>? pub) => {
+          't': 'hello',
+          'v': kProtocolVersion,
+          'id': myId,
+          'name': myName,
+          'os': myOs,
+          'nonce': base64Encode(myNonce),
+          if (pub != null) 'pub': base64Encode(pub),
+        };
+
+    Map<String, dynamic> theirs;
+    List<int>? key;
+    if (initiator) {
+      key = lookup(expectPeerId!);
+      if (key == null) {
+        kp = await _x25519.newKeyPair();
+        writeFrame(s, hello((await kp.extractPublicKey()).bytes));
+      } else {
+        writeFrame(s, hello(null));
+      }
+      theirs = await _readHello(r);
+      if (theirs['id'] != expectPeerId) {
+        throw const SocketException('Fel enhet svarade');
+      }
+    } else {
+      theirs = await _readHello(r);
+      final pairing = theirs['pub'] != null;
+      if (pairing) {
+        kp = await _x25519.newKeyPair();
+        writeFrame(s, hello((await kp.extractPublicKey()).bytes));
+      } else {
+        key = lookup(theirs['id'] as String);
+        if (key == null) {
+          writeFrame(s, {'t': 'error', 'error': 'not-paired'});
+          await s.flush();
+          throw const SocketException('Okänd enhet försökte ansluta');
+        }
+        writeFrame(s, hello(null));
+      }
+    }
+
+    final peerId = theirs['id'] as String;
+    final peerName = theirs['name'] as String? ?? 'Okänd';
+    final peerOs = theirs['os'] as String? ?? '';
+    final theirNonce = base64Decode(theirs['nonce'] as String);
+    final nI = initiator ? myNonce : theirNonce;
+    final nR = initiator ? theirNonce : myNonce;
+
+    List<int>? newKey;
+    if (kp != null) {
+      // Pairing: X25519, then both users compare a short code.
+      final theirPub = theirs['pub'];
+      if (theirPub == null) throw const SocketException('Parkoppling avbröts');
+      final shared = await _x25519.sharedSecretKey(
+        keyPair: kp,
+        remotePublicKey: SimplePublicKey(base64Decode(theirPub as String),
+            type: KeyPairType.x25519),
+      );
+      final sharedBytes = await shared.extractBytes();
+      final salt = [...nI, ...nR];
+      final sas = await _derive(sharedBytes, salt, 'omnidrop-sas');
+      final code = (ByteData.sublistView(Uint8List.fromList(sas))
+                  .getUint32(0) %
+              1000000)
+          .toString()
+          .padLeft(6, '0');
+      newKey = await _derive(sharedBytes, salt, 'omnidrop-pair-key');
+
+      // Listen for the peer's verdict while our user decides.
+      final theirVerdict = _readPair(r);
+      final ok = await confirm(
+          PairingOffer(code, newKey, peerId, peerName, peerOs));
+      writeFrame(s, {'t': 'pair', 'ok': ok});
+      await s.flush();
+      if (!ok || !await theirVerdict) {
+        throw const SocketException('Parkopplingen godkändes inte');
+      }
+      key = newKey;
+    }
+
+    final kI2R = await _derive(key!, [...nI, ...nR], 'omnidrop-i2r');
+    final kR2I = await _derive(key, [...nI, ...nR], 'omnidrop-r2i');
+    final link = SecureLink._(
+      s,
+      r,
+      peerId,
+      peerName,
+      peerOs,
+      SecretKey(initiator ? kI2R : kR2I),
+      SecretKey(initiator ? kR2I : kI2R),
+    )..newPairKey = newKey;
+
+    // Prove both sides hold the key before anything else is accepted.
+    await link.send({'t': 'auth'});
+    final a = await link
+        .receive()
+        .timeout(const Duration(seconds: 10))
+        .catchError((Object _) => null);
+    if (a == null || a['t'] != 'auth') {
+      link.close();
+      throw const SocketException('Fel nyckel – parkoppla igen');
+    }
+    return link;
+  }
+
+  static Future<Map<String, dynamic>> _readHello(SocketReader r) async {
+    final m = await r.readFrame().timeout(const Duration(seconds: 10));
+    if (m == null) throw const SocketException('Anslutningen stängdes');
+    if (m['t'] == 'error') {
+      throw SocketException(m['error'] == 'not-paired'
+          ? 'Den andra enheten känner inte igen oss – parkoppla igen'
+          : '${m['error']}');
+    }
+    if (m['t'] != 'hello') throw const FormatException('Oväntat svar');
+    return m;
+  }
+
+  static Future<bool> _readPair(SocketReader r) async {
+    try {
+      final m = await r.readFrame().timeout(const Duration(minutes: 3));
+      return m != null && m['t'] == 'pair' && m['ok'] == true;
+    } on Object {
+      return false;
+    }
+  }
+}

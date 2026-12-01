@@ -12,14 +12,14 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
       - run: flutter build windows --release
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: OmniDrop-Windows
           path: build/windows/x64/runner/Release/
@@ -27,7 +27,7 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: |
           sudo apt-get update
           sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev
@@ -39,7 +39,7 @@ jobs:
       - name: Kärntest (2 GB med avbrott och återupptagning)
         run: dart run tool/bench.dart 2048
       - run: flutter build linux --release
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: OmniDrop-Linux
           path: build/linux/x64/release/bundle/
@@ -47,8 +47,8 @@ jobs:
   android:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
@@ -58,7 +58,65 @@ jobs:
           channel: stable
           cache: true
       - run: flutter build apk --release
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: OmniDrop-Android
           path: build/app/outputs/flutter-apk/app-release.apk
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter build macos --release
+      - name: Packa .app (bevarar symlänkar)
+        run: cd build/macos/Build/Products/Release && ditto -c -k --keepParent omnidrop.app "$GITHUB_WORKSPACE/OmniDrop-macOS.zip"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: OmniDrop-macOS
+          path: OmniDrop-macOS.zip
+
+  release:
+    needs: [windows, linux, android, macos]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: dl
+      - name: Packa filer
+        run: |
+          mkdir out
+          (cd dl/OmniDrop-Windows && zip -qr ../../out/OmniDrop-Windows.zip .)
+          (cd dl/OmniDrop-Linux && tar -czf ../../out/OmniDrop-Linux.tar.gz .)
+          cp dl/OmniDrop-Android/app-release.apk out/OmniDrop-Android.apk
+          cp dl/OmniDrop-macOS/OmniDrop-macOS.zip out/
+          ls -la out
+      - name: Skapa release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.0.${{ github.run_number }}"
+          cat > notes.md <<NOTES
+          **Ladda ner för din enhet:**
+
+          | Enhet | Fil | Så här |
+          |---|---|---|
+          | Windows | OmniDrop-Windows.zip | Packa upp, kör \`omnidrop.exe\`. SmartScreen: *Mer information → Kör ändå*. Brandvägg: *Privata nätverk*. |
+          | macOS | OmniDrop-macOS.zip | Packa upp, högerklicka på appen → *Öppna* första gången. |
+          | Android | OmniDrop-Android.apk | Öppna filen på telefonen och tillåt installation. |
+          | Linux | OmniDrop-Linux.tar.gz | Packa upp, kör \`./omnidrop\`. |
+
+          Version byggd från ${GITHUB_SHA::7}.
+          NOTES
+          gh release create "$TAG" out/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "OmniDrop $TAG" \
+            --notes-file notes.md

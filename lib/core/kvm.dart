@@ -193,6 +193,11 @@ class KvmService {
 
   KvmRole role = KvmRole.idle;
   bool nativeReady = false;
+
+  /// Whether the other computer can take over the mouse (e.g. a Mac
+  /// without the Accessibility permission cannot). We never hand over the
+  /// mouse to a computer that can't move it.
+  bool peerReady = false;
   String? status;
   List<List<double>> myScreens = [];
   List<List<double>> peerScreens = [];
@@ -244,7 +249,13 @@ class KvmService {
     if (nativeReady) return;
     try {
       nativeReady = await backend.start();
-      if (nativeReady) await _applyVirtual(force: true);
+      if (nativeReady) {
+        await _applyVirtual(force: true);
+        await _link?.send({'t': 'ready', 'ok': true});
+      } else if (myScreens.isEmpty) {
+        // Screen sizes need no permission; the peer needs them to draw us.
+        myScreens = await backend.screens();
+      }
     } on Object {
       nativeReady = false;
     }
@@ -506,9 +517,17 @@ class KvmService {
     }
     status = null;
     role = KvmRole.idle;
+    peerReady = false;
     _notify();
     unawaited(_readLoop(link));
-    if (myScreens.isEmpty && nativeReady) myScreens = await backend.screens();
+    if (myScreens.isEmpty) {
+      try {
+        myScreens = await backend.screens();
+      } on Object {
+        // not available
+      }
+    }
+    await link.send({'t': 'ready', 'ok': nativeReady});
     await link.send({'t': 'screens', 'screens': myScreens});
     if (pairs[link.peerId]?.spanSet ?? false) await _sendLayout();
     await _arm();
@@ -517,7 +536,7 @@ class KvmService {
   Future<void> _arm() async {
     final p = activePair;
     if (!nativeReady) return;
-    if (_link == null || p == null) {
+    if (_link == null || p == null || !peerReady) {
       await backend.arm({});
       return;
     }
@@ -542,6 +561,7 @@ class KvmService {
     }
     if (_link == link) {
       _link = null;
+      peerReady = false;
       await _resetRole();
       peerScreens = [];
       await _arm();
@@ -592,6 +612,7 @@ class KvmService {
         if (link == null ||
             p == null ||
             side != p.side ||
+            !peerReady ||
             role == KvmRole.controlled) {
           await backend.stopRemote(side, pos);
           return;
@@ -698,6 +719,14 @@ class KvmService {
           await _releaseHeld();
           _notify();
         }
+      case 'ready':
+        peerReady = m['ok'] == true;
+        if (!peerReady && role == KvmRole.controlling && p != null) {
+          role = KvmRole.idle;
+          await backend.stopRemote(p.side, 0.5);
+        }
+        await _arm();
+        _notify();
       case 'clip':
         final t = m['text'] as String;
         _lastClip = t;

@@ -25,6 +25,17 @@ std::wstring ExeDir() {
   return p.substr(0, p.find_last_of(L"\\/"));
 }
 
+// %TEMP%\omnidrop-vdd.log – the app shows its last line if install fails.
+void Log(const char* step, bool ok) {
+  const DWORD err = ok ? 0 : GetLastError();
+  wchar_t tmp[MAX_PATH];
+  GetTempPathW(MAX_PATH, tmp);
+  std::ofstream f(std::wstring(tmp) + L"omnidrop-vdd.log",
+                  std::ios::binary | std::ios::app);
+  f << step << (ok ? ": ok" : ": FEL") << " (kod 0x" << std::hex << err
+    << std::dec << ")\r\n";
+}
+
 bool HasOurHardwareId(HDEVINFO set, SP_DEVINFO_DATA* d) {
   wchar_t buf[2048];
   DWORD type = 0, size = 0;
@@ -93,8 +104,10 @@ std::wstring FindInf(const std::wstring& dir, int depth = 0) {
 
 int Install(int width, int height) {
   const std::wstring inf = FindInf(ExeDir() + L"\\vdd");
+  Log("Hittar drivrutinsfiler (vdd\\...\\MttVDD.inf)", !inf.empty());
   if (inf.empty()) return kFailed;
   WriteSettings(width, height);
+  Log("Skriver C:\\VirtualDisplayDriver\\vdd_settings.xml", true);
 
   if (!IsInstalled()) {
     // A root-enumerated device node for the driver to attach to (what
@@ -105,12 +118,14 @@ int Install(int width, int height) {
     d.cbSize = sizeof(d);
     bool ok = SetupDiCreateDeviceInfoW(set, L"Display", &GUID_DEVCLASS_DISPLAY,
                                        nullptr, nullptr, DICD_GENERATE_ID, &d);
+    Log("Skapar enhet", ok);
     // REG_MULTI_SZ: the literal's own terminator plus this one.
     static const wchar_t ids[] = L"Root\\MttVDD\0";
     ok = ok && SetupDiSetDeviceRegistryPropertyW(
                    set, &d, SPDRP_HARDWAREID,
                    reinterpret_cast<const BYTE*>(ids), sizeof(ids));
     ok = ok && SetupDiCallClassInstaller(DIF_REGISTERDEVICE, set, &d);
+    Log("Registrerar enhet", ok);
     SetupDiDestroyDeviceInfoList(set);
     if (!ok) return kFailed;
   }
@@ -118,10 +133,11 @@ int Install(int width, int height) {
   // Windows shows its own "install this device software?" prompt here,
   // naming the publisher (SignPath Foundation).
   BOOL reboot = FALSE;
-  if (!UpdateDriverForPlugAndPlayDevicesW(nullptr, kHardwareId, inf.c_str(),
-                                          INSTALLFLAG_FORCE, &reboot)) {
-    return kFailed;
-  }
+  const bool installed = UpdateDriverForPlugAndPlayDevicesW(
+                             nullptr, kHardwareId, inf.c_str(),
+                             INSTALLFLAG_FORCE, &reboot) != FALSE;
+  Log("Installerar drivrutin", installed);
+  if (!installed) return kFailed;
   return reboot ? kRebootNeeded : kOk;
 }
 

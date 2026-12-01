@@ -215,6 +215,22 @@ class _KvmPageState extends State<KvmPage> {
       (true, KvmRole.idle) => ('Ansluten till ${pair.name}', Colors.green),
     };
     return [
+      if (kvm.connected && !kvm.peerReady)
+        Card(
+          color: cs.errorContainer,
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Text(
+              pair.os == 'macos'
+                  ? 'Musen kan inte gå över än: ${pair.name} saknar behörighet. '
+                        'Öppna OmniDrop på Macen → musikonen → Öppna '
+                        'inställningar, och slå på OmniDrop under Hjälpmedel.'
+                  : 'Musen kan inte gå över än: OmniDrop på ${pair.name} kan '
+                        'inte styra musen. Starta om OmniDrop där.',
+              style: TextStyle(color: cs.onErrorContainer),
+            ),
+          ),
+        ),
       Row(
         children: [
           Icon(Icons.circle, size: 12, color: color),
@@ -555,7 +571,16 @@ class _VirtualCardState extends State<_VirtualCard> {
       }
       final code = await input.vddWait();
       if (code == 1) {
-        _snack('Installationen misslyckades.');
+        var detail = '';
+        try {
+          final log = File('${Platform.environment['TEMP']}\\omnidrop-vdd.log')
+              .readAsLinesSync()
+              .where((l) => l.trim().isNotEmpty);
+          detail = log.isEmpty ? '' : ': ${log.last}';
+        } on Object {
+          // no log
+        }
+        _snack('Installationen misslyckades$detail');
       } else {
         setState(() => _installing = 'Startar den virtuella skärmen…');
         String? mon;

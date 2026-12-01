@@ -11,6 +11,7 @@ class FakeBackend implements InputBackend {
   FakeBackend(this.name, this.size);
   final String name;
   final List<double> size;
+  bool ok = true; // false = like a Mac without the Accessibility permission
   final calls = <String>[];
   final _ev = StreamController<Map<String, dynamic>>.broadcast();
   void fire(Map<String, dynamic> e) => _ev.add(e);
@@ -18,7 +19,7 @@ class FakeBackend implements InputBackend {
   @override
   Stream<Map<String, dynamic>> get events => _ev.stream;
   @override
-  Future<bool> start() async => true;
+  Future<bool> start() async => ok;
   @override
   Future<List<List<double>>> screens() async => [
     [0, 0, ...size],
@@ -274,6 +275,37 @@ Future<void> main() async {
     () => mb.calls.any((c) => c.startsWith('stopRemote $pcSide')),
     'tappad anslutning ger tillbaka pekaren',
   );
+
+  // 11. A Mac without permission: it still shows its real size, but the PC
+  // must never hand the mouse over to it.
+  final mc = FakeBackend('mac2', [1440, 900])..ok = false;
+  final c = KvmService(
+    myId: 'ccc',
+    myName: 'Mac utan behörighet',
+    myOs: 'macos',
+    backend: mc,
+    port: 48824,
+    portOf: (_) => 48823,
+    addressOf: (_) => InternetAddress.loopbackIPv4,
+    confirmPairing: (_) async => true,
+    persist: () {},
+  );
+  await c.start();
+  b.portOf = (_) => 48824;
+  await b.pairWith('ccc', InternetAddress.loopbackIPv4, 'right');
+  await until(
+    () => b.peerScreens.isNotEmpty && b.peerScreens[0][2] == 1440,
+    'Macens riktiga storlek kommer fram trots saknad behörighet',
+  );
+  check(!b.peerReady, 'PC:n vet att Macen inte kan ta emot musen');
+  mb.calls.clear();
+  mb.fire({'t': 'edge', 'side': 'right', 'pos': 0.5, 'src': 'local'});
+  await until(
+    () => mb.calls.contains('stopRemote right 0.50'),
+    'PC:n behåller musen i stället för att tappa den',
+  );
+  check(b.role == KvmRole.idle, 'PC:n styr inte Macen');
+  await c.stop();
 
   await b.stop();
   stdout.writeln(failures == 0 ? '\nALLT OK' : '\n$failures FEL');

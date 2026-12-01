@@ -177,7 +177,10 @@ class Node {
   }
 
   Future<void> _handleOffer(
-      Socket s, SocketReader r, Map<String, dynamic> m) async {
+    Socket s,
+    SocketReader r,
+    Map<String, dynamic> m,
+  ) async {
     final files = [
       for (final f in (m['files'] as List).cast<Map<String, dynamic>>())
         FileEntry(
@@ -196,7 +199,9 @@ class Node {
 
     bool ok;
     try {
-      ok = await onOffer(IncomingOffer(t, m['from'] as String, s.remoteAddress));
+      ok = await onOffer(
+        IncomingOffer(t, m['from'] as String, s.remoteAddress),
+      );
     } on Object {
       ok = false;
     }
@@ -223,10 +228,12 @@ class Node {
     t._start();
     writeFrame(s, {'type': 'answer', 'accept': true, 'have': inc.haveJson()});
     _notify();
-    unawaited(inc.watchControl(r).whenComplete(() {
-      _incoming.remove(t.id);
-      _notify();
-    }));
+    unawaited(
+      inc.watchControl(r).whenComplete(() {
+        _incoming.remove(t.id);
+        _notify();
+      }),
+    );
     inc.checkComplete();
   }
 
@@ -234,11 +241,17 @@ class Node {
 
   /// Sends [files] to [host]:[port]. Returns the transfer immediately; watch
   /// [changes] for progress.
-  Transfer send(InternetAddress host, int port, List<FileEntry> files,
-      {String peerName = ''}) {
+  Transfer send(
+    InternetAddress host,
+    int port,
+    List<FileEntry> files, {
+    String peerName = '',
+  }) {
     final rnd = Random.secure();
-    final tid = List.generate(16, (_) => rnd.nextInt(16).toRadixString(16))
-        .join();
+    final tid = List.generate(
+      16,
+      (_) => rnd.nextInt(16).toRadixString(16),
+    ).join();
     final t = Transfer(
       id: tid,
       direction: Direction.send,
@@ -263,8 +276,11 @@ class Node {
       _notify();
     };
     try {
-      final ctrl = await Socket.connect(host, port,
-          timeout: const Duration(seconds: 10));
+      final ctrl = await Socket.connect(
+        host,
+        port,
+        timeout: const Duration(seconds: 10),
+      );
       sockets.add(ctrl);
       ctrl.setOption(SocketOption.tcpNoDelay, true);
       final cr = SocketReader(ctrl);
@@ -279,14 +295,19 @@ class Node {
       final ans = await cr.readFrame();
       if (ans == null || ans['accept'] != true) {
         t._finish(
-            ans?['error'] != null ? TransferStatus.failed : TransferStatus.declined,
-            ans?['error'] as String?);
+          ans?['error'] != null
+              ? TransferStatus.failed
+              : TransferStatus.declined,
+          ans?['error'] as String?,
+        );
         ctrl.destroy();
         _notify();
         return;
       }
       // Build the work queue, skipping chunks the receiver already has.
-      final have = (ans['have'] as List).map((e) => (e as List).cast<int>().toSet()).toList();
+      final have = (ans['have'] as List)
+          .map((e) => (e as List).cast<int>().toSet())
+          .toList();
       final queue = <(int, int)>[];
       for (var fi = 0; fi < t.files.length; fi++) {
         final n = chunkCount(t.files[fi].size);
@@ -325,8 +346,11 @@ class Node {
 
       var next = 0;
       Future<void> worker() async {
-        final s = await Socket.connect(host, port,
-            timeout: const Duration(seconds: 10));
+        final s = await Socket.connect(
+          host,
+          port,
+          timeout: const Duration(seconds: 10),
+        );
         sockets.add(s);
         s.setOption(SocketOption.tcpNoDelay, true);
         writeFrame(s, {'type': 'data', 'tid': t.id});
@@ -339,7 +363,9 @@ class Node {
             final off = ci * kChunkSize;
             final len = _chunkLen(f.size, ci);
             writeFrame(s, {'type': 'chunk', 'f': fi, 'c': ci, 'len': len});
-            await s.addStream(_readRange(raf, off, len, (n) => t.bytesDone += n));
+            await s.addStream(
+              _readRange(raf, off, len, (n) => t.bytesDone += n),
+            );
           }
           writeFrame(s, {'type': 'end'});
           await s.flush();
@@ -352,7 +378,7 @@ class Node {
       }
 
       await Future.wait([
-        for (var i = 0; i < min(kStreams, queue.length); i++) worker()
+        for (var i = 0; i < min(kStreams, queue.length); i++) worker(),
       ]);
       await completed.future;
       ctrl.destroy();
@@ -371,7 +397,11 @@ class Node {
 int _chunkLen(int size, int ci) => min(kChunkSize, size - ci * kChunkSize);
 
 Stream<List<int>> _readRange(
-    RandomAccessFile raf, int off, int len, void Function(int) onRead) async* {
+  RandomAccessFile raf,
+  int off,
+  int len,
+  void Function(int) onRead,
+) async* {
   await raf.setPosition(off);
   var left = len;
   while (left > 0) {
@@ -460,12 +490,12 @@ class _Incoming {
         if (m == null || m['type'] == 'end') break;
         if (m['type'] != 'chunk') throw const FormatException('Oväntad ram');
         final fi = m['f'] as int, ci = m['c'] as int, len = m['len'] as int;
-        if (fi < 0 || fi >= t.files.length ||
+        if (fi < 0 ||
+            fi >= t.files.length ||
             len != _chunkLen(t.files[fi].size, ci)) {
           throw const FormatException('Ogiltig chunk');
         }
-        final raf =
-            rafs[fi] ??= await _parts[fi].open(mode: FileMode.append);
+        final raf = rafs[fi] ??= await _parts[fi].open(mode: FileMode.append);
         await raf.setPosition(ci * kChunkSize);
         final bb = BytesBuilder(copy: false);
         var left = len;
@@ -525,7 +555,9 @@ class _Incoming {
         await File(dest).parent.create(recursive: true);
         await _parts[i].rename(dest);
         final key = fnv64('$senderId|$rel|${t.files[i].size}');
-        await File('$_partDir/$key.chunks').delete().catchError((_) => File(''));
+        await File('$_partDir/$key.chunks')
+            .delete()
+            .catchError((_) => File(''));
         firstDest ??= dest;
       }
       t.savedTo = t.files.length == 1 ? firstDest : node.downloadDir;

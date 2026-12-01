@@ -29,15 +29,17 @@ class OmniDropApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       theme: ThemeData(colorSchemeSeed: seed, useMaterial3: true),
       darkTheme: ThemeData(
-          colorSchemeSeed: seed,
-          brightness: Brightness.dark,
-          useMaterial3: true),
+        colorSchemeSeed: seed,
+        brightness: Brightness.dark,
+        useMaterial3: true,
+      ),
       home: const HomePage(),
     );
   }
 }
 
-bool get isDesktop => Platform.isMacOS || Platform.isWindows || Platform.isLinux;
+bool get isDesktop =>
+    Platform.isMacOS || Platform.isWindows || Platform.isLinux;
 
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
@@ -81,22 +83,28 @@ class _HomePageState extends State<HomePage> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('${t.title} · ${fmtBytes(t.totalBytes)}',
-                style: Theme.of(c).textTheme.titleMedium),
+            Text(
+              '${t.title} · ${fmtBytes(t.totalBytes)}',
+              style: Theme.of(c).textTheme.titleMedium,
+            ),
             const SizedBox(height: 8),
             for (final f in t.files.take(6))
-              Text('• ${f.relPath}  (${fmtBytes(f.size)})',
-                  overflow: TextOverflow.ellipsis),
+              Text(
+                '• ${f.relPath}  (${fmtBytes(f.size)})',
+                overflow: TextOverflow.ellipsis,
+              ),
             if (t.files.length > 6) Text('… och ${t.files.length - 6} till'),
           ],
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(c, false),
-              child: const Text('Neka')),
+            onPressed: () => Navigator.pop(c, false),
+            child: const Text('Neka'),
+          ),
           FilledButton(
-              onPressed: () => Navigator.pop(c, true),
-              child: const Text('Ta emot')),
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('Ta emot'),
+          ),
         ],
       ),
     );
@@ -105,8 +113,12 @@ class _HomePageState extends State<HomePage> {
 
   // ------------------------------------------------------------------ send
 
-  Future<void> _sendTo(InternetAddress addr, int port, String name,
-      {bool folder = false}) async {
+  Future<void> _sendTo(
+    InternetAddress addr,
+    int port,
+    String name, {
+    bool folder = false,
+  }) async {
     final entries = <FileEntry>[];
     if (folder) {
       final dir = await FilePicker.getDirectoryPath();
@@ -123,14 +135,20 @@ class _HomePageState extends State<HomePage> {
           // loading it into memory.
           final tmp = await getTemporaryDirectory();
           final f = File(
-              '${tmp.path}/${DateTime.now().microsecondsSinceEpoch}_${p.name}');
+            '${tmp.path}/${DateTime.now().microsecondsSinceEpoch}_${p.name}',
+          );
           final sink = f.openWrite();
           await sink.addStream(p.readAsByteStream());
           await sink.close();
           path = f.path;
         }
-        entries.add(FileEntry(
-            relPath: p.name, size: await File(path).length(), localPath: path));
+        entries.add(
+          FileEntry(
+            relPath: p.name,
+            size: await File(path).length(),
+            localPath: path,
+          ),
+        );
       }
     }
     if (entries.isEmpty) return;
@@ -142,16 +160,21 @@ class _HomePageState extends State<HomePage> {
     final choice = await showModalBottomSheet<String>(
       context: context,
       builder: (c) => SafeArea(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          ListTile(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
               leading: const Icon(Icons.insert_drive_file_outlined),
               title: const Text('Skicka filer'),
-              onTap: () => Navigator.pop(c, 'files')),
-          ListTile(
+              onTap: () => Navigator.pop(c, 'files'),
+            ),
+            ListTile(
               leading: const Icon(Icons.folder_outlined),
               title: const Text('Skicka en mapp'),
-              onTap: () => Navigator.pop(c, 'folder')),
-        ]),
+              onTap: () => Navigator.pop(c, 'folder'),
+            ),
+          ],
+        ),
       ),
     );
     if (choice != null) {
@@ -159,8 +182,12 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  Future<void> _sendGuarded(InternetAddress addr, int port, String name,
-      {bool folder = false}) async {
+  Future<void> _sendGuarded(
+    InternetAddress addr,
+    int port,
+    String name, {
+    bool folder = false,
+  }) async {
     try {
       await _sendTo(addr, port, name, folder: folder);
     } on Object catch (e) {
@@ -172,17 +199,34 @@ class _HomePageState extends State<HomePage> {
 
   static const _clipboard = MethodChannel('omnidrop/clipboard');
 
+  static String get _copyHint {
+    if (Platform.isMacOS) return 'Markera filer i Finder och tryck ⌘C först.';
+    if (Platform.isWindows) {
+      return 'Markera filer i Utforskaren och tryck Ctrl+C först.';
+    }
+    if (Platform.isLinux) {
+      return 'Markera filer i filhanteraren och tryck Ctrl+C först.';
+    }
+    if (Platform.isIOS) {
+      return 'Håll inne en fil i Filer eller en bild i Bilder och välj Kopiera.';
+    }
+    return 'Kopiera en fil eller bild i en annan app först.';
+  }
+
   /// ⌘V / "Klistra in": sends files copied in Finder.
   Future<void> _paste() async {
     List<String> paths;
     try {
       paths = await _clipboard.invokeListMethod<String>('filePaths') ?? [];
     } on MissingPluginException {
-      _snack('Klistra in stöds än så länge bara på Mac.');
+      _snack('Klistra in stöds inte på den här enheten.');
+      return;
+    } on PlatformException catch (e) {
+      _snack('Kunde inte läsa urklipp: ${e.message}');
       return;
     }
     if (paths.isEmpty) {
-      _snack('Inga filer i urklipp. Markera filer i Finder och tryck ⌘C först.');
+      _snack('Inga filer i urklipp. $_copyHint');
       return;
     }
     final List<FileEntry> entries;
@@ -206,28 +250,38 @@ class _HomePageState extends State<HomePage> {
     final choice = await showModalBottomSheet<Object>(
       context: context,
       builder: (c) => SafeArea(
-        child: Column(mainAxisSize: MainAxisSize.min, children: [
-          ListTile(
-            title: Text('Skicka $what (${fmtBytes(total)}) till:',
-                style: Theme.of(c).textTheme.titleMedium),
-          ),
-          for (final p in peers)
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
             ListTile(
-              leading: Icon(_osIcon(p.os)),
-              title: Text(p.name),
-              subtitle: Text(p.address.address),
-              onTap: () => Navigator.pop(c, p),
+              title: Text(
+                'Skicka $what (${fmtBytes(total)}) till:',
+                style: Theme.of(c).textTheme.titleMedium,
+              ),
             ),
-          ListTile(
-            leading: const Icon(Icons.lan_outlined),
-            title: const Text('Annan enhet via IP…'),
-            onTap: () => Navigator.pop(c, 'ip'),
-          ),
-        ]),
+            for (final p in peers)
+              ListTile(
+                leading: Icon(_osIcon(p.os)),
+                title: Text(p.name),
+                subtitle: Text(p.address.address),
+                onTap: () => Navigator.pop(c, p),
+              ),
+            ListTile(
+              leading: const Icon(Icons.lan_outlined),
+              title: const Text('Annan enhet via IP…'),
+              onTap: () => Navigator.pop(c, 'ip'),
+            ),
+          ],
+        ),
       ),
     );
     if (choice is Peer) {
-      app.node.send(choice.address, choice.port, entries, peerName: choice.name);
+      app.node.send(
+        choice.address,
+        choice.port,
+        entries,
+        peerName: choice.name,
+      );
     } else if (choice == 'ip') {
       final t = await _askIp();
       if (t != null) app.node.send(t.$1, t.$2, entries, peerName: t.$3);
@@ -251,7 +305,8 @@ class _HomePageState extends State<HomePage> {
           keyboardType: TextInputType.url,
           decoration: const InputDecoration(
             hintText: '192.168.1.42  eller  85.12.3.4:47821',
-            helperText: 'Över internet: mottagaren måste öppna port 47821\n'
+            helperText:
+                'Över internet: mottagaren måste öppna port 47821\n'
                 '(port forwarding) eller ha IPv6.',
             helperMaxLines: 3,
           ),
@@ -259,10 +314,13 @@ class _HomePageState extends State<HomePage> {
         ),
         actions: [
           TextButton(
-              onPressed: () => Navigator.pop(c), child: const Text('Avbryt')),
+            onPressed: () => Navigator.pop(c),
+            child: const Text('Avbryt'),
+          ),
           FilledButton(
-              onPressed: () => Navigator.pop(c, ctrl.text),
-              child: const Text('Fortsätt')),
+            onPressed: () => Navigator.pop(c, ctrl.text),
+            child: const Text('Fortsätt'),
+          ),
         ],
       ),
     );
@@ -289,13 +347,15 @@ class _HomePageState extends State<HomePage> {
       builder: (c) => AlertDialog(
         title: const Text('Enhetens namn'),
         content: TextField(
-            controller: ctrl,
-            autofocus: true,
-            onSubmitted: (v) => Navigator.pop(c, v)),
+          controller: ctrl,
+          autofocus: true,
+          onSubmitted: (v) => Navigator.pop(c, v),
+        ),
         actions: [
           FilledButton(
-              onPressed: () => Navigator.pop(c, ctrl.text),
-              child: const Text('Spara')),
+            onPressed: () => Navigator.pop(c, ctrl.text),
+            child: const Text('Spara'),
+          ),
         ],
       ),
     );
@@ -329,10 +389,7 @@ class _HomePageState extends State<HomePage> {
         const SingleActivator(LogicalKeyboardKey.keyV, meta: true): _paste,
         const SingleActivator(LogicalKeyboardKey.keyV, control: true): _paste,
       },
-      child: Focus(
-        autofocus: true,
-        child: _scaffold(context, cs, peers),
-      ),
+      child: Focus(autofocus: true, child: _scaffold(context, cs, peers)),
     );
   }
 
@@ -341,12 +398,15 @@ class _HomePageState extends State<HomePage> {
       appBar: AppBar(
         title: const Text('OmniDrop'),
         actions: [
-          if (Platform.isMacOS)
-            IconButton(
-              tooltip: 'Klistra in filer (⌘V)',
-              icon: const Icon(Icons.content_paste),
-              onPressed: _paste,
-            ),
+          IconButton(
+            tooltip: Platform.isMacOS
+                ? 'Klistra in filer (⌘V)'
+                : isDesktop
+                ? 'Klistra in filer (Ctrl+V)'
+                : 'Klistra in filer',
+            icon: const Icon(Icons.content_paste),
+            onPressed: _paste,
+          ),
           IconButton(
             tooltip: 'Sök igen',
             icon: const Icon(Icons.refresh),
@@ -371,39 +431,51 @@ class _HomePageState extends State<HomePage> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Row(children: [
-                        Icon(_osIcon(Platform.operatingSystem),
-                            color: cs.primary),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Text(app.name,
-                              style: Theme.of(context).textTheme.titleLarge),
-                        ),
-                        IconButton(
+                      Row(
+                        children: [
+                          Icon(
+                            _osIcon(Platform.operatingSystem),
+                            color: cs.primary,
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              app.name,
+                              style: Theme.of(context).textTheme.titleLarge,
+                            ),
+                          ),
+                          IconButton(
                             tooltip: 'Byt namn',
                             onPressed: _editName,
-                            icon: const Icon(Icons.edit_outlined)),
-                      ]),
+                            icon: const Icon(Icons.edit_outlined),
+                          ),
+                        ],
+                      ),
                       const SizedBox(height: 4),
                       SelectableText(
                         app.addresses.isEmpty
                             ? 'Inget nätverk'
                             : 'Min adress: ${app.addresses.join('  ·  ')}'
-                                '   (port ${app.node.port})',
+                                  '   (port ${app.node.port})',
                         style: TextStyle(color: cs.onSurfaceVariant),
                       ),
                       const SizedBox(height: 4),
-                      Row(children: [
-                        Expanded(
-                          child: Text('Sparar i: ${app.downloadDir}',
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              'Sparar i: ${app.downloadDir}',
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(color: cs.onSurfaceVariant)),
-                        ),
-                        if (isDesktop)
-                          TextButton(
+                              style: TextStyle(color: cs.onSurfaceVariant),
+                            ),
+                          ),
+                          if (isDesktop)
+                            TextButton(
                               onPressed: _pickDownloadDir,
-                              child: const Text('Ändra')),
-                      ]),
+                              child: const Text('Ändra'),
+                            ),
+                        ],
+                      ),
                       SwitchListTile(
                         contentPadding: EdgeInsets.zero,
                         title: const Text('Ta emot automatiskt'),
@@ -424,20 +496,23 @@ class _HomePageState extends State<HomePage> {
               if (peers.isEmpty)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 16),
-                  child: Row(children: [
-                    const SizedBox(
+                  child: Row(
+                    children: [
+                      const SizedBox(
                         width: 18,
                         height: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2)),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Text(
-                        'Letar… Öppna OmniDrop på en annan enhet i samma '
-                        'nätverk, eller tryck "Via IP".',
-                        style: TextStyle(color: cs.onSurfaceVariant),
+                        child: CircularProgressIndicator(strokeWidth: 2),
                       ),
-                    ),
-                  ]),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Text(
+                          'Letar… Öppna OmniDrop på en annan enhet i samma '
+                          'nätverk, eller tryck "Via IP".',
+                          style: TextStyle(color: cs.onSurfaceVariant),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               for (final p in peers) _peerTile(p),
               const SizedBox(height: 16),
@@ -451,14 +526,14 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _peerTile(Peer p) => Card(
-        child: ListTile(
-          leading: CircleAvatar(child: Icon(_osIcon(p.os))),
-          title: Text(p.name),
-          subtitle: Text('${p.address.address} · ${_osName(p.os)}'),
-          trailing: const Icon(Icons.send),
-          onTap: () => _sendMenu(p.address, p.port, p.name),
-        ),
-      );
+    child: ListTile(
+      leading: CircleAvatar(child: Icon(_osIcon(p.os))),
+      title: Text(p.name),
+      subtitle: Text('${p.address.address} · ${_osName(p.os)}'),
+      trailing: const Icon(Icons.send),
+      onTap: () => _sendMenu(p.address, p.port, p.name),
+    ),
+  );
 }
 
 class _Header extends StatelessWidget {
@@ -467,9 +542,9 @@ class _Header extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Padding(
-        padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
-        child: Text(text, style: Theme.of(context).textTheme.titleSmall),
-      );
+    padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+    child: Text(text, style: Theme.of(context).textTheme.titleSmall),
+  );
 }
 
 class _TransferCard extends StatelessWidget {
@@ -479,10 +554,12 @@ class _TransferCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final running = t.status == TransferStatus.running ||
+    final running =
+        t.status == TransferStatus.running ||
         t.status == TransferStatus.waiting;
-    final arrow =
-        t.direction == Direction.send ? Icons.north_east : Icons.south_west;
+    final arrow = t.direction == Direction.send
+        ? Icons.north_east
+        : Icons.south_west;
     String sub;
     switch (t.status) {
       case TransferStatus.waiting:
@@ -492,14 +569,17 @@ class _TransferCard extends StatelessWidget {
       case TransferStatus.running:
         final sp = t.speed;
         final eta = sp > 0 ? (t.totalBytes - t.bytesDone) / sp : 0;
-        sub = '${fmtBytes(t.bytesDone)} av ${fmtBytes(t.totalBytes)} · '
+        sub =
+            '${fmtBytes(t.bytesDone)} av ${fmtBytes(t.totalBytes)} · '
             '${fmtBytes(sp)}/s · ${_fmtDur(eta.round())} kvar';
       case TransferStatus.done:
         final s = t.elapsed.inMilliseconds / 1000;
-        sub = 'Klar · ${fmtBytes(t.totalBytes)} på ${s.toStringAsFixed(1)} s'
+        sub =
+            'Klar · ${fmtBytes(t.totalBytes)} på ${s.toStringAsFixed(1)} s'
             '${s > 0 ? ' (${fmtBytes(t.totalBytes / s)}/s)' : ''}';
       case TransferStatus.failed:
-        sub = 'Misslyckades: ${t.error ?? ''}  – skicka igen för att '
+        sub =
+            'Misslyckades: ${t.error ?? ''}  – skicka igen för att '
             'fortsätta där den slutade';
       case TransferStatus.declined:
         sub = 'Nekad';
@@ -512,31 +592,34 @@ class _TransferCard extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(children: [
-              Icon(arrow, size: 18, color: cs.primary),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  '${t.title}  ${t.direction == Direction.send ? '→' : '←'} '
-                  '${t.peerName}',
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.titleSmall,
+            Row(
+              children: [
+                Icon(arrow, size: 18, color: cs.primary),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '${t.title}  ${t.direction == Direction.send ? '→' : '←'} '
+                    '${t.peerName}',
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleSmall,
+                  ),
                 ),
-              ),
-              if (running)
-                IconButton(
+                if (running)
+                  IconButton(
                     tooltip: 'Avbryt',
                     onPressed: t.cancel,
-                    icon: const Icon(Icons.close)),
-              if (t.status == TransferStatus.done &&
-                  t.savedTo != null &&
-                  isDesktop)
-                IconButton(
-                  tooltip: 'Visa i mapp',
-                  onPressed: () => _reveal(t.savedTo!),
-                  icon: const Icon(Icons.folder_open_outlined),
-                ),
-            ]),
+                    icon: const Icon(Icons.close),
+                  ),
+                if (t.status == TransferStatus.done &&
+                    t.savedTo != null &&
+                    isDesktop)
+                  IconButton(
+                    tooltip: 'Visa i mapp',
+                    onPressed: () => _reveal(t.savedTo!),
+                    icon: const Icon(Icons.folder_open_outlined),
+                  ),
+              ],
+            ),
             const SizedBox(height: 8),
             Padding(
               padding: const EdgeInsets.only(right: 8),
@@ -546,11 +629,14 @@ class _TransferCard extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 6),
-            Text(sub,
-                style: TextStyle(
-                    color: t.status == TransferStatus.failed
-                        ? cs.error
-                        : cs.onSurfaceVariant)),
+            Text(
+              sub,
+              style: TextStyle(
+                color: t.status == TransferStatus.failed
+                    ? cs.error
+                    : cs.onSurfaceVariant,
+              ),
+            ),
           ],
         ),
       ),
@@ -563,7 +649,8 @@ void _reveal(String path) {
     unawaited(Process.run('open', ['-R', path]));
   } else if (Platform.isWindows) {
     unawaited(
-        Process.run('explorer', ['/select,', path.replaceAll('/', '\\')]));
+      Process.run('explorer', ['/select,', path.replaceAll('/', '\\')]),
+    );
   } else if (Platform.isLinux) {
     unawaited(Process.run('xdg-open', [File(path).parent.path]));
   }
@@ -576,22 +663,22 @@ String _fmtDur(int s) {
 }
 
 IconData _osIcon(String os) => switch (os) {
-      'android' => Icons.phone_android,
-      'ios' => Icons.phone_iphone,
-      'macos' => Icons.laptop_mac,
-      'windows' => Icons.laptop_windows,
-      'linux' => Icons.computer,
-      _ => Icons.devices,
-    };
+  'android' => Icons.phone_android,
+  'ios' => Icons.phone_iphone,
+  'macos' => Icons.laptop_mac,
+  'windows' => Icons.laptop_windows,
+  'linux' => Icons.computer,
+  _ => Icons.devices,
+};
 
 String _osName(String os) => switch (os) {
-      'android' => 'Android',
-      'ios' => 'iOS',
-      'macos' => 'macOS',
-      'windows' => 'Windows',
-      'linux' => 'Linux',
-      _ => os,
-    };
+  'android' => 'Android',
+  'ios' => 'iOS',
+  'macos' => 'macOS',
+  'windows' => 'Windows',
+  'linux' => 'Linux',
+  _ => os,
+};
 
 /// Turns file and folder paths into transfer entries. Folders keep their
 /// structure under their own name.
@@ -604,17 +691,28 @@ Future<List<FileEntry>> entriesFromPaths(List<String> paths) async {
     final name = path.split(Platform.pathSeparator).last;
     final type = await FileSystemEntity.type(path, followLinks: true);
     if (type == FileSystemEntityType.directory) {
-      await for (final e
-          in Directory(path).list(recursive: true, followLinks: false)) {
+      await for (final e in Directory(
+        path,
+      ).list(recursive: true, followLinks: false)) {
         if (e is File) {
           final rel = e.path.substring(path.length).replaceAll('\\', '/');
-          out.add(FileEntry(
-              relPath: '$name$rel', size: await e.length(), localPath: e.path));
+          out.add(
+            FileEntry(
+              relPath: '$name$rel',
+              size: await e.length(),
+              localPath: e.path,
+            ),
+          );
         }
       }
     } else if (type == FileSystemEntityType.file) {
-      out.add(FileEntry(
-          relPath: name, size: await File(path).length(), localPath: path));
+      out.add(
+        FileEntry(
+          relPath: name,
+          size: await File(path).length(),
+          localPath: path,
+        ),
+      );
     }
   }
   return out;

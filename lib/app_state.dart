@@ -31,14 +31,16 @@ class AppState {
     Map<String, dynamic> s = {};
     if (await _settingsFile.exists()) {
       try {
-        s = jsonDecode(await _settingsFile.readAsString())
-            as Map<String, dynamic>;
+        s = jsonDecode(
+          await _settingsFile.readAsString(),
+        ) as Map<String, dynamic>;
       } on Object {
         s = {};
       }
     }
     final rnd = Random.secure();
-    id = s['id'] as String? ??
+    id =
+        s['id'] as String? ??
         List.generate(16, (_) => rnd.nextInt(16).toRadixString(16)).join();
     name = s['name'] as String? ?? _defaultName(id);
     autoAccept = s['autoAccept'] as bool? ?? false;
@@ -71,12 +73,14 @@ class AppState {
   }
 
   Future<void> save() async {
-    await _settingsFile.writeAsString(jsonEncode({
-      'id': id,
-      'name': name,
-      'autoAccept': autoAccept,
-      'downloadDir': downloadDir,
-    }));
+    await _settingsFile.writeAsString(
+      jsonEncode({
+        'id': id,
+        'name': name,
+        'autoAccept': autoAccept,
+        'downloadDir': downloadDir,
+      }),
+    );
   }
 
   Future<void> rename(String n) async {
@@ -106,7 +110,8 @@ class AppState {
       port = int.parse(host.substring(i + 1));
       host = host.substring(0, i);
     }
-    final addr = InternetAddress.tryParse(host) ??
+    final addr =
+        InternetAddress.tryParse(host) ??
         (await InternetAddress.lookup(host)).first;
     return (addr, port);
   }
@@ -116,7 +121,9 @@ class AppState {
     if (Platform.isAndroid) return 'Android $tag';
     if (Platform.isIOS) return 'iPhone/iPad $tag';
     final h = Platform.localHostname.replaceAll(RegExp(r'\.local$'), '');
-    return h.isEmpty || h == 'localhost' ? '${Platform.operatingSystem} $tag' : h;
+    return h.isEmpty || h == 'localhost'
+        ? '${Platform.operatingSystem} $tag'
+        : h;
   }
 
   static Future<String> _defaultDownloadDir() async {
@@ -128,7 +135,8 @@ class AppState {
       return (await getApplicationDocumentsDirectory()).path;
     }
     final dl = await getDownloadsDirectory();
-    final home = Platform.environment['HOME'] ??
+    final home =
+        Platform.environment['HOME'] ??
         Platform.environment['USERPROFILE'] ??
         '.';
     return '${dl?.path ?? '$home/Downloads'}${Platform.pathSeparator}OmniDrop';

@@ -1,8 +1,50 @@
 #include "flutter_window.h"
 
+#include <flutter/standard_method_codec.h>
+#include <shellapi.h>
+
 #include <optional>
+#include <string>
 
 #include "flutter/generated_plugin_registrant.h"
+
+namespace {
+
+std::string WideToUtf8(const std::wstring& w) {
+  if (w.empty()) return std::string();
+  int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(),
+                                static_cast<int>(w.size()), nullptr, 0,
+                                nullptr, nullptr);
+  std::string s(len, '\0');
+  WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()),
+                      s.data(), len, nullptr, nullptr);
+  return s;
+}
+
+// Paths of files/folders copied in Explorer (CF_HDROP).
+flutter::EncodableList ClipboardFilePaths() {
+  flutter::EncodableList paths;
+  if (!OpenClipboard(nullptr)) return paths;
+  HANDLE handle = GetClipboardData(CF_HDROP);
+  if (handle) {
+    HDROP drop = static_cast<HDROP>(GlobalLock(handle));
+    if (drop) {
+      UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+      for (UINT i = 0; i < count; i++) {
+        UINT len = DragQueryFileW(drop, i, nullptr, 0);
+        std::wstring path(len + 1, L'\0');
+        DragQueryFileW(drop, i, path.data(), len + 1);
+        path.resize(len);
+        paths.push_back(flutter::EncodableValue(WideToUtf8(path)));
+      }
+      GlobalUnlock(handle);
+    }
+  }
+  CloseClipboard();
+  return paths;
+}
+
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -25,6 +67,21 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+
+  clipboard_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "omnidrop/clipboard",
+          &flutter::StandardMethodCodec::GetInstance());
+  clipboard_channel_->SetMethodCallHandler(
+      [](const flutter::MethodCall<flutter::EncodableValue>& call,
+         std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+             result) {
+        if (call.method_name() == "filePaths") {
+          result->Success(flutter::EncodableValue(ClipboardFilePaths()));
+        } else {
+          result->NotImplemented();
+        }
+      });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -40,6 +97,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  clipboard_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }

@@ -4,6 +4,59 @@
 
 #include "flutter/generated_plugin_registrant.h"
 
+#include <cstring>
+
+// Adds local paths for every file:// URI in |uris| to |list|.
+static void append_file_uris(FlValue* list, gchar** uris) {
+  for (gchar** u = uris; u != nullptr && *u != nullptr; u++) {
+    gchar* path = g_filename_from_uri(*u, nullptr, nullptr);
+    if (path != nullptr) {
+      fl_value_append_take(list, fl_value_new_string(path));
+      g_free(path);
+    }
+  }
+}
+
+// Paths of files/folders copied in Files, Dolphin, Thunar etc.
+static FlValue* clipboard_file_paths() {
+  FlValue* list = fl_value_new_list();
+  GtkClipboard* clipboard = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+  gchar** uris = gtk_clipboard_wait_for_uris(clipboard);
+  if (uris != nullptr) {
+    append_file_uris(list, uris);
+    g_strfreev(uris);
+    return list;
+  }
+  // GNOME Files may only offer its own format: "copy\nfile:///a\nfile:///b".
+  GtkSelectionData* data = gtk_clipboard_wait_for_contents(
+      clipboard, gdk_atom_intern_static_string("x-special/gnome-copied-files"));
+  if (data != nullptr) {
+    gint len = 0;
+    const guchar* raw = gtk_selection_data_get_data_with_length(data, &len);
+    if (raw != nullptr && len > 0) {
+      g_autofree gchar* text = g_strndup(reinterpret_cast<const gchar*>(raw), len);
+      gchar** lines = g_strsplit(text, "\n", -1);
+      append_file_uris(list, lines);
+      g_strfreev(lines);
+    }
+    gtk_selection_data_free(data);
+  }
+  return list;
+}
+
+static void clipboard_method_cb(FlMethodChannel* channel,
+                                FlMethodCall* method_call,
+                                gpointer user_data) {
+  g_autoptr(FlMethodResponse) response = nullptr;
+  if (strcmp(fl_method_call_get_name(method_call), "filePaths") == 0) {
+    g_autoptr(FlValue) paths = clipboard_file_paths();
+    response = FL_METHOD_RESPONSE(fl_method_success_response_new(paths));
+  } else {
+    response = FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());
+  }
+  fl_method_call_respond(method_call, response, nullptr);
+}
+
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
@@ -33,7 +86,7 @@ static void my_application_activate(GApplication* application) {
   // gtk_header_bar_set_show_close_button(header_bar, TRUE);
   // gtk_window_set_titlebar(window, GTK_WIDGET(header_bar));
 
-  gtk_window_set_title(window, "omnidrop");
+  gtk_window_set_title(window, "OmniDrop");
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
   fl_dart_project_set_dart_entrypoint_arguments(
@@ -55,6 +108,14 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_realize(GTK_WIDGET(view));
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+
+  // Kept alive for the lifetime of the app.
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  FlMethodChannel* clipboard_channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+      "omnidrop/clipboard", FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(
+      clipboard_channel, clipboard_method_cb, nullptr, nullptr);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }

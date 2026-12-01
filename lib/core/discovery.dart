@@ -52,14 +52,14 @@ class Discovery {
   int _tick = 0;
 
   Map<String, dynamic> _me(String t) => {
-        't': t,
-        'app': 'omnidrop',
-        'v': kProtocolVersion,
-        'id': id,
-        'name': name,
-        'os': Platform.operatingSystem,
-        'port': tcpPort,
-      };
+    't': t,
+    'app': 'omnidrop',
+    'v': kProtocolVersion,
+    'id': id,
+    'name': name,
+    'os': Platform.operatingSystem,
+    'port': tcpPort,
+  };
 
   bool _stopped = false;
 
@@ -110,8 +110,7 @@ class Discovery {
       }
       await _heartbeat();
     });
-    _sweepTimer =
-        Timer.periodic(const Duration(seconds: 20), (_) => sweep());
+    _sweepTimer = Timer.periodic(const Duration(seconds: 20), (_) => sweep());
     unawaited(_heartbeat());
     unawaited(sweep());
   }

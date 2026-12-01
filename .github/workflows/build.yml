@@ -65,6 +65,7 @@ jobs:
 
   macos:
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: subosito/flutter-action@v2
@@ -82,7 +83,11 @@ jobs:
 
   release:
     needs: [windows, linux, android, macos]
-    if: github.event_name == 'push'
+    # Publish even if GitHub had no free Mac runner; the Mac zip is then left out.
+    if: >-
+      !cancelled() && github.event_name == 'push' &&
+      needs.windows.result == 'success' && needs.linux.result == 'success' &&
+      needs.android.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -96,7 +101,7 @@ jobs:
           (cd dl/OmniDrop-Windows && zip -qr ../../out/OmniDrop-Windows.zip .)
           (cd dl/OmniDrop-Linux && tar -czf ../../out/OmniDrop-Linux.tar.gz .)
           cp dl/OmniDrop-Android/app-release.apk out/OmniDrop-Android.apk
-          cp dl/OmniDrop-macOS/OmniDrop-macOS.zip out/
+          if [ -f dl/OmniDrop-macOS/OmniDrop-macOS.zip ]; then cp dl/OmniDrop-macOS/OmniDrop-macOS.zip out/; fi
           ls -la out
       - name: Skapa release
         env:

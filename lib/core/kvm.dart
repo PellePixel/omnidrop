@@ -40,15 +40,15 @@ abstract class InputBackend {
   /// Being controlled: put the cursor at the nearest on-screen point.
   Future<void> warpTo(double x, double y);
 
-  /// The stand-in display for the other computer, if any ([x, y, w, h]).
-  Future<List<double>?> virtualScreen();
+  /// The stand-in displays for the other computer ([x, y, w, h] each).
+  Future<List<List<double>>> virtualScreens();
 
-  /// macOS: create/remove a virtual display of [w]×[h] points.
-  /// Windows: use [monitor] (from a virtual display driver) as stand-in.
+  /// macOS: create one virtual display per size in [sizes] ([w, h]), i.e.
+  /// one per screen of the other computer. Windows: use [monitor] (from the
+  /// virtual display driver) as stand-in, set to the first size if possible.
   Future<bool> setVirtual({
     required bool enable,
-    double w = 0,
-    double h = 0,
+    List<List<double>> sizes = const [],
     String name = '',
     String? monitor,
   });
@@ -57,8 +57,9 @@ abstract class InputBackend {
   /// ({device, adapter, w, h, primary}).
   Future<List<Map<String, dynamic>>> monitors();
 
-  /// Moves the stand-in display so its top-left is at [x], [y].
-  Future<void> placeVirtual(double x, double y) async {}
+  /// Moves the stand-in displays so their top-left corners are at
+  /// [origins] ([x, y] each, same order as [virtualScreens]).
+  Future<void> placeVirtual(List<List<double>> origins) async {}
 
   /// Native state for diagnostics.
   Future<Map<String, dynamic>> debug() async => {};
@@ -198,12 +199,40 @@ class KvmService {
 
   /// Windows: device name (\\.\DISPLAYn) of the virtual display driver's monitor.
   String? virtualMonitor;
-  List<double>? virtualRect;
+  List<List<double>> virtualScreens = [];
+  List<double>? get virtualRect => unionOf(virtualScreens);
   String? _virtualApplied;
 
-  /// Where the stand-in display was last seen/placed; a different position
-  /// means the user moved it in the OS settings.
-  List<double>? _lastVirtualRect;
+  /// Where the stand-in displays were last seen/placed; a different position
+  /// means the user moved one in the OS settings.
+  List<List<double>>? _lastVirtual;
+
+  static bool _sameScreens(List<List<double>>? a, List<List<double>>? b) {
+    if (a == null || b == null || a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!_sameRect(a[i], b[i])) return false;
+    }
+    return true;
+  }
+
+  /// Where each stand-in display should be, from the layout: on macOS one
+  /// per peer screen (so nothing overlaps our own), on Windows one for the
+  /// peer's whole desktop.
+  List<List<double>> _expectedVirtual() {
+    final p = activePair, r = p?.rect, tu = unionOf(peerScreens);
+    if (r == null || tu == null) return [];
+    if (myOs == 'windows') return [r];
+    final k = r[2] / tu[2];
+    return [
+      for (final s in peerScreens)
+        [
+          (r[0] + (s[0] - tu[0]) * k).roundToDouble(),
+          (r[1] + (s[1] - tu[1]) * k).roundToDouble(),
+          (s[2] * k).roundToDouble(),
+          (s[3] * k).roundToDouble(),
+        ],
+    ];
+  }
 
   /// The peer's diagnostics, fetched over the link (for troubleshooting).
   Map<String, dynamic>? peerDiagnostics;
@@ -230,6 +259,37 @@ class KvmService {
   String? _lastClip;
   StreamSubscription<Map<String, dynamic>>? _evSub;
   int _ticks = 0;
+
+  // Motion is merged while the previous packet is on its way, so a 1000 Hz
+  // mouse never builds a queue (that is what makes it feel choppy).
+  double _mx = 0, _my = 0;
+  bool _moveInFlight = false;
+
+  void _queueMove(double dx, double dy) {
+    _mx += dx;
+    _my += dy;
+    if (_moveInFlight) return;
+    _moveInFlight = true;
+    unawaited(() async {
+      try {
+        while (_mx != 0 || _my != 0) {
+          final f = _sendPendingMove();
+          if (f != null) await f;
+        }
+      } finally {
+        _moveInFlight = false;
+      }
+    }());
+  }
+
+  /// Sends merged motion now (before a click/key, to keep the order).
+  Future<void>? _sendPendingMove() {
+    if (_mx == 0 && _my == 0) return null;
+    final m = {'t': 'move', 'dx': _mx, 'dy': _my};
+    _mx = 0;
+    _my = 0;
+    return _link?.send(m);
+  }
 
   PairInfo? get activePair => activePeer == null ? null : pairs[activePeer];
 
@@ -468,31 +528,40 @@ class KvmService {
 
   // ------------------------------------------------------- virtual display
 
-  /// Creates/removes the stand-in display to match the current settings.
+  /// Creates/removes the stand-in displays to match the current settings.
   Future<void> _applyVirtual({bool force = false}) async {
     if (!nativeReady) return;
     final p = activePair;
     var key = 'off';
-    var w = 0.0, h = 0.0;
+    var sizes = <List<double>>[];
     if (virtualMode && p != null) {
-      if (myOs == 'windows') {
-        key = 'mon:$virtualMonitor';
-      } else if (p.rect != null) {
-        w = p.rect![2].roundToDouble();
-        h = p.rect![3].roundToDouble();
-        key = '${w}x$h:${p.name}';
+      final want = _expectedVirtual();
+      final tu = unionOf(peerScreens);
+      if (want.isNotEmpty && tu != null) {
+        // Windows: the driver's monitor gets the peer's real size (1:1).
+        final s = myScale / peerScale;
+        sizes = myOs == 'windows'
+            ? [
+                [(tu[2] * s).roundToDouble(), (tu[3] * s).roundToDouble()],
+              ]
+            : [
+                for (final v in want)
+                  [v[2].roundToDouble(), v[3].roundToDouble()],
+              ];
+        key = myOs == 'windows'
+            ? 'mon:$virtualMonitor:${sizes.first}'
+            : '$sizes:${p.name}';
       } else {
-        key = _virtualApplied ?? 'off'; // wait until we know its size
+        key = _virtualApplied ?? 'off'; // wait until we know the sizes
       }
     }
     if (force || key != _virtualApplied) {
       _virtualApplied = key;
-      _lastVirtualRect = null;
+      _lastVirtual = null;
       try {
         await backend.setVirtual(
           enable: key != 'off',
-          w: w,
-          h: h,
+          sizes: sizes,
           name: p == null ? 'OmniDrop' : 'OmniDrop – ${p.name}',
           monitor: virtualMonitor,
         );
@@ -503,45 +572,67 @@ class KvmService {
     await _refreshScreens();
   }
 
-  /// Puts the stand-in display where the layout says the peer is.
+  /// Puts the stand-in displays where the layout says the peer is.
   Future<void> _placeVirtualFromLayout() async {
-    final p = activePair, v = virtualRect;
-    if (p?.rect == null || v == null) return;
-    final want = [
-      p!.rect![0].roundToDouble(),
-      p.rect![1].roundToDouble(),
-      v[2],
-      v[3],
+    final want = _expectedVirtual();
+    if (want.isEmpty || virtualScreens.length != want.length) return;
+    final origins = [
+      for (final w in want) [w[0], w[1]],
     ];
-    if (_sameRect(want, v)) {
-      _lastVirtualRect = v;
-      return;
+    var same = true;
+    for (var i = 0; i < want.length; i++) {
+      if ((origins[i][0] - virtualScreens[i][0]).abs() > 0.5 ||
+          (origins[i][1] - virtualScreens[i][1]).abs() > 0.5) {
+        same = false;
+      }
     }
-    _lastVirtualRect = want; // so the resulting screen event isn't a "move"
-    _log('flyttar virtuell skärm till ${_fmt(want)}');
-    await backend.placeVirtual(want[0], want[1]);
-    virtualRect = await backend.virtualScreen();
-    _lastVirtualRect = virtualRect ?? want;
+    if (!same) {
+      _log(
+        'flyttar virtuell skärm till '
+        '${origins.map((o) => o.map((v) => v.round()).join(',')).join(' ')}',
+      );
+      await backend.placeVirtual(origins);
+      virtualScreens = await backend.virtualScreens();
+    }
+    _lastVirtual = virtualScreens;
   }
 
-  /// Re-reads our screens; a moved stand-in display becomes the layout.
+  /// Re-reads our screens; a moved stand-in display moves the layout.
   Future<void> _refreshScreens() async {
     await _readScreens();
-    virtualRect = nativeReady && virtualMode
-        ? await backend.virtualScreen()
-        : null;
-    final p = activePair, v = virtualRect;
-    if (v == null) _lastVirtualRect = null;
-    if (p != null && v != null) {
-      if (_lastVirtualRect == null && p.rect != null) {
-        // Just created: put it where the computers are already arranged.
+    virtualScreens = nativeReady && virtualMode
+        ? await backend.virtualScreens()
+        : [];
+    final p = activePair;
+    if (virtualScreens.isEmpty) _lastVirtual = null;
+    if (p != null && virtualScreens.isNotEmpty) {
+      final last = _lastVirtual;
+      if ((last == null || last.length != virtualScreens.length) &&
+          p.rect != null) {
+        // Just created: put them where the computers are already arranged.
         await _placeVirtualFromLayout();
-      } else if (!_sameRect(v, _lastVirtualRect)) {
-        // Moved (or resized) in the OS display settings.
-        _lastVirtualRect = v;
-        _log('virtuell skärm flyttad i inställningarna → ${_fmt(v)}');
-        await setRect(v);
-        return;
+      } else if (last != null && !_sameScreens(virtualScreens, last)) {
+        // The user moved one in the OS display settings: shift the whole
+        // layout by the same amount (Windows: adopt its rect as is).
+        _lastVirtual = virtualScreens;
+        List<double>? rect;
+        if (myOs == 'windows') {
+          rect = virtualScreens.first;
+        } else {
+          for (var i = 0; i < last.length && rect == null; i++) {
+            final dx = virtualScreens[i][0] - last[i][0];
+            final dy = virtualScreens[i][1] - last[i][1];
+            if (dx.abs() > 0.5 || dy.abs() > 0.5) {
+              final r = p.rect!;
+              rect = [r[0] + dx, r[1] + dy, r[2], r[3]];
+            }
+          }
+        }
+        if (rect != null) {
+          _log('virtuell skärm flyttad i inställningarna → ${_fmt(rect)}');
+          await setRect(rect);
+          return;
+        }
       }
     }
     await _ensureDefaultRect();
@@ -709,20 +800,23 @@ class KvmService {
         }
       case 'move':
         if (role == KvmRole.controlling) {
-          await link?.send({'t': 'move', 'dx': e['dx'], 'dy': e['dy']});
+          _queueMove((e['dx'] as num).toDouble(), (e['dy'] as num).toDouble());
         }
       case 'btn':
         if (role == KvmRole.controlling) {
+          unawaited(_sendPendingMove());
           await link?.send({'t': 'btn', 'b': e['b'], 'd': e['d']});
         }
       case 'wheel':
         if (role == KvmRole.controlling) {
+          unawaited(_sendPendingMove());
           await link?.send({'t': 'wheel', 'dx': e['dx'], 'dy': e['dy']});
         }
       case 'key':
         if (role == KvmRole.controlling) {
           final hid = toHid(myOs, e['code'] as int);
           if (hid != null) {
+            unawaited(_sendPendingMove());
             await link?.send({'t': 'key', 'hid': hid, 'd': e['d']});
           }
         }

@@ -15,7 +15,7 @@ class FakeBackend implements InputBackend {
   final String name;
   final List<List<double>> screenList;
   bool ok = true; // false = like a Mac without the Accessibility permission
-  List<double>? virtual;
+  List<List<double>> virtual = [];
   final calls = <String>[];
   final _ev = StreamController<Map<String, dynamic>>.broadcast();
   void fire(Map<String, dynamic> e) => _ev.add(e);
@@ -39,24 +39,35 @@ class FakeBackend implements InputBackend {
   Future<void> warpTo(double x, double y) async =>
       calls.add('warpTo ${_p(x, y)}');
   @override
-  Future<List<double>?> virtualScreen() async => virtual;
+  Future<List<List<double>>> virtualScreens() async => virtual;
   @override
   Future<bool> setVirtual({
     required bool enable,
-    double w = 0,
-    double h = 0,
+    List<List<double>> sizes = const [],
     String name = '',
     String? monitor,
   }) async {
-    calls.add('setVirtual $enable ${w.round()}x${h.round()}');
-    virtual = enable ? [screenList[0][2], 0, w, h] : null; // macOS: right
+    calls.add(
+      'setVirtual $enable ${sizes.map((s) => '${s[0].round()}x${s[1].round()}').join(' ')}',
+    );
+    // macOS puts new displays to the right, stacked from the top.
+    var y = 0.0;
+    virtual = enable
+        ? [
+            for (final s in sizes)
+              [screenList[0][2], (y += s[1]) - s[1], s[0], s[1]],
+          ]
+        : [];
     return true;
   }
 
   @override
-  Future<void> placeVirtual(double x, double y) async {
-    calls.add('placeVirtual ${_p(x, y)}');
-    if (virtual != null) virtual = [x, y, virtual![2], virtual![3]];
+  Future<void> placeVirtual(List<List<double>> origins) async {
+    calls.add('placeVirtual ${origins.map((o) => _p(o[0], o[1])).join(' ')}');
+    virtual = [
+      for (var i = 0; i < virtual.length; i++)
+        [origins[i][0], origins[i][1], virtual[i][2], virtual[i][3]],
+    ];
   }
 
   @override
@@ -213,23 +224,31 @@ Future<void> main() async {
   // already is, and moving it in System Settings moves it everywhere.
   await a.setVirtualMode(true);
   await until(
-    () => ma.calls.contains('setVirtual true 2970x2097'),
-    'virtuell skärm i PC:ns storlek',
+    () => ma.calls.contains('setVirtual true 1920x1080 1050x1680'),
+    'en virtuell skärm per PC-skärm, i rätt storlek',
   );
   await until(
-    () => ma.calls.contains('placeVirtual 0,-2097'),
-    'den placeras där PC:n redan står',
+    () => ma.calls.contains('placeVirtual 0,-1080 1920,-2097'),
+    'de placeras exakt där PC-skärmarna står',
   );
-  ma.virtual = [-2970, 0, 2970, 2097]; // user drags it left of the Mac
+  // The user drags the landscape one to the left of the Mac.
+  ma.virtual = [
+    [-2970, 0, 1920, 1080],
+    ma.virtual[1],
+  ];
   ma.fire({'t': 'screens'});
   await until(
-    () => near(b.activePair!.rect, [2970, -1017, 1440, 900]),
+    () => near(b.activePair!.rect, [2970, 0, 1440, 900]),
     'flytt i Systeminställningar ⇒ PC:n ser Macen till höger',
+  );
+  await until(
+    () => ma.calls.any((c) => c.startsWith('placeVirtual -2970,0 ')),
+    'den andra virtuella skärmen följer med',
   );
   await a.setVirtualMode(false);
   await until(
-    () => ma.calls.contains('setVirtual false 0x0'),
-    'virtuell skärm tas bort',
+    () => ma.calls.contains('setVirtual false '),
+    'virtuella skärmar tas bort',
   );
 
   // 9. Remote diagnostics.

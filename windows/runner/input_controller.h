@@ -50,6 +50,8 @@ class InputController {
   bool EdgePush(POINT p, double dx, double dy, POINT* enter) const;
   POINT Inside(POINT p, int inset = 3) const;
   bool PlaceVirtual(LONG x, LONG y);
+  bool SizeVirtual(DWORD w, DWORD h);
+  std::wstring VirtualDeviceW() const;
 
   void InjectMove(double dx, double dy);
   void InjectButton(int b, bool down);

@@ -192,9 +192,28 @@ void InputController::HandleCall(
                                       EncodableValue(static_cast<double>(cur.y))})},
     }));
   } else if (name == "placeVirtual") {
-    result->Success(EncodableValue(
-        PlaceVirtual(static_cast<LONG>(GetDouble(a, "x", 0)),
-                     static_cast<LONG>(GetDouble(a, "y", 0)))));
+    bool ok = false;
+    if (a) {
+      auto it = a->find(EncodableValue("origins"));
+      if (it != a->end()) {
+        if (auto l = std::get_if<EncodableList>(&it->second)) {
+          if (!l->empty()) {
+            if (auto xy = std::get_if<EncodableList>(&(*l)[0])) {
+              if (xy->size() == 2) {
+                auto num = [](const EncodableValue& x) {
+                  if (auto d = std::get_if<double>(&x)) return *d;
+                  if (auto n = std::get_if<int32_t>(&x)) return double(*n);
+                  return 0.0;
+                };
+                ok = PlaceVirtual(static_cast<LONG>(std::lround(num((*xy)[0]))),
+                                  static_cast<LONG>(std::lround(num((*xy)[1]))));
+              }
+            }
+          }
+        }
+      }
+    }
+    result->Success(EncodableValue(ok));
   } else if (name == "vddInstalled") {
     result->Success(EncodableValue(vdd::IsInstalled()));
   } else if (name == "vddInstall" || name == "vddUninstall") {
@@ -239,20 +258,41 @@ void InputController::HandleCall(
       }));
     }
     result->Success(EncodableValue(list));
-  } else if (name == "virtualScreen") {
+  } else if (name == "virtualScreens") {
+    EncodableList list;
     RECT r;
     if (VirtualRect(&r)) {
-      result->Success(EncodableValue(EncodableList{
+      list.push_back(EncodableValue(EncodableList{
           EncodableValue(static_cast<double>(r.left)),
           EncodableValue(static_cast<double>(r.top)),
           EncodableValue(static_cast<double>(r.right - r.left)),
           EncodableValue(static_cast<double>(r.bottom - r.top))}));
-    } else {
-      result->Success();
     }
+    result->Success(EncodableValue(list));
   } else if (name == "setVirtual") {
     virtual_device_ =
         GetBool(a, "enable", false) ? GetString(a, "monitor", "") : std::string();
+    // Match the other computer's size so the scale is 1:1.
+    if (!virtual_device_.empty() && a) {
+      auto it = a->find(EncodableValue("sizes"));
+      if (it != a->end()) {
+        if (auto l = std::get_if<EncodableList>(&it->second)) {
+          if (!l->empty()) {
+            if (auto wh = std::get_if<EncodableList>(&(*l)[0])) {
+              if (wh->size() == 2) {
+                auto num = [](const EncodableValue& x) {
+                  if (auto d = std::get_if<double>(&x)) return *d;
+                  if (auto n = std::get_if<int32_t>(&x)) return double(*n);
+                  return 0.0;
+                };
+                SizeVirtual(static_cast<DWORD>(num((*wh)[0])),
+                            static_cast<DWORD>(num((*wh)[1])));
+              }
+            }
+          }
+        }
+      }
+    }
     result->Success(EncodableValue(true));
     OnDisplayChange();
   } else if (name == "arm") {
@@ -606,13 +646,41 @@ POINT InputController::Inside(POINT p, int inset) const {
   return best;
 }
 
+std::wstring InputController::VirtualDeviceW() const {
+  if (virtual_device_.empty()) return std::wstring();
+  for (const auto& m : AllMonitors()) {
+    if (Utf8(m.device.c_str()) == virtual_device_) return m.device;
+  }
+  return std::wstring();
+}
+
+// Sets the stand-in monitor's resolution, if the driver offers that mode.
+bool InputController::SizeVirtual(DWORD w, DWORD h) {
+  const std::wstring dev = VirtualDeviceW();
+  if (dev.empty() || w == 0 || h == 0) return false;
+  DEVMODEW cur{};
+  cur.dmSize = sizeof(cur);
+  if (!EnumDisplaySettingsW(dev.c_str(), ENUM_CURRENT_SETTINGS, &cur)) {
+    return false;
+  }
+  if (cur.dmPelsWidth == w && cur.dmPelsHeight == h) return true;
+  DEVMODEW dm{};
+  dm.dmSize = sizeof(dm);
+  for (DWORD i = 0; EnumDisplaySettingsW(dev.c_str(), i, &dm); i++) {
+    if (dm.dmPelsWidth == w && dm.dmPelsHeight == h) {
+      dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+      return ChangeDisplaySettingsExW(dev.c_str(), &dm, nullptr,
+                                      CDS_UPDATEREGISTRY, nullptr) ==
+             DISP_CHANGE_SUCCESSFUL;
+    }
+    dm.dmSize = sizeof(dm);
+  }
+  return false;
+}
+
 // Moves the stand-in monitor in Windows' display arrangement.
 bool InputController::PlaceVirtual(LONG x, LONG y) {
-  if (virtual_device_.empty()) return false;
-  std::wstring dev;
-  for (const auto& m : AllMonitors()) {
-    if (Utf8(m.device.c_str()) == virtual_device_) dev = m.device;
-  }
+  const std::wstring dev = VirtualDeviceW();
   if (dev.empty()) return false;
   DEVMODEW dm{};
   dm.dmSize = sizeof(dm);

@@ -106,9 +106,9 @@ class ChannelInputBackend implements InputBackend {
   }
 
   @override
-  Future<void> placeVirtual(double x, double y) async {
+  Future<void> placeVirtual(List<List<double>> origins) async {
     try {
-      await _ch.invokeMethod('placeVirtual', {'x': x, 'y': y});
+      await _ch.invokeMethod('placeVirtual', {'origins': origins});
     } on Object {
       // not supported on this platform
     }
@@ -121,23 +121,23 @@ class ChannelInputBackend implements InputBackend {
   }
 
   @override
-  Future<List<double>?> virtualScreen() async {
-    final r = await _ch.invokeListMethod<Object?>('virtualScreen');
-    return r == null ? null : [for (final v in r) (v! as num).toDouble()];
+  Future<List<List<double>>> virtualScreens() async {
+    final r = await _ch.invokeListMethod<Object?>('virtualScreens') ?? [];
+    return [
+      for (final s in r) [for (final v in s! as List) (v! as num).toDouble()],
+    ];
   }
 
   @override
   Future<bool> setVirtual({
     required bool enable,
-    double w = 0,
-    double h = 0,
+    List<List<double>> sizes = const [],
     String name = '',
     String? monitor,
   }) async =>
       await _ch.invokeMethod<bool>('setVirtual', {
         'enable': enable,
-        'w': w,
-        'h': h,
+        'sizes': sizes,
         'name': name,
         'monitor': monitor,
       }) ??

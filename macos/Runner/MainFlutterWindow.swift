@@ -60,8 +60,8 @@ final class InputController {
   private var peerRect: CGRect?
 
   // Stand-in display for the other computer (System Settings → Displays).
-  private var virtualDisplay: CGVirtualDisplay?
-  private var virtualID: CGDirectDisplayID?
+  private var virtualDisplays: [CGVirtualDisplay] = []
+  private var virtualIDs: [CGDirectDisplayID] = []
   private var remote = false
   private var cursorHidden = false
   private var escTimes: [TimeInterval] = []
@@ -101,12 +101,13 @@ final class InputController {
       case "monitors":
         result([])
       case "placeVirtual":
-        if let id = self.virtualID {
+        let origins = a["origins"] as? [[Double]] ?? []
+        if !self.virtualIDs.isEmpty {
           var cfg: CGDisplayConfigRef?
           CGBeginDisplayConfiguration(&cfg)
-          CGConfigureDisplayOrigin(
-            cfg, id, Int32((a["x"] as? Double ?? 0).rounded()),
-            Int32((a["y"] as? Double ?? 0).rounded()))
+          for (id, o) in zip(self.virtualIDs, origins) where o.count == 2 {
+            CGConfigureDisplayOrigin(cfg, id, Int32(o[0].rounded()), Int32(o[1].rounded()))
+          }
           CGCompleteDisplayConfiguration(cfg, .permanently)
         }
         result(nil)
@@ -117,22 +118,21 @@ final class InputController {
           "tapEnabled": self.tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false,
           "peerRect": self.peerRect.map { [$0.minX, $0.minY, $0.width, $0.height] } ?? [],
           "remote": self.remote,
-          "virtualID": Int(self.virtualID ?? 0),
+          "virtualIDs": self.virtualIDs.map { Int($0) },
           "displays": self.displays().map { [$0.minX, $0.minY, $0.width, $0.height] },
           "cursor": { let p = CGEvent(source: nil)?.location ?? .zero; return [p.x, p.y] }(),
         ])
-      case "virtualScreen":
-        if let id = self.virtualID {
-          let r = CGDisplayBounds(id)
-          result([r.minX, r.minY, r.width, r.height])
-        } else {
-          result(nil)
-        }
+      case "virtualScreens":
+        result(
+          self.virtualIDs.map {
+            let r = CGDisplayBounds($0)
+            return [r.minX, r.minY, r.width, r.height]
+          })
       case "setVirtual":
         result(
           self.setVirtual(
             enable: a["enable"] as? Bool ?? false,
-            w: Int(a["w"] as? Double ?? 0), h: Int(a["h"] as? Double ?? 0),
+            sizes: a["sizes"] as? [[Double]] ?? [],
             name: a["name"] as? String ?? "OmniDrop"))
       case "arm":
         if let r = a["rect"] as? [Double], r.count == 4 {
@@ -224,7 +224,7 @@ final class InputController {
     if !remote {
       // The cursor never stays on the stand-in display: entering it means
       // crossing to the other computer, otherwise it is pushed back.
-      if isMove, let vid = virtualID, CGDisplayBounds(vid).contains(event.location) {
+      if isMove, virtualIDs.contains(where: { CGDisplayBounds($0).contains(event.location) }) {
         let at = event.location
         if peerRect != nil {
           enterRemote()
@@ -335,37 +335,40 @@ final class InputController {
     var ids = [CGDirectDisplayID](repeating: 0, count: 16)
     var n: UInt32 = 0
     CGGetActiveDisplayList(16, &ids, &n)
-    return ids.prefix(Int(n)).filter { $0 != virtualID }.map { CGDisplayBounds($0) }
+    return ids.prefix(Int(n)).filter { !virtualIDs.contains($0) }.map { CGDisplayBounds($0) }
   }
 
   // MARK: - Virtual display
 
-  private func setVirtual(enable: Bool, w: Int, h: Int, name: String) -> Bool {
-    virtualDisplay = nil  // releasing it removes the display
-    virtualID = nil
-    guard enable, w > 0, h > 0 else {
+  /// One virtual display per screen of the other computer.
+  private func setVirtual(enable: Bool, sizes: [[Double]], name: String) -> Bool {
+    virtualDisplays = []  // releasing them removes the displays
+    virtualIDs = []
+    guard enable else {
       emit(["t": "screens"])
       return true
     }
-    let desc = CGVirtualDisplayDescriptor()
-    desc.queue = DispatchQueue.main
-    desc.name = name
-    desc.maxPixelsWide = UInt32(w)
-    desc.maxPixelsHigh = UInt32(h)
-    // ~96 dpi so macOS draws it at a sensible size in Settings.
-    desc.sizeInMillimeters = CGSize(width: Double(w) * 0.2646, height: Double(h) * 0.2646)
-    desc.vendorID = 0x4F44
-    desc.productID = 0x4D44
-    desc.serialNum = 1
-    desc.terminationHandler = { _, _ in }
-    let display = CGVirtualDisplay(descriptor: desc)
-    let settings = CGVirtualDisplaySettings()
-    settings.hiDPI = 0
-    settings.modes = [CGVirtualDisplayMode(width: UInt32(w), height: UInt32(h), refreshRate: 30)]
-    guard let d = display, d.apply(settings) else { return false }
-    virtualDisplay = d
-    virtualID = d.displayID
-    return true
+    for (i, s) in sizes.enumerated() where s.count == 2 && s[0] > 0 && s[1] > 0 {
+      let w = Int(s[0]), h = Int(s[1])
+      let desc = CGVirtualDisplayDescriptor()
+      desc.queue = DispatchQueue.main
+      desc.name = sizes.count > 1 ? "\(name) (\(i + 1))" : name
+      desc.maxPixelsWide = UInt32(w)
+      desc.maxPixelsHigh = UInt32(h)
+      // ~96 dpi so macOS draws it at a sensible size in Settings.
+      desc.sizeInMillimeters = CGSize(width: Double(w) * 0.2646, height: Double(h) * 0.2646)
+      desc.vendorID = 0x4F44
+      desc.productID = 0x4D44
+      desc.serialNum = UInt32(i + 1)
+      desc.terminationHandler = { _, _ in }
+      let settings = CGVirtualDisplaySettings()
+      settings.hiDPI = 0
+      settings.modes = [CGVirtualDisplayMode(width: UInt32(w), height: UInt32(h), refreshRate: 30)]
+      guard let d = CGVirtualDisplay(descriptor: desc), d.apply(settings) else { continue }
+      virtualDisplays.append(d)
+      virtualIDs.append(d.displayID)
+    }
+    return !virtualIDs.isEmpty
   }
 
   private func desktop() -> CGRect {

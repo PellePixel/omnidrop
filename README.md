@@ -19,7 +19,7 @@ Ingen server, inget konto, ingen mellanhand. Enheterna pratar direkt med varandr
 
 ```bash
 export PATH=~/development/flutter/bin:$PATH
-flutter build macos --release   # build/macos/Build/Products/Release/omnidrop.app
+./tool/build_mac.sh             # bygger och signerar Mac-appen (behåller Hjälpmedel-behörigheten)
 flutter build apk --release     # build/app/outputs/flutter-apk/app-release.apk
 flutter build ios --release     # kräver Apple-utvecklarkonto för att installera på iPhone
 ```

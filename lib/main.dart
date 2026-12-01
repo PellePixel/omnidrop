@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -110,15 +111,7 @@ class _HomePageState extends State<HomePage> {
     if (folder) {
       final dir = await FilePicker.getDirectoryPath();
       if (dir == null) return;
-      final root = Directory(dir);
-      final top = root.uri.pathSegments.where((s) => s.isNotEmpty).last;
-      await for (final e in root.list(recursive: true, followLinks: false)) {
-        if (e is File) {
-          final rel = e.path.substring(dir.length).replaceAll('\\', '/');
-          entries.add(FileEntry(
-              relPath: '$top$rel', size: await e.length(), localPath: e.path));
-        }
-      }
+      entries.addAll(await entriesFromPaths([dir]));
     } else {
       final picked = await FilePicker.pickFiles(
         darwinOptions: const DarwinOptions(copyMedia: false),
@@ -175,7 +168,78 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
+  // ----------------------------------------------------------------- paste
+
+  static const _clipboard = MethodChannel('omnidrop/clipboard');
+
+  /// ⌘V / "Klistra in": sends files copied in Finder.
+  Future<void> _paste() async {
+    List<String> paths;
+    try {
+      paths = await _clipboard.invokeListMethod<String>('filePaths') ?? [];
+    } on MissingPluginException {
+      _snack('Klistra in stöds än så länge bara på Mac.');
+      return;
+    }
+    if (paths.isEmpty) {
+      _snack('Inga filer i urklipp. Markera filer i Finder och tryck ⌘C först.');
+      return;
+    }
+    final List<FileEntry> entries;
+    try {
+      entries = await entriesFromPaths(paths);
+    } on Object catch (e) {
+      _snack('Kunde inte läsa filerna: $e');
+      return;
+    }
+    if (entries.isEmpty) {
+      _snack('Mapparna är tomma.');
+      return;
+    }
+    if (!mounted) return;
+    final total = entries.fold<int>(0, (a, f) => a + f.size);
+    final what = paths.length == 1
+        ? paths.first.split('/').last
+        : '${paths.length} objekt';
+    final peers = app.discovery.peers.values.toList()
+      ..sort((a, b) => a.name.compareTo(b.name));
+    final choice = await showModalBottomSheet<Object>(
+      context: context,
+      builder: (c) => SafeArea(
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          ListTile(
+            title: Text('Skicka $what (${fmtBytes(total)}) till:',
+                style: Theme.of(c).textTheme.titleMedium),
+          ),
+          for (final p in peers)
+            ListTile(
+              leading: Icon(_osIcon(p.os)),
+              title: Text(p.name),
+              subtitle: Text(p.address.address),
+              onTap: () => Navigator.pop(c, p),
+            ),
+          ListTile(
+            leading: const Icon(Icons.lan_outlined),
+            title: const Text('Annan enhet via IP…'),
+            onTap: () => Navigator.pop(c, 'ip'),
+          ),
+        ]),
+      ),
+    );
+    if (choice is Peer) {
+      app.node.send(choice.address, choice.port, entries, peerName: choice.name);
+    } else if (choice == 'ip') {
+      final t = await _askIp();
+      if (t != null) app.node.send(t.$1, t.$2, entries, peerName: t.$3);
+    }
+  }
+
   Future<void> _connectByIp() async {
+    final t = await _askIp();
+    if (t != null) await _sendMenu(t.$1, t.$2, t.$3);
+  }
+
+  Future<(InternetAddress, int, String)?> _askIp() async {
     final ctrl = TextEditingController();
     final input = await showDialog<String>(
       context: context,
@@ -198,17 +262,18 @@ class _HomePageState extends State<HomePage> {
               onPressed: () => Navigator.pop(c), child: const Text('Avbryt')),
           FilledButton(
               onPressed: () => Navigator.pop(c, ctrl.text),
-              child: const Text('Välj filer')),
+              child: const Text('Fortsätt')),
         ],
       ),
     );
-    if (input == null || input.trim().isEmpty) return;
+    if (input == null || input.trim().isEmpty) return null;
     try {
       final (addr, port) = await app.resolve(input);
       app.discovery.probe(addr);
-      await _sendMenu(addr, port, input.trim());
+      return (addr, port, input.trim());
     } on Object catch (e) {
       _snack('Ogiltig adress: $e');
+      return null;
     }
   }
 
@@ -259,10 +324,29 @@ class _HomePageState extends State<HomePage> {
     final cs = Theme.of(context).colorScheme;
     final peers = app.discovery.peers.values.toList()
       ..sort((a, b) => a.name.compareTo(b.name));
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.keyV, meta: true): _paste,
+        const SingleActivator(LogicalKeyboardKey.keyV, control: true): _paste,
+      },
+      child: Focus(
+        autofocus: true,
+        child: _scaffold(context, cs, peers),
+      ),
+    );
+  }
+
+  Widget _scaffold(BuildContext context, ColorScheme cs, List<Peer> peers) {
     return Scaffold(
       appBar: AppBar(
         title: const Text('OmniDrop'),
         actions: [
+          if (Platform.isMacOS)
+            IconButton(
+              tooltip: 'Klistra in filer (⌘V)',
+              icon: const Icon(Icons.content_paste),
+              onPressed: _paste,
+            ),
           IconButton(
             tooltip: 'Sök igen',
             icon: const Icon(Icons.refresh),
@@ -508,3 +592,30 @@ String _osName(String os) => switch (os) {
       'linux' => 'Linux',
       _ => os,
     };
+
+/// Turns file and folder paths into transfer entries. Folders keep their
+/// structure under their own name.
+Future<List<FileEntry>> entriesFromPaths(List<String> paths) async {
+  final out = <FileEntry>[];
+  for (final raw in paths) {
+    final path = raw.endsWith(Platform.pathSeparator) && raw.length > 1
+        ? raw.substring(0, raw.length - 1)
+        : raw;
+    final name = path.split(Platform.pathSeparator).last;
+    final type = await FileSystemEntity.type(path, followLinks: true);
+    if (type == FileSystemEntityType.directory) {
+      await for (final e
+          in Directory(path).list(recursive: true, followLinks: false)) {
+        if (e is File) {
+          final rel = e.path.substring(path.length).replaceAll('\\', '/');
+          out.add(FileEntry(
+              relPath: '$name$rel', size: await e.length(), localPath: e.path));
+        }
+      }
+    } else if (type == FileSystemEntityType.file) {
+      out.add(FileEntry(
+          relPath: name, size: await File(path).length(), localPath: path));
+    }
+  }
+  return out;
+}

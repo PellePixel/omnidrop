@@ -55,9 +55,10 @@ Future<void> main(List<String> args) async {
   final files = [
     for (final e in sizes.entries)
       FileEntry(
-          relPath: e.key,
-          size: e.value,
-          localPath: '${src.path}/${e.key}'),
+        relPath: e.key,
+        size: e.value,
+        localPath: '${src.path}/${e.key}',
+      ),
   ];
   // Phase 1: start, cancel at ~40 %, so the receiver keeps a partial file.
   final t0 = sender.send(InternetAddress.loopbackIPv4, receiver.port, files);
@@ -84,9 +85,11 @@ Future<void> main(List<String> args) async {
   print('sender: ${t.status} ${t.error ?? ''}');
   print('receiver: ${rt.status} ${rt.error ?? ''}');
   final total = sizes.values.reduce((a, b) => a + b);
-  print('${(total / 1e6).toStringAsFixed(0)} MB på '
-      '${sw.elapsedMilliseconds} ms = '
-      '${(total / 1e6 / sw.elapsedMilliseconds * 1000).toStringAsFixed(0)} MB/s');
+  print(
+    '${(total / 1e6).toStringAsFixed(0)} MB på '
+    '${sw.elapsedMilliseconds} ms = '
+    '${(total / 1e6 / sw.elapsedMilliseconds * 1000).toStringAsFixed(0)} MB/s',
+  );
 
   var ok = t.status == TransferStatus.done && rt.status == TransferStatus.done;
   for (final k in sizes.keys) {

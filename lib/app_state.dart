@@ -3,11 +3,15 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'core/discovery.dart';
+import 'core/kvm.dart';
+import 'core/secure_link.dart';
 import 'core/transfer.dart';
 import 'core/wire.dart';
+import 'input_backend.dart';
 
 /// Wires settings, discovery and the transfer node together for the UI.
 class AppState {
@@ -23,6 +27,14 @@ class AppState {
 
   /// Set by the UI to show an accept dialog.
   Future<bool> Function(IncomingOffer)? askUser;
+
+  /// Shared mouse/keyboard (macOS and Windows only).
+  KvmService? kvm;
+  ChannelInputBackend? input;
+  late File _kvmFile;
+
+  /// Set by the UI to show the pairing code dialog.
+  Future<bool> Function(PairingOffer)? askPairing;
 
   Future<void> init() async {
     final support = await getApplicationSupportDirectory();
@@ -70,6 +82,57 @@ class AppState {
     Timer.periodic(const Duration(seconds: 10), (_) async {
       addresses = await localAddresses();
     });
+
+    if (ChannelInputBackend.supported) {
+      _kvmFile = File('${support.path}/kvm.json');
+      await _startKvm();
+    }
+  }
+
+  Future<void> _startKvm() async {
+    input = ChannelInputBackend();
+    final k = KvmService(
+      myId: id,
+      myName: name,
+      myOs: Platform.operatingSystem,
+      backend: input!,
+      addressOf: (peer) => discovery.peers[peer]?.address,
+      confirmPairing: (o) async => await askPairing?.call(o) ?? false,
+      persist: _saveKvm,
+      getClipboard: () async =>
+          (await Clipboard.getData(Clipboard.kTextPlain))?.text,
+      setClipboard: (t) => Clipboard.setData(ClipboardData(text: t)),
+    );
+    try {
+      final j =
+          jsonDecode(await _kvmFile.readAsString()) as Map<String, dynamic>;
+      for (final p in (j['pairs'] as List? ?? [])) {
+        final info = PairInfo.fromJson(p as Map<String, dynamic>);
+        k.pairs[info.id] = info;
+      }
+      k.activePeer = j['active'] as String?;
+    } on Object {
+      // first run
+    }
+    try {
+      await k.start();
+      kvm = k;
+    } on Object {
+      kvm = null; // port taken (second instance)
+    }
+  }
+
+  void _saveKvm() {
+    final k = kvm;
+    if (k == null) return;
+    unawaited(
+      _kvmFile.writeAsString(
+        jsonEncode({
+          'active': k.activePeer,
+          'pairs': [for (final p in k.pairs.values) p.toJson()],
+        }),
+      ),
+    );
   }
 
   Future<void> save() async {
@@ -87,6 +150,7 @@ class AppState {
     name = n.trim().isEmpty ? name : n.trim();
     node.name = name;
     discovery.name = name;
+    kvm?.myName = name;
     await save();
   }
 

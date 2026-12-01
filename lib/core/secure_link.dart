@@ -57,8 +57,15 @@ typedef KeyLookup = List<int>? Function(String peerId);
 /// derived from the long-term key and both nonces, and a counter nonce, so
 /// frames cannot be forged, replayed or reordered.
 class SecureLink {
-  SecureLink._(this._sock, this._reader, this.peerId, this.peerName,
-      this.peerOs, this._txKey, this._rxKey);
+  SecureLink._(
+    this._sock,
+    this._reader,
+    this.peerId,
+    this.peerName,
+    this.peerOs,
+    this._txKey,
+    this._rxKey,
+  );
 
   final Socket _sock;
   final SocketReader _reader;
@@ -89,8 +96,11 @@ class SecureLink {
     final f = _sendChain.then((_) async {
       if (_closed) return;
       final plain = utf8.encode(jsonEncode(msg));
-      final box = await _aead.encrypt(plain,
-          secretKey: _txKey, nonce: _nonce(1, _txCounter++));
+      final box = await _aead.encrypt(
+        plain,
+        secretKey: _txKey,
+        nonce: _nonce(1, _txCounter++),
+      );
       final body = [...box.cipherText, ...box.mac.bytes];
       final head = ByteData(4)..setUint32(0, body.length);
       _sock
@@ -116,8 +126,11 @@ class SecureLink {
     }
     final body = await _reader.takeExact(len);
     final plain = await _aead.decrypt(
-      SecretBox(body.sublist(0, len - 16),
-          nonce: _nonce(1, _rxCounter++), mac: Mac(body.sublist(len - 16))),
+      SecretBox(
+        body.sublist(0, len - 16),
+        nonce: _nonce(1, _rxCounter++),
+        mac: Mac(body.sublist(len - 16)),
+      ),
       secretKey: _rxKey,
     );
     return jsonDecode(utf8.decode(plain)) as Map<String, dynamic>;
@@ -142,12 +155,23 @@ class SecureLink {
     required KeyLookup lookup,
     required ConfirmPairing confirm,
   }) async {
-    final s = await Socket.connect(host, port,
-        timeout: const Duration(seconds: 5));
+    final s = await Socket.connect(
+      host,
+      port,
+      timeout: const Duration(seconds: 5),
+    );
     s.setOption(SocketOption.tcpNoDelay, true);
     try {
-      return await _handshake(s, true, myId, myName, myOs, lookup, confirm,
-          expectPeerId: expectPeerId);
+      return await _handshake(
+        s,
+        true,
+        myId,
+        myName,
+        myOs,
+        lookup,
+        confirm,
+        expectPeerId: expectPeerId,
+      );
     } on Object {
       s.destroy();
       rethrow;
@@ -186,14 +210,14 @@ class SecureLink {
     final myNonce = randomBytes(16);
     SimpleKeyPair? kp;
     Map<String, dynamic> hello(List<int>? pub) => {
-          't': 'hello',
-          'v': kProtocolVersion,
-          'id': myId,
-          'name': myName,
-          'os': myOs,
-          'nonce': base64Encode(myNonce),
-          if (pub != null) 'pub': base64Encode(pub),
-        };
+      't': 'hello',
+      'v': kProtocolVersion,
+      'id': myId,
+      'name': myName,
+      'os': myOs,
+      'nonce': base64Encode(myNonce),
+      if (pub != null) 'pub': base64Encode(pub),
+    };
 
     Map<String, dynamic> theirs;
     List<int>? key;
@@ -240,23 +264,25 @@ class SecureLink {
       if (theirPub == null) throw const SocketException('Parkoppling avbröts');
       final shared = await _x25519.sharedSecretKey(
         keyPair: kp,
-        remotePublicKey: SimplePublicKey(base64Decode(theirPub as String),
-            type: KeyPairType.x25519),
+        remotePublicKey: SimplePublicKey(
+          base64Decode(theirPub as String),
+          type: KeyPairType.x25519,
+        ),
       );
       final sharedBytes = await shared.extractBytes();
       final salt = [...nI, ...nR];
       final sas = await _derive(sharedBytes, salt, 'omnidrop-sas');
-      final code = (ByteData.sublistView(Uint8List.fromList(sas))
-                  .getUint32(0) %
-              1000000)
-          .toString()
-          .padLeft(6, '0');
+      final code =
+          (ByteData.sublistView(Uint8List.fromList(sas)).getUint32(0) % 1000000)
+              .toString()
+              .padLeft(6, '0');
       newKey = await _derive(sharedBytes, salt, 'omnidrop-pair-key');
 
       // Listen for the peer's verdict while our user decides.
       final theirVerdict = _readPair(r);
       final ok = await confirm(
-          PairingOffer(code, newKey, peerId, peerName, peerOs));
+        PairingOffer(code, newKey, peerId, peerName, peerOs),
+      );
       writeFrame(s, {'t': 'pair', 'ok': ok});
       await s.flush();
       if (!ok || !await theirVerdict) {
@@ -294,9 +320,11 @@ class SecureLink {
     final m = await r.readFrame().timeout(const Duration(seconds: 10));
     if (m == null) throw const SocketException('Anslutningen stängdes');
     if (m['t'] == 'error') {
-      throw SocketException(m['error'] == 'not-paired'
-          ? 'Den andra enheten känner inte igen oss – parkoppla igen'
-          : '${m['error']}');
+      throw SocketException(
+        m['error'] == 'not-paired'
+            ? 'Den andra enheten känner inte igen oss – parkoppla igen'
+            : '${m['error']}',
+      );
     }
     if (m['t'] != 'hello') throw const FormatException('Oväntat svar');
     return m;

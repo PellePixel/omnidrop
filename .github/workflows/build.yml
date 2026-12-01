@@ -38,6 +38,8 @@ jobs:
           cache: true
       - name: Kärntest (2 GB med avbrott och återupptagning)
         run: dart run tool/bench.dart 2048
+      - name: Test av delad mus och tangentbord
+        run: dart run tool/kvm_test.dart
       - run: flutter build linux --release
       - uses: actions/upload-artifact@v5
         with:

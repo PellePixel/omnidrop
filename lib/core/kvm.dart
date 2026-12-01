@@ -37,11 +37,11 @@ abstract class InputBackend {
 }
 
 String oppositeSide(String s) => switch (s) {
-      'left' => 'right',
-      'right' => 'left',
-      'top' => 'bottom',
-      _ => 'top',
-    };
+  'left' => 'right',
+  'right' => 'left',
+  'top' => 'bottom',
+  _ => 'top',
+};
 
 class PairInfo {
   PairInfo({
@@ -53,12 +53,12 @@ class PairInfo {
   });
 
   factory PairInfo.fromJson(Map<String, dynamic> j) => PairInfo(
-        id: j['id'] as String,
-        name: j['name'] as String? ?? '',
-        os: j['os'] as String? ?? '',
-        key: base64Decode(j['key'] as String),
-        side: j['side'] as String? ?? 'right',
-      );
+    id: j['id'] as String,
+    name: j['name'] as String? ?? '',
+    os: j['os'] as String? ?? '',
+    key: base64Decode(j['key'] as String),
+    side: j['side'] as String? ?? 'right',
+  );
 
   final String id;
   String name;
@@ -69,12 +69,12 @@ class PairInfo {
   String side;
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        'name': name,
-        'os': os,
-        'key': base64Encode(key),
-        'side': side,
-      };
+    'id': id,
+    'name': name,
+    'os': os,
+    'key': base64Encode(key),
+    'side': side,
+  };
 }
 
 enum KvmRole { idle, controlling, controlled }
@@ -91,6 +91,7 @@ class KvmService {
     this.setClipboard,
     this.myOs = '',
     this.port = kLinkPort,
+    this.portOf,
   });
 
   final String myId;
@@ -101,6 +102,9 @@ class KvmService {
 
   /// Current address of a discovered peer (null if not seen).
   final InternetAddress? Function(String peerId) addressOf;
+
+  /// Link port of a peer (tests run two instances on one machine).
+  int Function(String peerId)? portOf;
   final ConfirmPairing confirmPairing;
   final void Function() persist;
   final Future<String?> Function()? getClipboard;
@@ -134,8 +138,11 @@ class KvmService {
   PairInfo? get activePair => activePeer == null ? null : pairs[activePeer];
 
   Future<void> start() async {
-    _server = await ServerSocket.bind(InternetAddress.anyIPv4, port,
-        shared: true);
+    _server = await ServerSocket.bind(
+      InternetAddress.anyIPv4,
+      port,
+      shared: true,
+    );
     _server!.listen(_onAccept);
     _evSub = backend.events.listen(_onLocalEvent);
     await _ensureNative();
@@ -181,7 +188,7 @@ class KvmService {
     try {
       final link = await SecureLink.connect(
         host: addr,
-        port: port,
+        port: portOf?.call(peer) ?? port,
         myId: myId,
         myName: myName,
         myOs: myOs,
@@ -200,12 +207,16 @@ class KvmService {
 
   /// Pairs with a peer and makes it the active link. [side] is where the
   /// peer's screens should be relative to ours.
-  Future<void> pairWith(String peerId, InternetAddress addr, String side) async {
+  Future<void> pairWith(
+    String peerId,
+    InternetAddress addr,
+    String side,
+  ) async {
     status = 'Parkopplar…';
     _notify();
     final link = await SecureLink.connect(
       host: addr,
-      port: port,
+      port: portOf?.call(peerId) ?? port,
       myId: myId,
       myName: myName,
       myOs: myOs,
@@ -377,7 +388,9 @@ class KvmService {
           return;
         }
         // Local cursor left our screens (native already captures input).
-        if (link == null || p == null || side != p.side ||
+        if (link == null ||
+            p == null ||
+            side != p.side ||
             role == KvmRole.controlled) {
           await backend.stopRemote(side, pos);
           return;
@@ -440,7 +453,9 @@ class KvmService {
       case 'move':
         if (role == KvmRole.controlled) {
           await backend.move(
-              (m['dx'] as num).toDouble(), (m['dy'] as num).toDouble());
+            (m['dx'] as num).toDouble(),
+            (m['dy'] as num).toDouble(),
+          );
         }
       case 'btn':
         if (role == KvmRole.controlled) {
@@ -451,12 +466,13 @@ class KvmService {
       case 'wheel':
         if (role == KvmRole.controlled) {
           await backend.wheel(
-              (m['dx'] as num).toDouble(), (m['dy'] as num).toDouble());
+            (m['dx'] as num).toDouble(),
+            (m['dy'] as num).toDouble(),
+          );
         }
       case 'key':
         if (role == KvmRole.controlled && p != null) {
-          final hid = remapModifiers(m['hid'] as int,
-              fromOs: p.os, toOs: myOs);
+          final hid = remapModifiers(m['hid'] as int, fromOs: p.os, toOs: myOs);
           final code = fromHid(myOs, hid);
           if (code == null) return;
           final d = m['d'] as bool;

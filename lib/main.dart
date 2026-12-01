@@ -8,7 +8,9 @@ import 'package:path_provider/path_provider.dart';
 
 import 'app_state.dart';
 import 'core/discovery.dart';
+import 'core/secure_link.dart';
 import 'core/transfer.dart';
+import 'kvm_page.dart';
 
 final app = AppState();
 
@@ -57,7 +59,50 @@ class _HomePageState extends State<HomePage> {
     _subs
       ..add(app.node.changes.listen((_) => _refresh()))
       ..add(app.discovery.changes.listen((_) => _refresh()));
+    final kvm = app.kvm;
+    if (kvm != null) _subs.add(kvm.changes.listen((_) => _refresh()));
     app.askUser = _askAccept;
+    app.askPairing = _askPairing;
+  }
+
+  Future<bool> _askPairing(PairingOffer o) async {
+    final res = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (c) => AlertDialog(
+        icon: const Icon(Icons.mouse_outlined),
+        title: Text('Dela mus och tangentbord med ${o.peerName}?'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('Kontrollera att samma kod visas på båda datorerna:'),
+            const SizedBox(height: 16),
+            Text(
+              '${o.code.substring(0, 3)} ${o.code.substring(3)}',
+              style: Theme.of(c).textTheme.displaySmall
+                  ?.copyWith(fontWeight: FontWeight.bold, letterSpacing: 4),
+            ),
+            const SizedBox(height: 16),
+            const Text(
+              'Godkänn bara om koden stämmer. Den andra datorn kommer då kunna '
+              'styra den här.',
+              textAlign: TextAlign.center,
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c, false),
+            child: const Text('Avbryt'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('Koden stämmer'),
+          ),
+        ],
+      ),
+    );
+    return res ?? false;
   }
 
   void _refresh() {
@@ -407,6 +452,17 @@ class _HomePageState extends State<HomePage> {
             icon: const Icon(Icons.content_paste),
             onPressed: _paste,
           ),
+          if (app.kvm != null)
+            IconButton(
+              tooltip: 'Mus & tangentbord',
+              icon: Icon(
+                app.kvm!.connected ? Icons.mouse : Icons.mouse_outlined,
+              ),
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(builder: (_) => KvmPage(app: app)),
+              ),
+            ),
           IconButton(
             tooltip: 'Sök igen',
             icon: const Icon(Icons.refresh),

@@ -111,7 +111,7 @@ Future<void> main() async {
     [0, 0, 1920, 1080], // main
     [1920, -1017, 1050, 1680], // portrait, sticking up
   ]);
-  String? codeA, codeB, clipB;
+  String? codeA, codeB, clipA, clipB;
   final a = KvmService(
     myId: 'aaa',
     myName: 'Mac',
@@ -126,6 +126,7 @@ Future<void> main() async {
     },
     persist: () {},
     getClipboard: () async => 'hej från Mac',
+    setClipboard: (t) async => clipA = t,
   );
   final b = KvmService(
     myId: 'bbb',
@@ -141,6 +142,7 @@ Future<void> main() async {
     },
     persist: () {},
     setClipboard: (t) async => clipB = t,
+    getClipboard: () async => 'kopierat på PC:n',
   );
   await a.start();
   await b.start();
@@ -163,10 +165,11 @@ Future<void> main() async {
     'PC:n bevakar området där Macen ligger',
   );
 
-  // 2. Mac → PC at an exact point.
+  // 2. Mac → PC at the matching point, landing a few px in from the edge
+  //    so a wobble doesn't bounce it straight back.
   ma.fire({'t': 'edge', 'x': 1442.0, 'y': 700.0, 'src': 'local'});
   await until(
-    () => mb.calls.contains('warpTo 2,282'),
+    () => mb.calls.contains('warpTo 6,282'),
     'pekaren dyker upp på exakt motsvarande punkt på PC:n',
   );
   check(
@@ -174,6 +177,14 @@ Future<void> main() async {
     'Macen styr PC:n',
   );
   await until(() => clipB == 'hej från Mac', 'urklipp följer med');
+
+  // A wobble right after crossing doesn't send the cursor straight back.
+  mb.fire({'t': 'edge', 'x': -1.0, 'y': 282.0, 'src': 'inject'});
+  await Future<void>.delayed(const Duration(milliseconds: 60));
+  check(
+    b.role == KvmRole.controlled && a.role == KvmRole.controlling,
+    'darr direkt efter överlämning skickar inte tillbaka musen',
+  );
 
   // 3. Motion, clicks, scroll, ⌘C → Ctrl+C.
   ma.fire({'t': 'move', 'dx': 5.0, 'dy': -3.0});
@@ -194,17 +205,24 @@ Future<void> main() async {
   ma.fire({'t': 'key', 'code': 0x38, 'd': true});
   await until(() => mb.calls.contains('key 0x2a true'), 'Shift hålls');
   mb.calls.clear();
+  await Future<void>.delayed(
+    KvmService.kReturnGrace + const Duration(milliseconds: 50),
+  );
   mb.fire({'t': 'edge', 'x': -3.0, 'y': 200.0, 'src': 'inject'});
   await until(
-    () => ma.calls.contains('stopRemote 1437,619'),
+    () => ma.calls.contains('stopRemote 1433,619'),
     'tillbaka på Macen på exakt motsvarande punkt',
   );
   check(mb.calls.contains('key 0x2a false'), 'Shift släpps på PC:n');
   check(a.role == KvmRole.idle && b.role == KvmRole.idle, 'båda viloläge');
+  await until(
+    () => clipA == 'kopierat på PC:n',
+    'urklipp från PC:n följer med tillbaka',
+  );
 
   // 5. PC → Mac, Ctrl+C → ⌘C.
   mb.fire({'t': 'edge', 'x': -2.0, 'y': 100.0, 'src': 'local'});
-  await until(() => ma.calls.contains('warpTo 1438,519'), 'PC → Mac');
+  await until(() => ma.calls.contains('warpTo 1433,519'), 'PC → Mac');
   mb.fire({'t': 'key', 'code': 0x1D, 'd': true});
   await until(() => ma.calls.contains('key 0x37 true'), 'Ctrl blir ⌘');
 

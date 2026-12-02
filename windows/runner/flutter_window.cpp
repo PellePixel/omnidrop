@@ -114,6 +114,10 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
   if (input_) {
+    if (message == InputController::kEmitMessage) {
+      input_->DrainEvents();
+      return 0;
+    }
     if (message == WM_INPUT) input_->OnRawInput(lparam);
     if (message == WM_DISPLAYCHANGE) input_->OnDisplayChange();
   }

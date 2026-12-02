@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 
 namespace {
@@ -138,8 +139,10 @@ InputController::InputController(flutter::BinaryMessenger* messenger,
 }
 
 InputController::~InputController() {
-  if (mouse_hook_) UnhookWindowsHookEx(mouse_hook_);
-  if (keyboard_hook_) UnhookWindowsHookEx(keyboard_hook_);
+  if (hook_thread_.joinable()) {
+    PostThreadMessageW(hook_thread_id_, WM_QUIT, 0, 0);
+    hook_thread_.join();
+  }
   if (cursor_hidden_) RestoreSystemCursors();
   if (vdd_process_) CloseHandle(vdd_process_);
   if (channel_) channel_->SetMethodCallHandler(nullptr);
@@ -151,6 +154,7 @@ void InputController::HandleCall(
     std::unique_ptr<flutter::MethodResult<EncodableValue>> result) {
   const auto* a = std::get_if<EncodableMap>(call.arguments());
   const std::string& name = call.method_name();
+  DrainEvents();  // in case a wake-up message got lost
   if (name == "hasPermission") {
     result->Success(EncodableValue(true));
   } else if (name == "requestPermission") {
@@ -172,20 +176,24 @@ void InputController::HandleCall(
   } else if (name == "debug") {
     EncodableList armed;
     if (armed_) {
+      RECT pr;
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        pr = peer_rect_;
+      }
       armed = EncodableList{
-          EncodableValue(static_cast<double>(peer_rect_.left)),
-          EncodableValue(static_cast<double>(peer_rect_.top)),
-          EncodableValue(static_cast<double>(peer_rect_.right - peer_rect_.left)),
-          EncodableValue(static_cast<double>(peer_rect_.bottom - peer_rect_.top))};
+          EncodableValue(static_cast<double>(pr.left)),
+          EncodableValue(static_cast<double>(pr.top)),
+          EncodableValue(static_cast<double>(pr.right - pr.left)),
+          EncodableValue(static_cast<double>(pr.bottom - pr.top))};
     }
     POINT cur;
     GetCursorPos(&cur);
     result->Success(EncodableValue(EncodableMap{
-        {EncodableValue("hooks"), EncodableValue(mouse_hook_ != nullptr &&
-                                                 keyboard_hook_ != nullptr)},
+        {EncodableValue("hooks"), EncodableValue(hooks_ok_.load())},
         {EncodableValue("peerRect"), EncodableValue(armed)},
-        {EncodableValue("remote"), EncodableValue(remote_)},
-        {EncodableValue("virtualDevice"), EncodableValue(virtual_device_)},
+        {EncodableValue("remote"), EncodableValue(remote_.load())},
+        {EncodableValue("virtualDevice"), EncodableValue(VirtualDevice())},
         {EncodableValue("vddInstalled"), EncodableValue(vdd::IsInstalled())},
         {EncodableValue("cursor"),
          EncodableValue(EncodableList{EncodableValue(static_cast<double>(cur.x)),
@@ -270,10 +278,14 @@ void InputController::HandleCall(
     }
     result->Success(EncodableValue(list));
   } else if (name == "setVirtual") {
-    virtual_device_ =
+    const std::string dev =
         GetBool(a, "enable", false) ? GetString(a, "monitor", "") : std::string();
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      virtual_device_ = dev;
+    }
     // Match the other computer's size so the scale is 1:1.
-    if (!virtual_device_.empty() && a) {
+    if (!dev.empty() && a) {
       auto it = a->find(EncodableValue("sizes"));
       if (it != a->end()) {
         if (auto l = std::get_if<EncodableList>(&it->second)) {
@@ -313,10 +325,13 @@ void InputController::HandleCall(
                 v[k] = 0;
               }
             }
-            peer_rect_ = RECT{static_cast<LONG>(std::lround(v[0])),
-                              static_cast<LONG>(std::lround(v[1])),
-                              static_cast<LONG>(std::lround(v[0] + v[2])),
-                              static_cast<LONG>(std::lround(v[1] + v[3]))};
+            {
+              std::lock_guard<std::mutex> lock(mu_);
+              peer_rect_ = RECT{static_cast<LONG>(std::lround(v[0])),
+                                static_cast<LONG>(std::lround(v[1])),
+                                static_cast<LONG>(std::lround(v[0] + v[2])),
+                                static_cast<LONG>(std::lround(v[1] + v[3]))};
+            }
             armed_ = v[2] > 0 && v[3] > 0;
           }
         }
@@ -334,6 +349,9 @@ void InputController::HandleCall(
                            static_cast<LONG>(GetDouble(a, "y", 0))});
     SetCursorPos(p.x, p.y);
     move_rest_x_ = move_rest_y_ = 0;
+    inj_pos_ = p;
+    inj_valid_ = true;
+    inj_time_ = GetTickCount64();
     result->Success();
   } else if (name == "move") {
     InjectMove(GetDouble(a, "dx", 0), GetDouble(a, "dy", 0));
@@ -353,10 +371,17 @@ void InputController::HandleCall(
 }
 
 bool InputController::Start() {
-  if (mouse_hook_) return true;
-  HINSTANCE inst = GetModuleHandle(nullptr);
-  mouse_hook_ = SetWindowsHookExW(WH_MOUSE_LL, MouseProc, inst, 0);
-  keyboard_hook_ = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardProc, inst, 0);
+  if (hook_thread_.joinable() && !hooks_ok_) {
+    // Installing failed last time: try again from scratch.
+    PostThreadMessageW(hook_thread_id_, WM_QUIT, 0, 0);
+    hook_thread_.join();
+  }
+  if (!hook_thread_.joinable()) {
+    std::promise<bool> ready;
+    std::future<bool> installed = ready.get_future();
+    hook_thread_ = std::thread(&InputController::HookThread, this, &ready);
+    hooks_ok_ = installed.get();
+  }
   // Raw input tells us how hard the mouse pushes against a screen edge even
   // though the cursor itself is stopped there.
   RAWINPUTDEVICE rid{};
@@ -365,12 +390,50 @@ bool InputController::Start() {
   rid.dwFlags = RIDEV_INPUTSINK;
   rid.hwndTarget = window_;
   RegisterRawInputDevices(&rid, 1, sizeof(rid));
-  return mouse_hook_ != nullptr && keyboard_hook_ != nullptr;
+  return hooks_ok_;
+}
+
+void InputController::HookThread(std::promise<bool>* ready) {
+  hook_thread_id_ = GetCurrentThreadId();
+  // Hooks must answer within LowLevelHooksTimeout even when the machine is
+  // busy, or Windows drops them.
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+  MSG msg;
+  // Create this thread's message queue so WM_QUIT can be posted to it.
+  PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+  HINSTANCE inst = GetModuleHandle(nullptr);
+  mouse_hook_ = SetWindowsHookExW(WH_MOUSE_LL, MouseProc, inst, 0);
+  keyboard_hook_ = SetWindowsHookExW(WH_KEYBOARD_LL, KeyboardProc, inst, 0);
+  ready->set_value(mouse_hook_ != nullptr && keyboard_hook_ != nullptr);
+  // Hook callbacks are delivered while this loop waits for messages.
+  while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    DispatchMessageW(&msg);
+  }
+  if (mouse_hook_) UnhookWindowsHookEx(mouse_hook_);
+  if (keyboard_hook_) UnhookWindowsHookEx(keyboard_hook_);
+  mouse_hook_ = keyboard_hook_ = nullptr;
 }
 
 void InputController::Emit(EncodableMap event) {
-  channel_->InvokeMethod("event",
-                         std::make_unique<EncodableValue>(std::move(event)));
+  bool wake;
+  {
+    std::lock_guard<std::mutex> lock(queue_mu_);
+    wake = queue_.empty();
+    queue_.push_back(std::move(event));
+  }
+  if (wake) PostMessageW(window_, kEmitMessage, 0, 0);
+}
+
+void InputController::DrainEvents() {
+  std::deque<EncodableMap> events;
+  {
+    std::lock_guard<std::mutex> lock(queue_mu_);
+    events.swap(queue_);
+  }
+  for (auto& e : events) {
+    channel_->InvokeMethod("event",
+                           std::make_unique<EncodableValue>(std::move(e)));
+  }
 }
 
 // ---------------------------------------------------------------- capture
@@ -411,7 +474,7 @@ LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,
   // The cursor never stays on the stand-in monitor: entering it means
   // crossing to the other computer, otherwise it is held back.
   if (code == HC_ACTION && g_instance && !g_instance->remote_ &&
-      wparam == WM_MOUSEMOVE && !g_instance->virtual_device_.empty()) {
+      wparam == WM_MOUSEMOVE) {
     const auto* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lparam);
     RECT vr;
     if (!(m->flags & LLMHF_INJECTED) && g_instance->VirtualRect(&vr) &&
@@ -431,8 +494,7 @@ LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,
   }
   if (code == HC_ACTION && g_instance && g_instance->remote_) {
     const auto* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lparam);
-    if (!(m->flags & LLMHF_INJECTED)) {
-      g_instance->OnRemoteMouse(wparam, m);
+    if (!(m->flags & LLMHF_INJECTED) && g_instance->OnRemoteMouse(wparam, m)) {
       return 1;  // swallow: the other computer gets it
     }
   }
@@ -443,16 +505,25 @@ LRESULT CALLBACK InputController::KeyboardProc(int code, WPARAM wparam,
                                                LPARAM lparam) {
   if (code == HC_ACTION && g_instance && g_instance->remote_) {
     const auto* k = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam);
-    if (!(k->flags & LLKHF_INJECTED)) {
-      g_instance->OnRemoteKey(wparam, k);
+    if (!(k->flags & LLKHF_INJECTED) && g_instance->OnRemoteKey(wparam, k)) {
       return 1;
     }
   }
   return CallNextHookEx(nullptr, code, wparam, lparam);
 }
 
-void InputController::OnRemoteMouse(WPARAM msg, const MSLLHOOKSTRUCT* m) {
-  auto btn = [this](int b, bool down) {
+bool InputController::OnRemoteMouse(WPARAM msg, const MSLLHOOKSTRUCT* m) {
+  // A button held down before crossing is released here, not over there.
+  auto local_up = [this](int b) {
+    std::lock_guard<std::mutex> lock(mu_);
+    return local_buttons_.erase(b) > 0;
+  };
+  bool pass = false;
+  auto btn = [this, &pass, &local_up](int b, bool down) {
+    if (!down && local_up(b)) {
+      pass = true;
+      return;
+    }
     Emit(EncodableMap{{EncodableValue("t"), EncodableValue("btn")},
                       {EncodableValue("b"), EncodableValue(b)},
                       {EncodableValue("d"), EncodableValue(down)}});
@@ -461,8 +532,23 @@ void InputController::OnRemoteMouse(WPARAM msg, const MSLLHOOKSTRUCT* m) {
     case WM_MOUSEMOVE: {
       // The move is blocked, so the cursor stays parked; the difference is
       // the (accelerated) motion the user made.
-      const double dx = (m->pt.x - park_.x) / park_scale_;
-      const double dy = (m->pt.y - park_.y) / park_scale_;
+      POINT park;
+      double scale;
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        park = park_;
+        scale = park_scale_;
+        if (await_park_) {
+          // Moves already queued when we parked still hold the old edge
+          // position and would send a jump of half a screen.
+          const bool near_park = std::abs(m->pt.x - park.x) < 64 &&
+                                 std::abs(m->pt.y - park.y) < 64;
+          if (!near_park && GetTickCount64() - park_time_ < 200) break;
+          await_park_ = false;
+        }
+      }
+      const double dx = (m->pt.x - park.x) / scale;
+      const double dy = (m->pt.y - park.y) / scale;
       if (dx != 0 || dy != 0) {
         Emit(EncodableMap{{EncodableValue("t"), EncodableValue("move")},
                           {EncodableValue("dx"), EncodableValue(dx)},
@@ -491,11 +577,22 @@ void InputController::OnRemoteMouse(WPARAM msg, const MSLLHOOKSTRUCT* m) {
       break;
     }
   }
+  return !pass;
 }
 
-void InputController::OnRemoteKey(WPARAM msg, const KBDLLHOOKSTRUCT* k) {
+bool InputController::OnRemoteKey(WPARAM msg, const KBDLLHOOKSTRUCT* k) {
   const bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-  if (down && k->vkCode == VK_ESCAPE && CheckEscapeHatch()) return;
+  {
+    // Held before crossing: its auto-repeat is dropped and its release
+    // stays here, so it can't get stuck on either computer.
+    std::lock_guard<std::mutex> lock(mu_);
+    if (local_keys_.count(k->vkCode)) {
+      if (down) return true;
+      local_keys_.erase(k->vkCode);
+      return false;
+    }
+  }
+  if (down && k->vkCode == VK_ESCAPE && CheckEscapeHatch()) return true;
   int scan = static_cast<int>(k->scanCode);
   if (k->vkCode == VK_NUMLOCK) {
     scan = 0x45;
@@ -504,49 +601,72 @@ void InputController::OnRemoteKey(WPARAM msg, const KBDLLHOOKSTRUCT* k) {
   } else if (k->flags & LLKHF_EXTENDED) {
     scan |= 0xE000;
   }
-  if (scan == 0) return;
+  if (scan == 0) return true;
   Emit(EncodableMap{{EncodableValue("t"), EncodableValue("key")},
                     {EncodableValue("code"), EncodableValue(scan)},
                     {EncodableValue("d"), EncodableValue(down)}});
+  return true;
 }
 
 bool InputController::CheckEscapeHatch() {
   const ULONGLONG now = GetTickCount64();
-  esc_times_.erase(std::remove_if(esc_times_.begin(), esc_times_.end(),
-                                  [now](ULONGLONG t) { return now - t > 1000; }),
-                   esc_times_.end());
-  esc_times_.push_back(now);
-  if (esc_times_.size() < 3) return false;
-  esc_times_.clear();
-  StopRemote(left_at_);
+  POINT back;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    esc_times_.erase(
+        std::remove_if(esc_times_.begin(), esc_times_.end(),
+                       [now](ULONGLONG t) { return now - t > 1000; }),
+        esc_times_.end());
+    esc_times_.push_back(now);
+    if (esc_times_.size() < 3) return false;
+    esc_times_.clear();
+    back = left_at_;
+  }
+  StopRemote(back);
   Emit(EncodableMap{{EncodableValue("t"), EncodableValue("exit")}});
   return true;
 }
 
 void InputController::EnterRemote(POINT left_at) {
-  remote_ = true;
-  left_at_ = left_at;
+  // What is physically held right now was pressed on this computer, so its
+  // release must reach this computer too.
+  std::set<DWORD> keys;
+  std::set<int> buttons;
+  const int kButtonVk[] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1,
+                           VK_XBUTTON2};
+  for (int b = 0; b < 5; b++) {
+    if (GetAsyncKeyState(kButtonVk[b]) & 0x8000) buttons.insert(b);
+  }
+  for (int vk = 0x08; vk < 0xFF; vk++) {
+    if (vk == VK_XBUTTON1 || vk == VK_XBUTTON2) continue;
+    if (GetAsyncKeyState(vk) & 0x8000) keys.insert(static_cast<DWORD>(vk));
+  }
   POINT cur;
   GetCursorPos(&cur);
   HMONITOR mon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
   MONITORINFO mi{sizeof(mi)};
   GetMonitorInfoW(mon, &mi);
-  park_.x = (mi.rcMonitor.left + mi.rcMonitor.right) / 2;
-  park_.y = (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2;
-  park_scale_ = ScaleAt(park_);
-  SetCursorPos(park_.x, park_.y);
-  if (!cursor_hidden_) {
-    HideSystemCursors();
-    cursor_hidden_ = true;
+  POINT park{(mi.rcMonitor.left + mi.rcMonitor.right) / 2,
+             (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2};
+  const double scale = ScaleAt(park);
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    left_at_ = left_at;
+    park_ = park;
+    park_scale_ = scale;
+    await_park_ = true;
+    park_time_ = GetTickCount64();
+    local_keys_ = std::move(keys);
+    local_buttons_ = std::move(buttons);
   }
+  remote_ = true;
+  SetCursorPos(park.x, park.y);
+  if (!cursor_hidden_.exchange(true)) HideSystemCursors();
 }
 
 void InputController::StopRemote(POINT at) {
   remote_ = false;
-  if (cursor_hidden_) {
-    RestoreSystemCursors();
-    cursor_hidden_ = false;
-  }
+  if (cursor_hidden_.exchange(false)) RestoreSystemCursors();
   POINT p = Inside(at);
   SetCursorPos(p.x, p.y);
 }
@@ -555,22 +675,30 @@ void InputController::StopRemote(POINT at) {
 
 std::vector<RECT> InputController::Monitors() const {
   std::vector<RECT> out;
+  const std::string dev = VirtualDevice();
   for (const auto& m : AllMonitors()) {
-    if (virtual_device_.empty() || Utf8(m.device.c_str()) != virtual_device_) {
+    if (dev.empty() || Utf8(m.device.c_str()) != dev) {
       out.push_back(m.rect);
     }
   }
   return out;
 }
 
+std::string InputController::VirtualDevice() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return virtual_device_;
+}
+
 bool InputController::IsVirtual(HMONITOR mon) const {
-  return !virtual_device_.empty() && DeviceOf(mon) == virtual_device_;
+  const std::string dev = VirtualDevice();
+  return !dev.empty() && DeviceOf(mon) == dev;
 }
 
 bool InputController::VirtualRect(RECT* out) const {
-  if (virtual_device_.empty()) return false;
+  const std::string dev = VirtualDevice();
+  if (dev.empty()) return false;
   for (const auto& m : AllMonitors()) {
-    if (Utf8(m.device.c_str()) == virtual_device_) {
+    if (Utf8(m.device.c_str()) == dev) {
       *out = m.rect;
       return true;
     }
@@ -607,7 +735,11 @@ double InputController::ScaleAt(POINT p) const {
 
 bool InputController::InPeer(POINT p) const {
   if (!armed_) return false;
-  RECT r = peer_rect_;
+  RECT r;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    r = peer_rect_;
+  }
   InflateRect(&r, 3, 3);
   return PtInRect(&r, p) != FALSE;
 }
@@ -647,9 +779,10 @@ POINT InputController::Inside(POINT p, int inset) const {
 }
 
 std::wstring InputController::VirtualDeviceW() const {
-  if (virtual_device_.empty()) return std::wstring();
+  const std::string dev = VirtualDevice();
+  if (dev.empty()) return std::wstring();
   for (const auto& m : AllMonitors()) {
-    if (Utf8(m.device.c_str()) == virtual_device_) return m.device;
+    if (Utf8(m.device.c_str()) == dev) return m.device;
   }
   return std::wstring();
 }
@@ -703,7 +836,12 @@ bool InputController::PlaceVirtual(LONG x, LONG y) {
 
 void InputController::InjectMove(double dx, double dy) {
   POINT cur;
-  GetCursorPos(&cur);
+  const ULONGLONG now = GetTickCount64();
+  if (inj_valid_ && now - inj_time_ < 250) {
+    cur = inj_pos_;  // GetCursorPos may not have caught up with SendInput
+  } else {
+    GetCursorPos(&cur);
+  }
   const double scale = ScaleAt(cur);
   move_rest_x_ += dx * scale;
   move_rest_y_ += dy * scale;
@@ -728,10 +866,18 @@ void InputController::InjectMove(double dx, double dy) {
   u.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
   u.right = u.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
   u.bottom = u.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+  inj_pos_ = p;
+  inj_valid_ = true;
+  inj_time_ = now;
+  // Windows maps n back to the pixel floor(n * size / 65536); rounding up
+  // here makes that exactly p (the old 65535/(size-1) form could land one
+  // pixel off, on the neighbouring monitor).
+  const LONGLONG uw = std::max<LONG>(u.right - u.left, 1);
+  const LONGLONG uh = std::max<LONG>(u.bottom - u.top, 1);
   INPUT in{};
   in.type = INPUT_MOUSE;
-  in.mi.dx = MulDiv(p.x - u.left, 65535, std::max<LONG>(u.right - u.left - 1, 1));
-  in.mi.dy = MulDiv(p.y - u.top, 65535, std::max<LONG>(u.bottom - u.top - 1, 1));
+  in.mi.dx = static_cast<LONG>(((p.x - u.left) * 65536LL + uw - 1) / uw);
+  in.mi.dy = static_cast<LONG>(((p.y - u.top) * 65536LL + uh - 1) / uh);
   in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
   SendInput(1, &in, sizeof(INPUT));
 }

@@ -264,6 +264,11 @@ class KvmService {
   final _heldKeys = <int>{};
   final _heldButtons = <int>{};
   String? _lastClip;
+
+  /// When the other computer last handed us the cursor. Right after that,
+  /// the cursor is held instead of sent straight back by a small wobble.
+  DateTime? _enteredAt;
+  static const kReturnGrace = Duration(milliseconds: 150);
   StreamSubscription<Map<String, dynamic>>? _evSub;
   int _ticks = 0;
 
@@ -549,6 +554,30 @@ class KvmService {
     if (r == null || theirs == null) return null;
     final k = r[2] / theirs[2];
     return (r[0] + (x - theirs[0]) * k, r[1] + (y - theirs[1]) * k);
+  }
+
+  /// How far inside our screens a crossing cursor lands. The point where it
+  /// left the other computer maps to exactly our edge, so without a margin
+  /// the slightest wobble sends it straight back.
+  static const kEntryInset = 6.0;
+
+  /// [p] moved onto the nearest of our real screens, [kEntryInset] in from
+  /// its edges (a point between screens could otherwise strand the cursor).
+  (double, double) _onMyScreen((double, double) p) {
+    if (myScreens.isEmpty) return p;
+    (double, double)? best;
+    var bestD = double.infinity;
+    for (final s in myScreens) {
+      final inset = min(kEntryInset, min(s[2], s[3]) / 4);
+      final x = p.$1.clamp(s[0] + inset, s[0] + s[2] - 1 - inset).toDouble();
+      final y = p.$2.clamp(s[1] + inset, s[1] + s[3] - 1 - inset).toDouble();
+      final d = (x - p.$1) * (x - p.$1) + (y - p.$2) * (y - p.$2);
+      if (d < bestD) {
+        bestD = d;
+        best = (x, y);
+      }
+    }
+    return best!;
   }
 
   // ------------------------------------------------------- virtual display
@@ -887,12 +916,22 @@ class KvmService {
         if (e['src'] == 'inject') {
           // Cursor we are driving for the peer went back over to it.
           if (role == KvmRole.controlled) {
+            final since = _enteredAt == null
+                ? null
+                : DateTime.now().difference(_enteredAt!);
+            if (since != null && since < kReturnGrace) return;
             role = KvmRole.idle;
             await _releaseHeld();
             _log(
               'musen tillbaka till ${p?.name} vid ${x.round()},${y.round()}',
             );
             await link?.send({'t': 'leave', 'x': x, 'y': y});
+            // Whatever was copied here while being controlled goes along.
+            final clip = await getClipboard?.call();
+            if (clip != null && clip != _lastClip) {
+              _lastClip = clip;
+              await link?.send({'t': 'clip', 'text': clip});
+            }
             _notify();
           }
           return;
@@ -981,7 +1020,9 @@ class KvmService {
           await _giveBackHere(); // both pushed at once: incoming side wins
         }
         role = KvmRole.controlled;
-        await backend.warpTo(at.$1, at.$2);
+        _enteredAt = DateTime.now();
+        final land = _onMyScreen(at);
+        await backend.warpTo(land.$1, land.$2);
         _notify();
       case 'move':
         if (role == KvmRole.controlled) {
@@ -1022,7 +1063,8 @@ class KvmService {
           if (at == null) {
             await _giveBackHere();
           } else {
-            await backend.stopRemote(at.$1, at.$2);
+            final land = _onMyScreen(at);
+            await backend.stopRemote(land.$1, land.$2);
           }
           _notify();
         }

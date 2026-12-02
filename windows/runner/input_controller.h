@@ -6,10 +6,15 @@
 #include <flutter/method_channel.h>
 #include <windows.h>
 
+#include <atomic>
+#include <deque>
+#include <future>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 // Captures the local mouse/keyboard when the cursor leaves the screen towards
@@ -23,6 +28,11 @@ class InputController {
   void OnRawInput(LPARAM lparam);
   void OnDisplayChange();
 
+  // Posted to the window when events from the hook thread are waiting;
+  // the window procedure then calls DrainEvents() on the platform thread.
+  static constexpr UINT kEmitMessage = WM_APP + 0x4F44;
+  void DrainEvents();
+
  private:
   static LRESULT CALLBACK MouseProc(int code, WPARAM wparam, LPARAM lparam);
   static LRESULT CALLBACK KeyboardProc(int code, WPARAM wparam, LPARAM lparam);
@@ -31,10 +41,13 @@ class InputController {
       const flutter::MethodCall<flutter::EncodableValue>& call,
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
   bool Start();
+  void HookThread(std::promise<bool>* ready);
+  // Thread-safe: queued and delivered to Dart on the platform thread.
   void Emit(flutter::EncodableMap event);
 
-  void OnRemoteMouse(WPARAM msg, const MSLLHOOKSTRUCT* m);
-  void OnRemoteKey(WPARAM msg, const KBDLLHOOKSTRUCT* k);
+  // Return true to swallow the event (it goes to the other computer).
+  bool OnRemoteMouse(WPARAM msg, const MSLLHOOKSTRUCT* m);
+  bool OnRemoteKey(WPARAM msg, const KBDLLHOOKSTRUCT* k);
   bool CheckEscapeHatch();
 
   void EnterRemote(POINT left_at);
@@ -52,6 +65,7 @@ class InputController {
   bool PlaceVirtual(LONG x, LONG y);
   bool SizeVirtual(DWORD w, DWORD h);
   std::wstring VirtualDeviceW() const;
+  std::string VirtualDevice() const;
 
   void InjectMove(double dx, double dy);
   void InjectButton(int b, bool down);
@@ -60,23 +74,52 @@ class InputController {
 
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
   HWND window_;
-  HHOOK mouse_hook_ = nullptr;
-  HHOOK keyboard_hook_ = nullptr;
+
+  // The low-level hooks live on their own thread with its own message loop.
+  // On the platform thread they were silently removed by Windows whenever
+  // that thread stalled for ~300 ms (display mode changes, UAC prompts,
+  // clipboard reads), after which the mouse no longer crossed over.
+  std::thread hook_thread_;
+  DWORD hook_thread_id_ = 0;
+  std::atomic<bool> hooks_ok_{false};
+  HHOOK mouse_hook_ = nullptr;     // touched only on the hook thread
+  HHOOK keyboard_hook_ = nullptr;  // touched only on the hook thread
+
+  std::mutex queue_mu_;
+  std::deque<flutter::EncodableMap> queue_;
+
+  // Shared between the platform thread and the hook thread.
+  mutable std::mutex mu_;  // guards the fields below that aren't atomic
+  std::atomic<bool> armed_{false};
+  std::atomic<bool> remote_{false};
+  std::atomic<bool> cursor_hidden_{false};
   // The other computer's desktop placed on ours (physical pixels).
-  bool armed_ = false;
   RECT peer_rect_{0, 0, 0, 0};
   POINT left_at_{0, 0};  // where the cursor left for the other computer
   // Device name (\\.\DISPLAYn) of the monitor standing in for the other
   // computer, e.g. from a virtual display driver. Empty = none.
   std::string virtual_device_;
-  HANDLE vdd_process_ = nullptr;  // elevated driver install in progress
-  bool remote_ = false;
-  bool cursor_hidden_ = false;
   POINT park_{0, 0};
   double park_scale_ = 1.0;
+  // Moves still computed from before the cursor was parked are dropped.
+  bool await_park_ = false;
+  ULONGLONG park_time_ = 0;
   std::vector<ULONGLONG> esc_times_;
+  // Keys/buttons held when control went to the other computer: their
+  // release still belongs to this one, or they would stay stuck here.
+  std::set<DWORD> local_keys_;
+  std::set<int> local_buttons_;
+
+  HANDLE vdd_process_ = nullptr;  // elevated driver install in progress
+
+  // Platform thread only.
   double move_rest_x_ = 0, move_rest_y_ = 0;
   double wheel_rest_x_ = 0, wheel_rest_y_ = 0;
+  // Where our injected moves have put the cursor. GetCursorPos lags behind
+  // SendInput, so reading it back for every move loses or repeats motion.
+  bool inj_valid_ = false;
+  POINT inj_pos_{0, 0};
+  ULONGLONG inj_time_ = 0;
 };
 
 #endif  // RUNNER_INPUT_CONTROLLER_H_

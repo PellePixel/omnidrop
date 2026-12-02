@@ -72,6 +72,14 @@ final class InputController {
   // Injection state.
   private let source = CGEventSource(stateID: .hidSystemState)
   private var heldButtons = Set<Int>()
+  /// Keys/buttons held when control went to the other computer: their
+  /// release belongs to this Mac, or they would stay stuck here.
+  private var localKeys = Set<Int>()
+  private var localButtons = Set<Int>()
+  /// Where our injected moves put the cursor. CGEvent(source:nil).location
+  /// lags behind posted events, so reading it per move loses motion.
+  private var injPos: CGPoint?
+  private var injTime: TimeInterval = 0
   private var modFlags: CGEventFlags = []
   private var lastDown: (button: Int, time: TimeInterval, count: Int64, loc: CGPoint)?
   private var wheelRestX = 0.0
@@ -155,6 +163,9 @@ final class InputController {
       case "warpTo":
         let p = self.inside(CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0))
         CGWarpMouseCursorPosition(p)
+        CGAssociateMouseAndMouseCursorPosition(1)  // no 250 ms freeze after the warp
+        self.injPos = p
+        self.injTime = ProcessInfo.processInfo.systemUptime
         self.post(self.mouseEvent(type: .mouseMoved, at: p, button: .left))
         result(nil)
       case "move":
@@ -231,6 +242,8 @@ final class InputController {
     let dy = event.getDoubleValueField(.mouseEventDeltaY)
 
     if !remote {
+      // Someone moved this Mac's own mouse: our tracked position is stale.
+      if isMove { injPos = nil }
       // The cursor never stays on the stand-in display: entering it means
       // crossing to the other computer, otherwise it is pushed back.
       if isMove, virtualIDs.contains(where: { CGDisplayBounds($0).contains(event.location) }) {
@@ -240,6 +253,7 @@ final class InputController {
           emit(["t": "edge", "x": at.x, "y": at.y, "src": "local"])
         } else {
           CGWarpMouseCursorPosition(clampToScreens(at))
+          CGAssociateMouseAndMouseCursorPosition(1)
         }
         return nil
       }
@@ -265,6 +279,7 @@ final class InputController {
       flushMove()
       let b = Int(event.getIntegerValueField(.mouseEventButtonNumber))
       let down = type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
+      if !down && localButtons.remove(b) != nil { return Unmanaged.passUnretained(event) }
       emit(["t": "btn", "b": b, "d": down])
     case .scrollWheel:
       flushMove()
@@ -275,6 +290,14 @@ final class InputController {
       ])
     case .keyDown, .keyUp:
       let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
+      if localKeys.contains(code) {
+        // Held since before crossing: drop its auto-repeat, keep its release.
+        if type == .keyUp {
+          localKeys.remove(code)
+          return Unmanaged.passUnretained(event)
+        }
+        return nil
+      }
       if type == .keyDown && code == 0x35 && checkEscapeHatch() { return nil }
       emit(["t": "key", "code": code, "d": type == .keyDown])
     case .flagsChanged:
@@ -317,6 +340,14 @@ final class InputController {
   }
 
   private func enterRemote() {
+    localButtons = Set((0..<5).filter {
+      CGEventSource.buttonState(.hidSystemState, button: CGMouseButton(rawValue: UInt32($0))!)
+    })
+    // Modifiers come back right by themselves (every event carries the flags).
+    localKeys = Set((0..<128).filter {
+      Self.deviceFlag[$0] == nil && $0 != 0x39
+        && CGEventSource.keyState(.hidSystemState, key: CGKeyCode($0))
+    })
     remote = true
     pendingDX = 0
     pendingDY = 0
@@ -469,7 +500,13 @@ final class InputController {
   }
 
   private func injectMove(dx: Double, dy: Double) {
-    let cur = CGEvent(source: nil)?.location ?? .zero
+    let now = ProcessInfo.processInfo.systemUptime
+    let cur: CGPoint
+    if let p = injPos, now - injTime < 0.25 {
+      cur = p
+    } else {
+      cur = CGEvent(source: nil)?.location ?? .zero
+    }
     let want = CGPoint(x: cur.x + dx, y: cur.y + dy)
     var p = want
     if !onScreen(want) {
@@ -489,6 +526,8 @@ final class InputController {
     } else {
       (type, btn) = (.mouseMoved, .left)
     }
+    injPos = p
+    injTime = now
     let e = mouseEvent(type: type, at: p, button: btn)
     e?.setDoubleValueField(.mouseEventDeltaX, value: dx)
     e?.setDoubleValueField(.mouseEventDeltaY, value: dy)
@@ -496,7 +535,14 @@ final class InputController {
   }
 
   private func injectButton(_ b: Int, down: Bool) {
-    let p = CGEvent(source: nil)?.location ?? .zero
+    // Click where our last injected move put the cursor, not where the
+    // system position still lags behind.
+    let p: CGPoint
+    if let q = injPos, ProcessInfo.processInfo.systemUptime - injTime < 0.25 {
+      p = q
+    } else {
+      p = CGEvent(source: nil)?.location ?? .zero
+    }
     let now = ProcessInfo.processInfo.systemUptime
     var count: Int64 = 1
     if down {

@@ -12,6 +12,7 @@ import 'core/secure_link.dart';
 import 'core/transfer.dart';
 import 'core/wire.dart';
 import 'input_backend.dart';
+import 'update_service.dart';
 
 /// Wires settings, discovery and the transfer node together for the UI.
 class AppState {
@@ -103,7 +104,21 @@ class AppState {
       _kvmFile = File('${support.path}/kvm.json');
       await _startKvm();
     }
+
+    // Never restart for an update in the middle of something.
+    updates = UpdateService(
+      isBusy: () =>
+          node.transfers.any(
+            (t) =>
+                t.status == TransferStatus.running ||
+                t.status == TransferStatus.waiting,
+          ) ||
+          (kvm != null && kvm!.role != KvmRole.idle),
+    );
+    await updates.start();
   }
+
+  late final UpdateService updates;
 
   Future<void> _startKvm() async {
     input = ChannelInputBackend();
@@ -126,9 +141,14 @@ class AppState {
         final info = PairInfo.fromJson(p as Map<String, dynamic>);
         k.pairs[info.id] = info;
       }
-      k.activePeer = j['active'] as String?;
+      // 'active' is the single computer of older versions.
+      final on =
+          (j['enabled'] as List?)?.cast<String>() ??
+          [if (j['active'] is String) j['active'] as String];
+      k.enabled.addAll(on.where(k.pairs.containsKey).take(kMaxPeers));
       k.virtualMode = j['virtual'] as bool? ?? false;
       k.virtualMonitor = j['virtualMonitor'] as String?;
+      k.virtualPeerChoice = j['virtualPeer'] as String?;
     } on Object {
       // first run
     }
@@ -161,9 +181,10 @@ class AppState {
       _writeAtomic(
         _kvmFile,
         jsonEncode({
-          'active': k.activePeer,
+          'enabled': k.enabledIds,
           'virtual': k.virtualMode,
           'virtualMonitor': k.virtualMonitor,
+          'virtualPeer': k.virtualPeerChoice,
           'pairs': [for (final p in k.pairs.values) p.toJson()],
         }),
       ),

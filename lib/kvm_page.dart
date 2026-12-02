@@ -56,6 +56,8 @@ class _KvmPageState extends State<KvmPage> {
     });
     try {
       await kvm.pairWith(p.id, p.address);
+    } on StateError catch (e) {
+      _error = e.message;
     } on Object catch (e) {
       _error = '$e'.replaceFirst('SocketException: ', '');
     }
@@ -65,7 +67,7 @@ class _KvmPageState extends State<KvmPage> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final pair = kvm.activePair;
+    final on = kvm.enabledIds;
     return Scaffold(
       appBar: AppBar(title: const Text('Mus & tangentbord')),
       body: Center(
@@ -75,18 +77,23 @@ class _KvmPageState extends State<KvmPage> {
             padding: const EdgeInsets.all(16),
             children: [
               if (!kvm.nativeReady) _permissionCard(cs),
-              if (pair == null) ..._pairList(cs) else ..._linked(cs, pair),
-              if (_error != null)
+              if (on.isNotEmpty) ..._linked(cs, on),
+              ..._computers(cs),
+              if (_error != null || kvm.status != null)
                 Padding(
                   padding: const EdgeInsets.only(top: 12),
-                  child: Text(_error!, style: TextStyle(color: cs.error)),
+                  child: Text(
+                    _error ?? kvm.status!,
+                    style: TextStyle(color: cs.error),
+                  ),
                 ),
               const SizedBox(height: 24),
               Text(
-                'Så funkar det: dra musen över kanten mot den andra datorns '
-                'skärm så tar den över, med tangentbord och urklipp. '
-                'Kortkommandon följer med: ⌘C på Macen blir Ctrl+C på '
-                'Windows och tvärtom.\n\n'
+                'Så funkar det: dra musen över kanten mot en annan dators '
+                'skärm så tar den över, med tangentbord och urklipp. Upp till '
+                '${kMaxPeers + 1} datorer kan sitta ihop, och musen går vidare '
+                'från dator till dator. Kortkommandon följer med: ⌘C på Macen '
+                'blir Ctrl+C på Windows och tvärtom.\n\n'
                 'Tryck Esc tre gånger snabbt för att alltid ta tillbaka musen.',
                 style: TextStyle(color: cs.onSurfaceVariant),
               ),
@@ -132,28 +139,72 @@ class _KvmPageState extends State<KvmPage> {
     ),
   );
 
-  List<Widget> _pairList(ColorScheme cs) {
-    final computers = widget.app.discovery.peers.values
-        .where((p) => p.os == 'macos' || p.os == 'windows')
-        .toList();
+  /// Every computer we could share with: paired ones (switch on/off) and
+  /// new ones nearby (pair).
+  List<Widget> _computers(ColorScheme cs) {
+    final nearby = {
+      for (final p in widget.app.discovery.peers.values)
+        if (p.os == 'macos' || p.os == 'windows') p.id: p,
+    };
+    final paired = kvm.pairs.values.toList()
+      ..sort((a, b) => a.name.compareTo(b.name));
+    final fresh = nearby.values.where((p) => !kvm.pairs.containsKey(p.id));
+    final full = kvm.enabled.length >= kMaxPeers;
+    String sub(PairInfo p) {
+      final st = kvm.peer(p.id);
+      if (!kvm.enabled.contains(p.id)) {
+        return nearby.containsKey(p.id)
+            ? 'Avstängd'
+            : 'Avstängd, inte i närheten';
+      }
+      if (kvm.target == p.id) return 'Du styr den';
+      if (kvm.controller == p.id) return 'Styr den här datorn';
+      if (st.connected) {
+        return st.ready ? 'Ansluten' : 'Ansluten, saknar behörighet';
+      }
+      return st.status ?? 'Ansluter…';
+    }
+
     return [
-      Text(
-        'Välj en dator att dela mus och tangentbord med',
-        style: Theme.of(context).textTheme.titleMedium,
-      ),
+      const SizedBox(height: 16),
+      Text('Datorer', style: Theme.of(context).textTheme.titleMedium),
       const SizedBox(height: 4),
       Text(
-        'Båda datorerna visar en kod. Kontrollera att den är samma och godkänn '
-        'på båda. Efter det är de ihopkopplade för gott.',
+        'Slå på de datorer som ska dela mus och tangentbord (högst '
+        '${kMaxPeers + 1} inklusive den här). Nya datorer kopplas ihop en gång: '
+        'båda visar en kod – kontrollera att den är samma och godkänn på båda.',
         style: TextStyle(color: cs.onSurfaceVariant),
       ),
-      const SizedBox(height: 12),
-      if (computers.isEmpty)
-        Text(
-          'Letar… Starta OmniDrop på den andra datorn (samma nätverk).',
-          style: TextStyle(color: cs.onSurfaceVariant),
+      const SizedBox(height: 8),
+      for (final p in paired)
+        Card(
+          child: ListTile(
+            leading: Icon(
+              p.os == 'macos' ? Icons.laptop_mac : Icons.laptop_windows,
+              color: kvm.peer(p.id).connected ? Colors.green : null,
+            ),
+            title: Text(p.name),
+            subtitle: Text(sub(p)),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Switch(
+                  value: kvm.enabled.contains(p.id),
+                  onChanged: !kvm.enabled.contains(p.id) && full
+                      ? null
+                      : (v) => kvm.setEnabled(p.id, v),
+                ),
+                PopupMenuButton<String>(
+                  onSelected: (_) => kvm.forget(p.id),
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(value: 'forget', child: Text('Glöm datorn')),
+                  ],
+                ),
+              ],
+            ),
+          ),
         ),
-      for (final p in computers)
+      for (final p in fresh)
         Card(
           child: ListTile(
             leading: Icon(
@@ -168,53 +219,69 @@ class _KvmPageState extends State<KvmPage> {
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
                 : FilledButton.tonal(
-                    onPressed: () => _pair(p),
-                    child: kvm.pairs.containsKey(p.id)
-                        ? const Text('Använd')
-                        : const Text('Koppla ihop'),
+                    onPressed: full ? null : () => _pair(p),
+                    child: const Text('Koppla ihop'),
                   ),
           ),
         ),
-      if (kvm.pairs.isNotEmpty) ...[
-        const SizedBox(height: 12),
-        for (final p in kvm.pairs.values)
-          if (!computers.any((c) => c.id == p.id))
-            ListTile(
-              leading: const Icon(Icons.link),
-              title: Text(p.name),
-              subtitle: const Text('Ihopkopplad, inte i närheten just nu'),
-              trailing: TextButton(
-                onPressed: () => kvm.setActive(p.id),
-                child: const Text('Använd'),
-              ),
-            ),
-      ],
+      if (paired.isEmpty && fresh.isEmpty)
+        Text(
+          'Letar… Starta OmniDrop på den andra datorn (samma nätverk).',
+          style: TextStyle(color: cs.onSurfaceVariant),
+        ),
+      if (full)
+        Padding(
+          padding: const EdgeInsets.only(top: 8),
+          child: Text(
+            'Max antal datorer är påslagna. Stäng av en för att lägga till en annan.',
+            style: TextStyle(color: cs.onSurfaceVariant),
+          ),
+        ),
     ];
   }
 
-  List<Widget> _linked(ColorScheme cs, PairInfo pair) {
-    final (label, color) = switch ((kvm.connected, kvm.role)) {
-      (false, _) => (kvm.status ?? 'Ansluter…', cs.onSurfaceVariant),
-      (true, KvmRole.controlling) => ('Du styr ${pair.name}', cs.primary),
-      (true, KvmRole.controlled) => (
-        '${pair.name} styr den här datorn',
+  List<Widget> _linked(ColorScheme cs, List<String> on) {
+    String name(String? id) => kvm.pairs[id]?.name ?? '?';
+    final connected = on.where((id) => kvm.peer(id).connected).toList();
+    final (label, color) = switch (kvm.role) {
+      KvmRole.controlling => ('Du styr ${name(kvm.target)}', cs.primary),
+      KvmRole.controlled => (
+        '${name(kvm.controller)} styr den här datorn',
         cs.primary,
       ),
-      (true, KvmRole.idle) => ('Ansluten till ${pair.name}', Colors.green),
+      KvmRole.idle when connected.isEmpty => ('Ansluter…', cs.onSurfaceVariant),
+      KvmRole.idle => (
+        'Ansluten till ${connected.map(name).join(', ')}',
+        Colors.green,
+      ),
     };
+    final notReady = [
+      for (final id in on)
+        if (kvm.peer(id).connected && !kvm.peer(id).ready) kvm.pairs[id]!,
+    ];
+    final views = [
+      for (final id in on)
+        if (kvm.pairs[id]?.rect != null && kvm.peer(id).screens.isNotEmpty)
+          _PeerView(
+            id: id,
+            label: name(id),
+            screens: kvm.peer(id).screens,
+            rect: kvm.pairs[id]!.rect!,
+          ),
+    ];
     return [
-      if (kvm.connected && !kvm.peerReady)
+      for (final p in notReady)
         Card(
           color: cs.errorContainer,
           child: Padding(
             padding: const EdgeInsets.all(16),
             child: Text(
-              pair.os == 'macos'
-                  ? 'Musen kan inte gå över än: ${pair.name} saknar behörighet. '
-                        'Öppna OmniDrop på Macen → musikonen → Öppna '
-                        'inställningar, och slå på OmniDrop under Hjälpmedel.'
-                  : 'Musen kan inte gå över än: OmniDrop på ${pair.name} kan '
-                        'inte styra musen. Starta om OmniDrop där.',
+              p.os == 'macos'
+                  ? 'Musen kan inte gå över till ${p.name} än: den saknar '
+                        'behörighet. Öppna OmniDrop på Macen → musikonen → '
+                        'Öppna inställningar, och slå på OmniDrop under Hjälpmedel.'
+                  : 'Musen kan inte gå över till ${p.name} än: OmniDrop där '
+                        'kan inte styra musen. Starta om OmniDrop där.',
               style: TextStyle(color: cs.onErrorContainer),
             ),
           ),
@@ -230,61 +297,57 @@ class _KvmPageState extends State<KvmPage> {
       ),
       const SizedBox(height: 16),
       Text(
-        'Dra ${pair.name} dit den står. Musen går över där skärmarna möts'
+        'Dra datorerna dit de står. Musen går över där skärmarna möts'
         '${kvm.virtualMode ? ' – samma placering syns i systemets skärminställningar' : ''}:',
         style: TextStyle(color: cs.onSurfaceVariant),
       ),
       const SizedBox(height: 8),
       _Arrangement(
         mine: kvm.myScreens,
-        theirs: kvm.peerScreens,
-        rect: pair.rect,
+        peers: views,
         myLabel: widget.app.name,
-        theirLabel: pair.name,
         onRect: kvm.setRect,
       ),
       const SizedBox(height: 16),
-      _VirtualCard(kvm: kvm, input: widget.app.input, peerName: pair.name),
+      _VirtualCard(kvm: kvm, input: widget.app.input),
       const SizedBox(height: 16),
-      Wrap(
-        spacing: 8,
-        runSpacing: 8,
-        children: [
-          OutlinedButton.icon(
-            onPressed: () => kvm.setActive(null),
-            icon: const Icon(Icons.pause),
-            label: const Text('Stäng av'),
-          ),
-          TextButton.icon(
-            onPressed: () => kvm.forget(pair.id),
-            icon: const Icon(Icons.link_off),
-            label: const Text('Glöm enheten'),
-          ),
-        ],
+      OutlinedButton.icon(
+        onPressed: kvm.disableAll,
+        icon: const Icon(Icons.pause),
+        label: const Text('Stäng av alla'),
       ),
     ];
   }
 }
 
-/// Our screens plus the other computer's, exactly where the cursor will
-/// travel between them – like the OS display arrangement. Drag the other
-/// computer; it snaps to the nearest screen edge.
+class _PeerView {
+  const _PeerView({
+    required this.id,
+    required this.label,
+    required this.screens,
+    required this.rect,
+  });
+  final String id;
+  final String label;
+  final List<List<double>> screens; // in its own coordinates
+  final List<double> rect; // its desktop placed on ours
+}
+
+/// Our screens plus every other computer's, exactly where the cursor will
+/// travel between them – like the OS display arrangement. Drag a computer;
+/// it snaps to the nearest edge of one of our screens.
 class _Arrangement extends StatefulWidget {
   const _Arrangement({
     required this.mine,
-    required this.theirs,
-    required this.rect,
+    required this.peers,
     required this.myLabel,
-    required this.theirLabel,
     required this.onRect,
   });
 
   final List<List<double>> mine;
-  final List<List<double>> theirs;
-  final List<double>? rect;
+  final List<_PeerView> peers;
   final String myLabel;
-  final String theirLabel;
-  final Future<void> Function(List<double> rect) onRect;
+  final Future<void> Function(String id, List<double> rect) onRect;
 
   @override
   State<_Arrangement> createState() => _ArrangementState();
@@ -292,45 +355,70 @@ class _Arrangement extends StatefulWidget {
 
 class _ArrangementState extends State<_Arrangement> {
   static const _height = 320.0;
-  Rect? _drag; // the other desktop while dragging, in our units
+  String? _dragId;
+  Rect? _drag; // the dragged desktop, in our units
   (double, Offset)? _frozen; // view transform frozen during a drag
 
   static Rect _r(List<double> v) => Rect.fromLTWH(v[0], v[1], v[2], v[3]);
 
   List<Rect> get _mine => [for (final s in widget.mine) _r(s)];
 
-  /// Nearest spot where [p] touches one of our screens without overlapping.
-  Rect _snap(Rect p, double tol) {
+  /// [v]'s screens if its desktop were at [at] (our units).
+  static List<Rect> _screensAt(_PeerView v, Rect at) {
+    final tu = _r(unionOf(v.screens)!);
+    final k = at.width / tu.width;
+    return [
+      for (final s in v.screens)
+        Rect.fromLTWH(
+          at.left + (s[0] - tu.left) * k,
+          at.top + (s[1] - tu.top) * k,
+          s[2] * k,
+          s[3] * k,
+        ),
+    ];
+  }
+
+  /// Nearest spot where [v] at [p] touches one of our screens without
+  /// covering ours or another computer's.
+  Rect _snap(_PeerView v, Rect p, double tol) {
     final screens = _mine;
-    bool overlaps(Rect c) =>
-        screens.any((m) => c.deflate(0.5).overlaps(m.deflate(0.5)));
+    final others = [
+      for (final o in widget.peers)
+        if (o.id != v.id) ..._screensAt(o, _r(o.rect)),
+    ];
+    bool overlaps(Rect c) => _screensAt(v, c).any(
+      (a) => [
+        ...screens,
+        ...others,
+      ].any((m) => a.deflate(0.5).overlaps(m.deflate(0.5))),
+    );
     Rect? best;
     var bestD = double.infinity;
     for (final m in screens) {
       final minX = min(p.width, m.width) * 0.1;
       final minY = min(p.height, m.height) * 0.1;
       double y() {
-        var v = p.top.clamp(m.top - p.height + minY, m.bottom - minY);
+        var val = p.top.clamp(m.top - p.height + minY, m.bottom - minY);
         for (final t in [
           m.top,
           m.bottom - p.height,
           m.center.dy - p.height / 2,
         ]) {
-          if ((v - t).abs() < tol) v = t; // align edges / centres
+          if ((val - t).abs() < tol) val = t; // align edges / centres
         }
-        return v;
+        return val;
       }
 
       double x() {
-        var v = p.left.clamp(m.left - p.width + minX, m.right - minX);
+        var val = p.left.clamp(m.left - p.width + minX, m.right - minX);
         for (final t in [
           m.left,
           m.right - p.width,
           m.center.dx - p.width / 2,
         ]) {
-          if ((v - t).abs() < tol) v = t;
+          if ((val - t).abs() < tol) val = t;
         }
-        return v;
+        return val;
       }
 
       for (final c in [
@@ -347,15 +435,14 @@ class _ArrangementState extends State<_Arrangement> {
         }
       }
     }
-    return best ?? p;
+    return best ?? _r(v.rect);
   }
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final mineU = unionOf(widget.mine);
-    final theirU = unionOf(widget.theirs);
-    if (mineU == null || theirU == null || widget.rect == null) {
+    if (mineU == null || widget.peers.isEmpty) {
       return Container(
         height: 120,
         alignment: Alignment.center,
@@ -364,14 +451,21 @@ class _ArrangementState extends State<_Arrangement> {
           borderRadius: BorderRadius.circular(12),
         ),
         child: Text(
-          'Väntar på skärmarna från den andra datorn…',
+          'Väntar på skärmarna från de andra datorerna…',
           style: TextStyle(color: cs.onSurfaceVariant),
         ),
       );
     }
-    final mu = _r(mineU), tu = _r(theirU);
-    final placed = _r(widget.rect!);
-    final peer = _drag ?? placed;
+    final mu = _r(mineU);
+    Rect placedOf(_PeerView v) =>
+        v.id == _dragId && _drag != null ? _drag! : _r(v.rect);
+    // A different colour per computer, so they're easy to tell apart.
+    final palette = [
+      (cs.tertiaryContainer, cs.tertiary, cs.onTertiaryContainer),
+      (cs.secondaryContainer, cs.secondary, cs.onSecondaryContainer),
+      (cs.errorContainer, cs.error, cs.onErrorContainer),
+      (cs.surfaceContainerHigh, cs.outline, cs.onSurface),
+    ];
 
     return LayoutBuilder(
       builder: (context, c) {
@@ -379,9 +473,11 @@ class _ArrangementState extends State<_Arrangement> {
         final (scale, origin) =
             _frozen ??
             (() {
-              final all = mu
-                  .expandToInclude(placed)
-                  .inflate(max(mu.longestSide, placed.longestSide) * 0.12);
+              var all = mu;
+              for (final v in widget.peers) {
+                all = all.expandToInclude(_r(v.rect));
+              }
+              all = all.inflate(all.longestSide * 0.08);
               final sc = min(w / all.width, _height / all.height);
               return (
                 sc,
@@ -398,56 +494,35 @@ class _ArrangementState extends State<_Arrangement> {
           r.height * scale,
         );
 
-        // Peer screens: their coordinates → ours via the placed rect.
-        final k = peer.width / tu.width;
-        final theirs = [
-          for (final s in widget.theirs)
-            Rect.fromLTWH(
-              peer.left + (s[0] - tu.left) * k,
-              peer.top + (s[1] - tu.top) * k,
-              s[2] * k,
-              s[3] * k,
+        Widget screen(
+          Rect r,
+          Color fill,
+          Color border,
+          Color text,
+          String size,
+        ) => Positioned.fromRect(
+          rect: toView(r),
+          child: Container(
+            margin: const EdgeInsets.all(1),
+            decoration: BoxDecoration(
+              color: fill,
+              border: Border.all(color: border, width: 2),
+              borderRadius: BorderRadius.circular(5),
             ),
-        ];
+            alignment: Alignment.center,
+            child: Text(size, style: TextStyle(fontSize: 10, color: text)),
+          ),
+        );
 
-        Widget screen(Rect r, bool mineSide, String size) =>
-            Positioned.fromRect(
-              rect: toView(r),
-              child: Container(
-                margin: const EdgeInsets.all(1),
-                decoration: BoxDecoration(
-                  color: mineSide ? cs.primaryContainer : cs.tertiaryContainer,
-                  border: Border.all(
-                    color: mineSide ? cs.primary : cs.tertiary,
-                    width: 2,
-                  ),
-                  borderRadius: BorderRadius.circular(5),
-                ),
-                alignment: Alignment.center,
-                child: Text(
-                  size,
-                  style: TextStyle(
-                    fontSize: 10,
-                    color: mineSide
-                        ? cs.onPrimaryContainer
-                        : cs.onTertiaryContainer,
-                  ),
-                ),
-              ),
-            );
-
-        Widget label(Rect r, String text, bool mineSide) => Positioned(
+        Widget label(Rect r, String t, Color color) => Positioned(
           left: toView(r).left,
           width: toView(r).width,
           top: toView(r).bottom - 22,
           child: Text(
-            text,
+            t,
             textAlign: TextAlign.center,
             overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontWeight: FontWeight.w600,
-              color: mineSide ? cs.onPrimaryContainer : cs.onTertiaryContainer,
-            ),
+            style: TextStyle(fontWeight: FontWeight.w600, color: color),
           ),
         );
 
@@ -461,45 +536,70 @@ class _ArrangementState extends State<_Arrangement> {
           child: Stack(
             children: [
               for (final s in widget.mine)
-                screen(_r(s), true, '${s[2].round()}×${s[3].round()}'),
-              for (var i = 0; i < theirs.length; i++)
                 screen(
-                  theirs[i],
-                  false,
-                  '${widget.theirs[i][2].round()}×${widget.theirs[i][3].round()}',
+                  _r(s),
+                  cs.primaryContainer,
+                  cs.primary,
+                  cs.onPrimaryContainer,
+                  '${s[2].round()}×${s[3].round()}',
                 ),
-              label(mu, widget.myLabel, true),
-              label(peer, widget.theirLabel, false),
-              Positioned.fromRect(
-                rect: toView(peer),
-                child: MouseRegion(
-                  cursor: _drag == null
-                      ? SystemMouseCursors.grab
-                      : SystemMouseCursors.grabbing,
-                  child: GestureDetector(
-                    onPanStart: (_) => setState(() {
-                      _frozen = (scale, origin);
-                      _drag = placed;
-                    }),
-                    onPanUpdate: (d) => setState(() {
-                      _drag = (_drag ?? placed).shift(d.delta / scale);
-                    }),
-                    onPanEnd: (_) {
-                      final snapped = _snap(_drag ?? placed, 10 / scale);
-                      setState(() {
-                        _drag = null;
-                        _frozen = null;
-                      });
-                      widget.onRect([
-                        snapped.left,
-                        snapped.top,
-                        snapped.width,
-                        snapped.height,
-                      ]);
-                    },
-                  ),
-                ),
-              ),
+              label(mu, widget.myLabel, cs.onPrimaryContainer),
+              for (var i = 0; i < widget.peers.length; i++)
+                ...() {
+                  final v = widget.peers[i];
+                  final (fill, border, text) = palette[i % palette.length];
+                  final at = placedOf(v);
+                  final rs = _screensAt(v, at);
+                  return [
+                    for (var j = 0; j < rs.length; j++)
+                      screen(
+                        rs[j],
+                        fill,
+                        border,
+                        text,
+                        '${v.screens[j][2].round()}×${v.screens[j][3].round()}',
+                      ),
+                    label(at, v.label, text),
+                    Positioned.fromRect(
+                      rect: toView(at),
+                      child: MouseRegion(
+                        cursor: _dragId == v.id
+                            ? SystemMouseCursors.grabbing
+                            : SystemMouseCursors.grab,
+                        child: GestureDetector(
+                          onPanStart: (_) => setState(() {
+                            _frozen = (scale, origin);
+                            _dragId = v.id;
+                            _drag = _r(v.rect);
+                          }),
+                          onPanUpdate: (d) => setState(() {
+                            _drag = (_drag ?? _r(v.rect)).shift(
+                              d.delta / scale,
+                            );
+                          }),
+                          onPanEnd: (_) {
+                            final snapped = _snap(
+                              v,
+                              _drag ?? _r(v.rect),
+                              10 / scale,
+                            );
+                            setState(() {
+                              _drag = null;
+                              _dragId = null;
+                              _frozen = null;
+                            });
+                            widget.onRect(v.id, [
+                              snapped.left,
+                              snapped.top,
+                              snapped.width,
+                              snapped.height,
+                            ]);
+                          },
+                        ),
+                      ),
+                    ),
+                  ];
+                }(),
             ],
           ),
         );
@@ -510,14 +610,9 @@ class _ArrangementState extends State<_Arrangement> {
 
 /// Lets the other computer show up as a real display in the OS settings.
 class _VirtualCard extends StatefulWidget {
-  const _VirtualCard({
-    required this.kvm,
-    required this.input,
-    required this.peerName,
-  });
+  const _VirtualCard({required this.kvm, required this.input});
   final KvmService kvm;
   final ChannelInputBackend? input;
-  final String peerName;
 
   @override
   State<_VirtualCard> createState() => _VirtualCardState();
@@ -550,7 +645,8 @@ class _VirtualCardState extends State<_VirtualCard> {
   Future<void> _installDriver() async {
     final input = widget.input;
     if (input == null) return;
-    final peer = widget.kvm.peerScreens;
+    final vp = widget.kvm.virtualPeer;
+    final peer = vp == null ? <List<double>>[] : widget.kvm.peer(vp).screens;
     var w = 0.0, h = 0.0;
     for (final s in peer) {
       w = max(w, s[0] + s[2]);
@@ -631,6 +727,13 @@ class _VirtualCardState extends State<_VirtualCard> {
     final kvm = widget.kvm;
     final on = kvm.virtualMode;
     final mac = Platform.isMacOS;
+    String nameOf(String? id) => kvm.pairs[id]?.name ?? 'den andra datorn';
+    final enabled = kvm.enabledIds;
+    // macOS: one virtual display per screen of every computer. Windows has
+    // one virtual monitor, standing in for one of them.
+    final peerName = mac
+        ? (enabled.length == 1 ? nameOf(enabled.first) : 'de andra datorerna')
+        : nameOf(kvm.virtualPeer);
     return Card(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
@@ -640,16 +743,14 @@ class _VirtualCardState extends State<_VirtualCard> {
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: Text(
-                mac
-                    ? 'Visa ${widget.peerName} i Systeminställningar → Skärmar'
-                    : 'Använd en virtuell skärm i Windows bildskärmsinställningar',
+                mac ? 'Visa $peerName i Systeminställningar → Skärmar' : 'Använd en virtuell skärm i Windows bildskärmsinställningar',
               ),
               subtitle: Text(
                 mac
                     ? 'Skapar en virtuell skärm i samma storlek som '
-                          '${widget.peerName}. Dra den på plats som en vanlig skärm.'
+                          '$peerName. Dra den på plats som en vanlig skärm.'
                     : 'Windows får en virtuell skärm i samma storlek som '
-                          '${widget.peerName} som du placerar under '
+                          '$peerName som du placerar under '
                           'Inställningar → System → Bildskärm.',
               ),
               value: on,
@@ -669,6 +770,18 @@ class _VirtualCardState extends State<_VirtualCard> {
               },
             ),
             if (!mac) ...[
+              if (enabled.length > 1)
+                DropdownButtonFormField<String>(
+                  initialValue: kvm.virtualPeer,
+                  decoration: const InputDecoration(
+                    labelText: 'Vilken dator ska den virtuella skärmen vara?',
+                  ),
+                  items: [
+                    for (final id in enabled)
+                      DropdownMenuItem(value: id, child: Text(nameOf(id))),
+                  ],
+                  onChanged: kvm.setVirtualPeer,
+                ),
               if (_monitors.length > 1)
                 DropdownButtonFormField<String>(
                   initialValue:
@@ -676,7 +789,7 @@ class _VirtualCardState extends State<_VirtualCard> {
                       ? kvm.virtualMonitor
                       : null,
                   decoration: InputDecoration(
-                    labelText: 'Vilken skärm är ${widget.peerName}?',
+                    labelText: 'Vilken skärm är $peerName?',
                   ),
                   items: [
                     for (final m in _monitors)
@@ -723,9 +836,9 @@ class _VirtualCardState extends State<_VirtualCard> {
               Text(
                 mac
                     ? 'Musen stannar aldrig på den virtuella skärmen; den går '
-                          'direkt över till ${widget.peerName}. Om en app någon '
+                          'direkt över till $peerName. Om en app någon '
                           'gång öppnar ett fönster där: stäng av och på igen.'
-                    : 'Placera skärmen dit ${widget.peerName} står. Musen '
+                    : 'Placera skärmen dit $peerName står. Musen '
                           'stannar aldrig på den; den går direkt över.',
                 style: TextStyle(color: cs.onSurfaceVariant),
               ),

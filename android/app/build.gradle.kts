@@ -1,3 +1,5 @@
+import java.io.File
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
@@ -29,11 +31,30 @@ android {
         versionName = flutter.versionName
     }
 
+    // A fixed key so updates install over the previous version. CI gets it
+    // from secrets (OMNIDROP_KEYSTORE*), local builds from
+    // ~/Projects/omnidrop-keys. Without either, the debug key is used (then
+    // updates can't install over a build signed with another key).
+    val keystore = System.getenv("OMNIDROP_KEYSTORE")?.let { File(it) }
+        ?: File(System.getProperty("user.home"), "Projects/omnidrop-keys/android.jks")
+    val keystorePassword = System.getenv("OMNIDROP_KEYSTORE_PASSWORD")
+        ?: File(keystore.parentFile, "android-password.txt").takeIf { it.exists() }?.readText()?.trim()
+    val hasKey = keystore.exists() && !keystorePassword.isNullOrEmpty()
+
+    signingConfigs {
+        if (hasKey) {
+            create("omnidrop") {
+                storeFile = keystore
+                storePassword = keystorePassword
+                keyAlias = "omnidrop"
+                keyPassword = keystorePassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(if (hasKey) "omnidrop" else "debug")
         }
     }
 }
@@ -46,4 +67,8 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+    implementation("androidx.core:core:1.13.1") // FileProvider for updates
 }

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Only the folder where OmniDrop downloads its own updates is shared
+     (with the system installer). -->
+<paths>
+    <cache-path name="updates" path="omnidrop-update/" />
+</paths>

@@ -93,8 +93,8 @@ class InputController {
   std::atomic<bool> armed_{false};
   std::atomic<bool> remote_{false};
   std::atomic<bool> cursor_hidden_{false};
-  // The other computer's desktop placed on ours (physical pixels).
-  RECT peer_rect_{0, 0, 0, 0};
+  // The other computers' desktops placed on ours (physical pixels).
+  std::vector<RECT> peer_rects_;
   POINT left_at_{0, 0};  // where the cursor left for the other computer
   // Device name (\\.\DISPLAYn) of the monitor standing in for the other
   // computer, e.g. from a virtual display driver. Empty = none.

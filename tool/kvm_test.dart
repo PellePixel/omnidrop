@@ -29,8 +29,10 @@ class FakeBackend implements InputBackend {
   @override
   Future<double> unitScale() async => 1;
   @override
-  Future<void> arm(List<double>? r) async => calls.add(
-    r == null ? 'arm -' : 'arm ${r.map((v) => v.round()).join(',')}',
+  Future<void> arm(List<List<double>> rs) async => calls.add(
+    rs.isEmpty
+        ? 'arm -'
+        : 'arm ${rs.map((r) => r.map((v) => v.round()).join(',')).join(' ')}',
   );
   @override
   Future<void> stopRemote(double x, double y) async =>
@@ -153,11 +155,11 @@ Future<void> main() async {
   await until(() => b.connected && a.connected, 'båda anslutna');
   check(codeA != null && codeA == codeB, 'samma kod på båda ($codeA)');
   await until(
-    () => near(a.activePair!.rect, [1440, -598.5, 2970, 2097]),
+    () => near(a.pairs['bbb']!.rect, [1440, -598.5, 2970, 2097]),
     'Macen: PC:n till höger, centrerad, i rätt storlek',
   );
   await until(
-    () => near(b.activePair!.rect, [-1440, -418.5, 1440, 900]),
+    () => near(b.pairs['aaa']!.rect, [-1440, -418.5, 1440, 900]),
     'PC:n: Macen till vänster (spegelbild)',
   );
   await until(
@@ -232,9 +234,9 @@ Future<void> main() async {
   await until(() => ma.calls.contains('key 0x37 false'), 'nödutgång');
 
   // 7. Drag the PC on top of the Mac in the app: PC gets the mirror.
-  await a.setRect([0, -2097, 2970, 2097]);
+  await a.setRect('bbb', [0, -2097, 2970, 2097]);
   await until(
-    () => near(b.activePair!.rect, [0, 1080, 1440, 900]),
+    () => near(b.pairs['aaa']!.rect, [0, 1080, 1440, 900]),
     'PC:n ovanför Macen ⇒ Macen under PC:n',
   );
 
@@ -256,7 +258,7 @@ Future<void> main() async {
   ];
   ma.fire({'t': 'screens'});
   await until(
-    () => near(b.activePair!.rect, [2970, 0, 1440, 900]),
+    () => near(b.pairs['aaa']!.rect, [2970, 0, 1440, 900]),
     'flytt i Systeminställningar ⇒ PC:n ser Macen till höger',
   );
   await until(
@@ -265,7 +267,7 @@ Future<void> main() async {
   );
   // What happened for real: a virtual display ends up on top of the Mac's
   // own screen. Must be ignored (else it could become the main display).
-  final before = List<double>.from(a.activePair!.rect!);
+  final before = List<double>.from(a.pairs['bbb']!.rect!);
   ma.calls.clear();
   ma.virtual = [
     [0, 0, 1920, 1080],
@@ -276,7 +278,7 @@ Future<void> main() async {
     () => ma.calls.any((c) => c.startsWith('placeVirtual')),
     'virtuell skärm ovanpå Macen läggs tillbaka',
   );
-  check(near(a.activePair!.rect, before), 'placeringen ändras inte');
+  check(near(a.pairs['bbb']!.rect, before), 'placeringen ändras inte');
   check(
     a.log.any((l) => l.contains('ignorerar flytt')),
     'loggen förklarar varför',
@@ -293,22 +295,22 @@ Future<void> main() async {
         a.log.any((l) => l.contains('rör inte')),
     'flytt där skärmarna inte möts ignoreras',
   );
-  check(near(a.activePair!.rect, before), 'placeringen är kvar');
+  check(near(a.pairs['bbb']!.rect, before), 'placeringen är kvar');
 
   // Divergent layouts after a reconnect (one side broken while the other
   // was offline): the newest VALID one wins on both.
-  a.activePair!
+  a.pairs['bbb']!
     ..rect =
         [-2160, -3780, 3341.25, 2359.125] // not touching the Mac
     ..layoutTime = 0;
-  a.setActive(null);
-  a.setActive('bbb');
+  a.setEnabled('bbb', false);
+  a.setEnabled('bbb', true);
   await until(() => a.connected && b.connected, 'återansluter');
   await until(
     () => near(
-      a.activePair!.rect,
+      a.pairs['bbb']!.rect,
       mirrorRect(
-        b.activePair!.rect!,
+        b.pairs['aaa']!.rect!,
         unionOf(mb.screenList)!,
         unionOf(ma.screenList)!,
       ),
@@ -323,7 +325,7 @@ Future<void> main() async {
 
   // 9. Remote diagnostics.
   await until(
-    () => a.peerDiagnostics?['os'] == 'windows',
+    () => a.peer('bbb').diagnostics?['os'] == 'windows',
     'Macen ser PC:ns diagnostik',
   );
 
@@ -347,7 +349,13 @@ Future<void> main() async {
   check(b.connected, 'riktiga länken lever');
 
   // 11. Disconnect while the PC controls: its cursor comes back.
-  mb.fire({'t': 'edge', 'x': 1000.0, 'y': 1082.0, 'src': 'local'});
+  final macOnPc = b.pairs['aaa']!.rect!;
+  mb.fire({
+    't': 'edge',
+    'x': macOnPc[0] + 2,
+    'y': macOnPc[1] + macOnPc[3] / 2,
+    'src': 'local',
+  });
   await until(() => b.role == KvmRole.controlling, 'PC styr igen');
   mb.calls.clear();
   await a.stop();
@@ -375,10 +383,11 @@ Future<void> main() async {
   b.portOf = (_) => 48824;
   await b.pairWith('ccc', InternetAddress.loopbackIPv4);
   await until(
-    () => b.peerScreens.isNotEmpty && b.peerScreens[0][2] == 1440,
+    () =>
+        b.peer('ccc').screens.isNotEmpty && b.peer('ccc').screens[0][2] == 1440,
     'storlek kommer fram trots saknad behörighet',
   );
-  check(!b.peerReady, 'PC:n vet att Macen inte kan ta emot musen');
+  check(!b.peer('ccc').ready, 'PC:n vet att Macen inte kan ta emot musen');
   mb.calls.clear();
   mb.fire({'t': 'edge', 'x': 1922.0, 'y': 500.0, 'src': 'local'});
   await until(
@@ -389,6 +398,167 @@ Future<void> main() async {
   await c.stop();
   await b.stop();
 
+  await multiTest();
+
   stdout.writeln(failures == 0 ? '\nALLT OK' : '\n$failures FEL');
   exit(failures == 0 ? 0 : 1);
+}
+
+/// Three computers in a row – Mac | PC | PC2 – all paired with each other.
+/// The cursor travels on from computer to computer, stays at an outer edge
+/// and comes home again.
+Future<void> multiTest() async {
+  stdout.writeln('\n— Tre datorer på rad —');
+  const ports = {'m1': 48830, 'p2': 48831, 'p3': 48832};
+  KvmService make(String id, String os, FakeBackend be) => KvmService(
+    myId: id,
+    myName: id,
+    myOs: os,
+    backend: be,
+    port: ports[id]!,
+    portOf: (peer) => ports[peer]!,
+    addressOf: (_) => InternetAddress.loopbackIPv4,
+    confirmPairing: (_) async => true,
+    persist: () {},
+  );
+  final fa = FakeBackend('m1', [
+    [0, 0, 1440, 900],
+  ]);
+  final fb = FakeBackend('p2', [
+    [0, 0, 1920, 1080],
+  ]);
+  final fc = FakeBackend('p3', [
+    [0, 0, 1920, 1080],
+  ]);
+  final a = make('m1', 'macos', fa);
+  final b = make('p2', 'windows', fb);
+  final c = make('p3', 'windows', fc);
+  await a.start();
+  await b.start();
+  await c.start();
+  await a.pairWith('p2', InternetAddress.loopbackIPv4);
+  await a.pairWith('p3', InternetAddress.loopbackIPv4);
+  await b.pairWith('p3', InternetAddress.loopbackIPv4);
+  await until(
+    () =>
+        a.peer('p2').ready &&
+        a.peer('p3').ready &&
+        b.peer('p3').ready &&
+        c.peer('p2').ready,
+    'alla tre anslutna till varandra',
+  );
+  check(
+    a.enabled.length == 2 && b.enabled.length == 2 && c.enabled.length == 2,
+    'var och en delar med två andra',
+  );
+
+  // Arrange on the Mac: PC right of it, PC2 right of the PC (not touching
+  // the Mac – allowed, it touches the PC).
+  await until(() => a.pairs['p2']?.rect != null, 'PC har en placering');
+  await a.setRect('p2', [1440, -90, 1920, 1080]);
+  await a.setRect('p3', [3360, -90, 1920, 1080]);
+  check(
+    near(a.pairs['p3']!.rect, [3360, -90, 1920, 1080]),
+    'PC2 får stå intill PC:n fast den inte rör Macen',
+  );
+  await until(
+    () =>
+        c.pairs['m1']?.rect != null &&
+        near(
+          c.pairs['m1']!.rect,
+          mirrorRect(
+            a.pairs['p3']!.rect!,
+            unionOf(fa.screenList)!,
+            unionOf(fc.screenList)!,
+          ),
+        ),
+    'PC2 får spegelbilden av Macens placering',
+  );
+  await until(
+    () => fa.calls.any((x) => x.startsWith('arm ') && x.split(' ').length == 3),
+    'Macen bevakar båda datorerna',
+  );
+
+  // Mac → PC.
+  fa.fire({'t': 'edge', 'x': 1442.0, 'y': 450.0, 'src': 'local'});
+  await until(
+    () => b.role == KvmRole.controlled && a.target == 'p2',
+    'Mac → PC',
+  );
+
+  // PC → PC2: the PC's cursor is pushed off its right edge.
+  await Future<void>.delayed(
+    KvmService.kReturnGrace + const Duration(milliseconds: 50),
+  );
+  fb.fire({'t': 'edge', 'x': 1921.0, 'y': 500.0, 'src': 'inject'});
+  await until(
+    () =>
+        a.target == 'p3' &&
+        c.role == KvmRole.controlled &&
+        b.role == KvmRole.idle,
+    'musen går vidare från PC till PC2',
+  );
+  check(a.role == KvmRole.controlling, 'Macen styr fortfarande');
+  check(
+    fc.calls.any((x) => x.startsWith('warpTo 6,')),
+    'PC2 tar emot den vid sin vänsterkant',
+  );
+
+  // PC2's outer edge: nothing there, the cursor stays.
+  await Future<void>.delayed(
+    KvmService.kReturnGrace + const Duration(milliseconds: 50),
+  );
+  fc.fire({'t': 'edge', 'x': 1921.0, 'y': 500.0, 'src': 'inject'});
+  await Future<void>.delayed(const Duration(milliseconds: 200));
+  check(
+    c.role == KvmRole.controlled && a.target == 'p3',
+    'ytterkant: musen stannar på PC2',
+  );
+
+  // PC2 → PC → Mac.
+  fc.fire({'t': 'edge', 'x': -2.0, 'y': 500.0, 'src': 'inject'});
+  await until(
+    () => a.target == 'p2' && b.role == KvmRole.controlled,
+    'PC2 → PC',
+  );
+  check(c.role == KvmRole.idle, 'PC2 släpper musen');
+  await Future<void>.delayed(
+    KvmService.kReturnGrace + const Duration(milliseconds: 50),
+  );
+  fa.calls.clear();
+  fb.fire({'t': 'edge', 'x': -2.0, 'y': 500.0, 'src': 'inject'});
+  await until(
+    () => a.role == KvmRole.idle && b.role == KvmRole.idle,
+    'PC → Mac',
+  );
+  check(
+    fa.calls.any((x) => x.startsWith('stopRemote 1433,')),
+    'pekaren kommer tillbaka vid Macens högerkant',
+  );
+
+  // At most 4 other computers (5 in all).
+  for (final id in ['x1', 'x2']) {
+    a.pairs[id] = PairInfo(
+      id: id,
+      name: id,
+      os: 'windows',
+      key: List.filled(32, 1),
+    );
+    a.setEnabled(id, true);
+  }
+  a.pairs['x3'] = PairInfo(
+    id: 'x3',
+    name: 'x3',
+    os: 'windows',
+    key: List.filled(32, 1),
+  );
+  a.setEnabled('x3', true);
+  check(
+    a.enabled.length == kMaxPeers && !a.enabled.contains('x3'),
+    'högst ${kMaxPeers + 1} enheter',
+  );
+
+  await a.stop();
+  await b.stop();
+  await c.stop();
 }

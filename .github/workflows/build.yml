@@ -18,7 +18,7 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
-      - run: flutter build windows --release
+      - run: flutter build windows --release --build-name=1.0.${{ github.run_number }} --build-number=${{ github.run_number }} --dart-define=APP_BUILD=${{ github.run_number }}
       - name: Lägg med Virtual Display Driver (MIT, signerad av SignPath)
         shell: pwsh
         run: |
@@ -52,7 +52,7 @@ jobs:
         run: dart run tool/bench.dart 2048
       - name: Test av delad mus och tangentbord
         run: dart run tool/kvm_test.dart
-      - run: flutter build linux --release
+      - run: flutter build linux --release --build-name=1.0.${{ github.run_number }} --build-number=${{ github.run_number }} --dart-define=APP_BUILD=${{ github.run_number }}
       - uses: actions/upload-artifact@v5
         with:
           name: OmniDrop-Linux
@@ -71,7 +71,20 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
-      - run: flutter build apk --release
+      - name: Signeringsnyckel för Android (om den finns som hemlighet)
+        env:
+          KS: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          PW: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -n "$KS" ]; then
+            echo "::add-mask::$PW"
+            echo "$KS" | base64 -d > "$RUNNER_TEMP/omnidrop.jks"
+            echo "OMNIDROP_KEYSTORE=$RUNNER_TEMP/omnidrop.jks" >> "$GITHUB_ENV"
+            echo "OMNIDROP_KEYSTORE_PASSWORD=$PW" >> "$GITHUB_ENV"
+          else
+            echo "Ingen signeringsnyckel – Android-uppdateringar kan då inte installeras över äldre versioner."
+          fi
+      - run: flutter build apk --release --build-name=1.0.${{ github.run_number }} --build-number=${{ github.run_number }} --dart-define=APP_BUILD=${{ github.run_number }}
       - uses: actions/upload-artifact@v5
         with:
           name: OmniDrop-Android
@@ -89,7 +102,7 @@ jobs:
           flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: stable
           cache: true
-      - run: flutter build macos --release
+      - run: flutter build macos --release --build-name=1.0.${{ github.run_number }} --build-number=${{ github.run_number }} --dart-define=APP_BUILD=${{ github.run_number }}
       - name: Packa .app (bevarar symlänkar)
         run: cd build/macos/Build/Products/Release && ditto -c -k --keepParent omnidrop.app "$GITHUB_WORKSPACE/OmniDrop-macOS.zip"
       - uses: actions/upload-artifact@v5

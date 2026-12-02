@@ -175,23 +175,23 @@ void InputController::HandleCall(
     result->Success(EncodableValue(list));
   } else if (name == "debug") {
     EncodableList armed;
-    if (armed_) {
-      RECT pr;
-      {
-        std::lock_guard<std::mutex> lock(mu_);
-        pr = peer_rect_;
-      }
-      armed = EncodableList{
+    std::vector<RECT> rects;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      rects = peer_rects_;
+    }
+    for (const RECT& pr : rects) {
+      armed.push_back(EncodableValue(EncodableList{
           EncodableValue(static_cast<double>(pr.left)),
           EncodableValue(static_cast<double>(pr.top)),
           EncodableValue(static_cast<double>(pr.right - pr.left)),
-          EncodableValue(static_cast<double>(pr.bottom - pr.top))};
+          EncodableValue(static_cast<double>(pr.bottom - pr.top))}));
     }
     POINT cur;
     GetCursorPos(&cur);
     result->Success(EncodableValue(EncodableMap{
         {EncodableValue("hooks"), EncodableValue(hooks_ok_.load())},
-        {EncodableValue("peerRect"), EncodableValue(armed)},
+        {EncodableValue("peerRects"), EncodableValue(armed)},
         {EncodableValue("remote"), EncodableValue(remote_.load())},
         {EncodableValue("virtualDevice"), EncodableValue(VirtualDevice())},
         {EncodableValue("vddInstalled"), EncodableValue(vdd::IsInstalled())},
@@ -308,12 +308,14 @@ void InputController::HandleCall(
     result->Success(EncodableValue(true));
     OnDisplayChange();
   } else if (name == "arm") {
-    armed_ = false;
+    std::vector<RECT> rects;
     if (a) {
-      auto it = a->find(EncodableValue("rect"));
+      auto it = a->find(EncodableValue("rects"));
       if (it != a->end()) {
-        if (auto l = std::get_if<EncodableList>(&it->second)) {
-          if (l->size() == 4) {
+        if (auto list = std::get_if<EncodableList>(&it->second)) {
+          for (const auto& item : *list) {
+            auto l = std::get_if<EncodableList>(&item);
+            if (!l || l->size() != 4) continue;
             double v[4];
             for (int k = 0; k < 4; k++) {
               const auto& x = (*l)[k];
@@ -325,18 +327,21 @@ void InputController::HandleCall(
                 v[k] = 0;
               }
             }
-            {
-              std::lock_guard<std::mutex> lock(mu_);
-              peer_rect_ = RECT{static_cast<LONG>(std::lround(v[0])),
-                                static_cast<LONG>(std::lround(v[1])),
-                                static_cast<LONG>(std::lround(v[0] + v[2])),
-                                static_cast<LONG>(std::lround(v[1] + v[3]))};
-            }
-            armed_ = v[2] > 0 && v[3] > 0;
+            if (v[2] <= 0 || v[3] <= 0) continue;
+            rects.push_back(RECT{static_cast<LONG>(std::lround(v[0])),
+                                 static_cast<LONG>(std::lround(v[1])),
+                                 static_cast<LONG>(std::lround(v[0] + v[2])),
+                                 static_cast<LONG>(std::lround(v[1] + v[3]))});
           }
         }
       }
     }
+    const bool any = !rects.empty();
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      peer_rects_ = std::move(rects);
+    }
+    armed_ = any;
     result->Success();
   } else if (name == "unitScale") {
     result->Success(EncodableValue(ScaleAt(POINT{0, 0})));
@@ -735,13 +740,12 @@ double InputController::ScaleAt(POINT p) const {
 
 bool InputController::InPeer(POINT p) const {
   if (!armed_) return false;
-  RECT r;
-  {
-    std::lock_guard<std::mutex> lock(mu_);
-    r = peer_rect_;
+  std::lock_guard<std::mutex> lock(mu_);
+  for (RECT r : peer_rects_) {
+    InflateRect(&r, 3, 3);
+    if (PtInRect(&r, p)) return true;
   }
-  InflateRect(&r, 3, 3);
-  return PtInRect(&r, p) != FALSE;
+  return false;
 }
 
 bool InputController::EdgePush(POINT p, double dx, double dy,
@@ -853,7 +857,9 @@ void InputController::InjectMove(double dx, double dy) {
   if (!OnScreen(p)) {
     const POINT want = p;
     p = ClampToMonitors(p);
-    if (InPeer(want)) {
+    // Pushed off our screens: the computer with the mouse decides where the
+    // cursor goes (back, on to another computer, or stays here).
+    {
       Emit(EncodableMap{{EncodableValue("t"), EncodableValue("edge")},
                         {EncodableValue("x"), EncodableValue(double(want.x))},
                         {EncodableValue("y"), EncodableValue(double(want.y))},

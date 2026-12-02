@@ -10,6 +10,8 @@ import 'app_state.dart';
 import 'core/discovery.dart';
 import 'core/secure_link.dart';
 import 'core/transfer.dart';
+import 'core/updater.dart';
+import 'update_service.dart';
 import 'kvm_page.dart';
 
 final app = AppState();
@@ -543,6 +545,7 @@ class _HomePageState extends State<HomePage> {
                           _refresh();
                         },
                       ),
+                      const _UpdateRow(),
                     ],
                   ),
                 ),
@@ -772,4 +775,83 @@ Future<List<FileEntry>> entriesFromPaths(List<String> paths) async {
     }
   }
   return out;
+}
+
+/// "Version 1.0.N · Senaste versionen" plus update progress and actions.
+class _UpdateRow extends StatelessWidget {
+  const _UpdateRow();
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final updates = app.updates;
+    return StreamBuilder<void>(
+      stream: updates.changes,
+      builder: (context, _) {
+        final u = updates.updater;
+        final latest = u?.latest;
+        final String status;
+        Widget? action;
+        if (!UpdateService.supported) {
+          status = Platform.isMacOS
+              ? 'Mac-appen uppdateras när den byggs om'
+              : 'Uppdateras via App Store-vägen';
+        } else if (u == null) {
+          status = 'Automatiska uppdateringar finns i versioner från GitHub';
+        } else {
+          switch (u.state) {
+            case UpdateState.idle:
+              status = 'Söker efter uppdateringar automatiskt';
+            case UpdateState.checking:
+              status = 'Söker efter uppdatering…';
+            case UpdateState.upToDate:
+              status = 'Senaste versionen';
+            case UpdateState.downloading:
+              status =
+                  'Hämtar ${latest?.tag ?? 'uppdatering'}… '
+                  '${(u.progress * 100).round()} %';
+            case UpdateState.ready:
+              status = Platform.isAndroid
+                  ? '${latest?.tag} är hämtad'
+                  : '${latest?.tag} installeras när du inte använder '
+                        'musdelning eller skickar filer';
+              action = FilledButton.tonal(
+                onPressed: updates.applyNow,
+                child: Text(Platform.isAndroid ? 'Installera' : 'Uppdatera nu'),
+              );
+            case UpdateState.failed:
+              status = 'Kunde inte uppdatera: ${u.error}';
+          }
+          action ??= TextButton(
+            onPressed:
+                u.state == UpdateState.checking ||
+                    u.state == UpdateState.downloading
+                ? null
+                : updates.checkNow,
+            child: const Text('Sök nu'),
+          );
+        }
+        return Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: Row(
+            children: [
+              Icon(
+                Icons.system_update_alt,
+                size: 18,
+                color: cs.onSurfaceVariant,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'Version $appVersion · $status',
+                  style: TextStyle(color: cs.onSurfaceVariant),
+                ),
+              ),
+              ?action,
+            ],
+          ),
+        );
+      },
+    );
+  }
 }

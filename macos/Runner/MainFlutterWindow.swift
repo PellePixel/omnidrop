@@ -57,7 +57,8 @@ final class InputController {
   private let channel: FlutterMethodChannel
   private var tap: CFMachPort?
   /// The other computer's desktop placed on ours (nil = don't cross).
-  private var peerRect: CGRect?
+  /// The other computers' desktops placed on ours (empty = disarmed).
+  private var peerRects: [CGRect] = []
 
   // Stand-in display for the other computer (System Settings → Displays).
   private var virtualDisplays: [CGVirtualDisplay] = []
@@ -130,7 +131,7 @@ final class InputController {
           "trusted": AXIsProcessTrusted(),
           "tapInstalled": self.tap != nil,
           "tapEnabled": self.tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false,
-          "peerRect": self.peerRect.map { [$0.minX, $0.minY, $0.width, $0.height] } ?? [],
+          "peerRects": self.peerRects.map { [$0.minX, $0.minY, $0.width, $0.height] },
           "remote": self.remote,
           "virtualIDs": self.virtualIDs.map { Int($0) },
           "displays": self.displays().map { [$0.minX, $0.minY, $0.width, $0.height] },
@@ -149,10 +150,9 @@ final class InputController {
             sizes: a["sizes"] as? [[Double]] ?? [],
             name: a["name"] as? String ?? "OmniDrop"))
       case "arm":
-        if let r = a["rect"] as? [Double], r.count == 4 {
-          self.peerRect = CGRect(x: r[0], y: r[1], width: r[2], height: r[3])
-        } else {
-          self.peerRect = nil
+        self.peerRects = ((a["rects"] as? [[Double]]) ?? []).compactMap {
+          $0.count == 4 && $0[2] > 0 && $0[3] > 0
+            ? CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) : nil
         }
         result(nil)
       case "unitScale":
@@ -248,7 +248,7 @@ final class InputController {
       // crossing to the other computer, otherwise it is pushed back.
       if isMove, virtualIDs.contains(where: { CGDisplayBounds($0).contains(event.location) }) {
         let at = event.location
-        if peerRect != nil {
+        if !peerRects.isEmpty {
           enterRemote()
           emit(["t": "edge", "x": at.x, "y": at.y, "src": "local"])
         } else {
@@ -257,7 +257,7 @@ final class InputController {
         }
         return nil
       }
-      if isMove, peerRect != nil, let q = edgePush(at: event.location, dx: dx, dy: dy) {
+      if isMove, !peerRects.isEmpty, let q = edgePush(at: event.location, dx: dx, dy: dy) {
         enterRemote()
         emit(["t": "edge", "x": q.x, "y": q.y, "src": "local"])
         return nil
@@ -446,13 +446,14 @@ final class InputController {
   /// If the cursor at [p] is pushed off our screens into the other
   /// computer's rectangle, the point where it enters it.
   private func edgePush(at p: CGPoint, dx: Double, dy: Double) -> CGPoint? {
-    guard let r = peerRect?.insetBy(dx: -3, dy: -3) else { return nil }
+    let rects = peerRects.map { $0.insetBy(dx: -3, dy: -3) }
+    if rects.isEmpty { return nil }
     var probes: [CGPoint] = []
     if dx > 0 { probes.append(CGPoint(x: p.x + 2, y: p.y)) }
     if dx < 0 { probes.append(CGPoint(x: p.x - 2, y: p.y)) }
     if dy > 0 { probes.append(CGPoint(x: p.x, y: p.y + 2)) }
     if dy < 0 { probes.append(CGPoint(x: p.x, y: p.y - 2)) }
-    return probes.first { !onScreen($0) && r.contains($0) }
+    return probes.first { q in !onScreen(q) && rects.contains { $0.contains(q) } }
   }
 
   /// Nearest point on our screens, a few points inside the edge.
@@ -511,9 +512,9 @@ final class InputController {
     var p = want
     if !onScreen(want) {
       p = clampToScreens(want)
-      if let r = peerRect?.insetBy(dx: -3, dy: -3), r.contains(want) {
-        emit(["t": "edge", "x": want.x, "y": want.y, "src": "inject"])
-      }
+      // Pushed off our screens: the computer with the mouse decides where
+      // the cursor goes (back, on to another computer, or stays here).
+      emit(["t": "edge", "x": want.x, "y": want.y, "src": "inject"])
     }
     let type: CGEventType
     let btn: CGMouseButton

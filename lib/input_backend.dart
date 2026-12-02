@@ -59,8 +59,8 @@ class ChannelInputBackend implements InputBackend {
   }
 
   @override
-  Future<void> arm(List<double>? peerRect) =>
-      _ch.invokeMethod('arm', {'rect': peerRect});
+  Future<void> arm(List<List<double>> peerRects) =>
+      _ch.invokeMethod('arm', {'rects': peerRects});
 
   @override
   Future<double> unitScale() async {

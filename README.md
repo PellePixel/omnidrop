@@ -1,46 +1,148 @@
 # OmniDrop
 
-Skicka filer i valfri storlek direkt mellan Windows, macOS, Linux, Android och iOS.
-Ingen server, inget konto, ingen mellanhand. Enheterna pratar direkt med varandra.
+Dela filer, mus och tangentbord direkt mellan dina datorer och telefoner:
+Windows, macOS, Linux och Android (filöverföring även iOS). Ingen server, inget
+konto, ingen molntjänst. Enheterna pratar direkt med varandra på ditt nätverk.
 
-## Så funkar det
+**[Ladda ner senaste versionen →](https://github.com/PellePixel/omnidrop/releases/latest)**
 
-- **Upptäckt:** UDP på port 47820. Varje enhet broadcastar och skannar dessutom sitt /24-nät
-  med unicast. Det gör att den hittas även där broadcast blockeras, till exempel på iOS.
-- **Överföring:** TCP på port 47821. Filerna delas i bitar om 8 MB som skickas över
-  4 parallella anslutningar och skrivs direkt till disk. Inget läses in i minnet, så
-  storleken är obegränsad.
-- **Återupptagning:** mottagaren sparar vilka bitar som redan kommit fram (i `.omnidrop-partial/`).
-  Om du skickar samma fil igen efter ett avbrott fortsätter den där den slutade.
-- **Över internet:** tryck "Via IP" och ange mottagarens publika IP. Mottagaren måste då
-  port-forwarda TCP 47821 i routern, eller ha IPv6.
+| | Windows | macOS | Linux | Android | iOS |
+|---|:-:|:-:|:-:|:-:|:-:|
+| Skicka filer och mappar i valfri storlek | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Klistra in kopierade filer (Ctrl/⌘+V) | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Dela mus och tangentbord (upp till 5 datorer) | ✅ | ✅ | – | – | – |
+| Den andra datorn som extra skärm i systeminställningarna | ✅ | ✅ | – | – | – |
+| Uppdaterar sig själv | ✅ | – ¹ | ✅ | ✅ ² | – |
+
+¹ Mac-appen byggs och signeras lokalt (se [Bygga](#bygga)).
+² Android hämtar uppdateringen själv men ber dig trycka *Installera*.
+
+---
+
+## Kom igång
+
+1. Ladda ner rätt fil för varje enhet från [Releases](https://github.com/PellePixel/omnidrop/releases/latest):
+   - **Windows:** `OmniDrop-Windows.zip`. Packa upp hela mappen och starta `omnidrop.exe`.
+     Programmet är inte kodsignerat, så SmartScreen varnar: välj *Mer information → Kör ändå*.
+     När brandväggen frågar, tillåt *Privata nätverk*.
+   - **macOS:** `OmniDrop-macOS.zip`. Packa upp och högerklicka sedan på appen → *Öppna* första gången.
+   - **Android:** `OmniDrop-Android.apk`. Öppna filen på telefonen och tillåt installation.
+   - **Linux:** `OmniDrop-Linux.tar.gz`. Packa upp och kör `./omnidrop`.
+2. Starta OmniDrop på enheterna. På samma nätverk hittar de varandra automatiskt.
+3. Klicka på en enhet för att skicka filer, eller tryck **Via IP** om den inte syns.
+
+### Dela mus och tangentbord
+
+1. Klicka på **musikonen** uppe till höger på båda datorerna.
+2. **macOS:** OmniDrop behöver behörigheten *Hjälpmedel* för att läsa och styra musen.
+   Klicka på *Öppna inställningar* i appen och slå på OmniDrop.
+3. Välj datorn att koppla ihop med och tryck **Koppla ihop**. Båda datorerna visar en
+   sexsiffrig kod. Godkänn bara om koden är samma på båda.
+4. Dra de andra datorernas skärmar dit de står på ditt skrivbord. Sedan glider musen över
+   kanten precis som till en extra skärm, med tangentbord och urklipp.
+
+**Tips:**
+- Kortkommandon följer med: ⌘C på en Mac blir Ctrl+C på Windows och tvärtom.
+- **Tryck Esc tre gånger snabbt för att alltid ta tillbaka musen** till datorn den sitter i.
+- Slå på *virtuell skärm* så syns den andra datorn i systemets skärminställningar
+  (macOS: *Systeminställningar → Skärmar*, Windows: *Inställningar → System → Bildskärm*)
+  och kan placeras där. Placeringen synkas åt båda hållen. På Windows installerar
+  OmniDrop drivrutinen åt dig med ett klick (se [Tredjepart](#tredjepart)).
+
+---
+
+## Så fungerar det
+
+### Hitta varandra
+UDP på port **47820**. Varje enhet broadcastar och skannar dessutom sitt eget /24-nät
+med vanliga unicast-paket. Det gör att enheter hittas även där broadcast blockeras,
+till exempel på iOS eller vissa wifi-nät.
+
+### Filöverföring
+TCP på port **47821**. Filer delas i bitar om 8 MB som skickas över 4 parallella
+anslutningar och skrivs direkt till disk. Inget läses in i minnet, så storleken är
+obegränsad. Mottagaren sparar vilka bitar som kommit fram (i `.omnidrop-partial/`),
+så en avbruten överföring fortsätter där den slutade om du skickar samma fil igen.
+Över internet: mottagaren behöver port forwarding för TCP 47821, eller IPv6.
+
+### Delad mus och tangentbord
+TCP på port **47822**, alltid krypterat.
+
+- **Parkoppling:** X25519-nyckelutbyte. Båda användarna jämför en sexsiffrig kod som
+  härleds ur den delade hemligheten, vilket skyddar mot en mellanhand. Den långsiktiga
+  nyckeln sparas bara på de två datorerna.
+- **Varje anslutning:** nya sessionsnycklar (HKDF) och ChaCha20-Poly1305 med räknare som
+  nonce. Meddelanden kan alltså inte läsas, förfalskas, spelas upp igen eller kastas om.
+  En okänd enhet kan inte ansluta.
+- **Geometri:** varje annan dators skrivbord är en rektangel placerad på ditt, som en
+  extra skärm. Pekaren går över där en egen skärmkant möter den, och punkten räknas
+  om exakt till den andra datorns koordinater. Rörelser skickas i logiska punkter, så
+  farten känns lika på skärmar med olika upplösning och skalning.
+- **Tangenter** skickas som USB HID-koder (fysisk tangent), och mottagarens egen
+  tangentbordslayout avgör tecknet, som om tangentbordet satt i den datorn.
+- **Säkerhetsnät:**
+  - En placering där skärmarna inte möts godkänns aldrig.
+  - En dator utan behörighet att styra musen får aldrig ta emot den.
+  - Hållna tangenter släpps när musen lämnar en dator, och om anslutningen bryts
+    kommer pekaren tillbaka.
+- **Native-delar:** `macos/Runner/MainFlutterWindow.swift` (CGEventTap, CGVirtualDisplay)
+  och `windows/runner/input_controller.cpp` (low-level hooks på egen tråd, Raw Input,
+  SendInput).
+
+### Uppdateringar
+Appen frågar GitHub efter senaste release vid start och sedan var 6:e timme. Den nya
+versionen laddas ner och **kontrolleras mot GitHubs SHA-256-checksumma** innan något
+installeras. På Windows och Linux startar appen om i den nya versionen när du inte
+skickar filer eller delar musen.
+
+---
+
+## Felsökning
+
+- **Musen kommer inte över:** öppna musikonen. En röd ruta förklarar vad som saknas
+  (oftast *Hjälpmedel* på Macen). Kontrollera också att skärmarna i placeringsvyn
+  faktiskt rör varandra.
+- **Musen sitter fast på fel dator:** tryck Esc tre gånger snabbt.
+- **Diagnostik:** `kvm-status.json` i appens supportmapp visar vad båda datorerna ser:
+  behörighet, anslutning, placering och de senaste händelserna. På macOS ligger den i
+  `~/Library/Application Support/se.omnidrop.omnidrop/`.
+
+## Kända begränsningar
+
+- Filöverföringen (port 47821) är ännu inte krypterad. Skicka inget känsligt på öppna wifi-nät.
+- På iOS och Android pausas överföringar när appen läggs i bakgrunden.
+- Mus- och tangentbordsdelning: iOS går inte att styra utifrån, och Linux stöds inte än.
+- Windows: fönster som körs som administratör och inloggningsskärmen kan inte styras.
+  Det är en spärr i Windows.
+
+---
 
 ## Bygga
 
 ```bash
 export PATH=~/development/flutter/bin:$PATH
-./tool/build_mac.sh             # bygger och signerar Mac-appen (behåller Hjälpmedel-behörigheten)
-flutter build apk --release     # build/app/outputs/flutter-apk/app-release.apk
-flutter build ios --release     # kräver Apple-utvecklarkonto för att installera på iPhone
+./tool/build_mac.sh            # bygger och signerar Mac-appen (behåller Hjälpmedel-behörigheten)
+flutter build apk --release    # Android
 ```
 
-Windows och Linux måste byggas på respektive OS. Installera Flutter där, kopiera
-projektmappen och kör:
+Windows, Linux, Android och macOS byggs automatiskt av
+[GitHub Actions](.github/workflows/build.yml) vid varje push till `main`, och varje
+bygge blir en release `v1.0.<nummer>`. Windows-zipen får den signerade virtuella
+skärmdrivrutinen inlagd (verifierad med SHA-256).
+
+## Tester
 
 ```bash
-flutter build windows --release   # på Windows (kräver Visual Studio med "Desktop C++")
-flutter build linux --release     # på Linux (kräver clang cmake ninja-build libgtk-3-dev, och zenity för filväljaren)
+dart run tool/bench.dart 2048   # filöverföring: 2 GB med avbrott, återupptagning och byte-för-byte-kontroll
+dart run tool/kvm_test.dart     # musdelning: parkoppling, kryptering, placering och flera datorer i rad
+dart run tool/update_test.dart  # uppdatering mot riktiga releaser, inklusive en manipulerad fil
 ```
 
-## Testa kärnan
+## Tredjepart
 
-```bash
-dart run tool/bench.dart 2048     # 2 GB lokalt, med avbrott + återupptagning och byte-för-byte-kontroll
-```
-
-## Kända begränsningar
-
-- På iOS och Android pausas överföringen om appen läggs i bakgrunden.
-- På Android kopieras en fil som väljs via systemets filväljare först till appens cache,
-  så det behövs tillfälligt dubbelt så mycket ledigt utrymme.
-- Ingen kryptering ännu (trafiken går okrypterat på det lokala nätet).
+- **[Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)**
+  (MIT-licens, Copyright © 2024 Virtual Display). Skickas med i Windows-versionen för
+  den virtuella skärmen, med licenstexten i `vdd/LICENSE-VirtualDisplayDriver.txt`.
+  Signerad av SignPath Foundation.
+- Byggt med [Flutter](https://flutter.dev), [cryptography](https://pub.dev/packages/cryptography),
+  [file_picker](https://pub.dev/packages/file_picker) och [path_provider](https://pub.dev/packages/path_provider).

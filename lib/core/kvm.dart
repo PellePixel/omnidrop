@@ -469,6 +469,13 @@ class KvmService {
   Future<void> setRect(List<double> rect, {bool placed = true}) async {
     final p = activePair;
     if (p == null || rect[2] <= 0 || rect[3] <= 0) return;
+    final old = p.rect;
+    p.rect = rect;
+    if (_overlapsReal(_expectedVirtual())) {
+      p.rect = old;
+      _log('vägrar placering ovanpå egen skärm: ${_fmt(rect)}');
+      return;
+    }
     p
       ..rect = rect
       ..placed = placed;
@@ -597,9 +604,31 @@ class KvmService {
     _lastVirtual = virtualScreens;
   }
 
+  /// True if any of [rects] covers part of one of our real screens.
+  bool _overlapsReal(List<List<double>> rects) {
+    for (final r in rects) {
+      for (final m in myScreens) {
+        if (r[0] < m[0] + m[2] - 1 &&
+            r[0] + r[2] > m[0] + 1 &&
+            r[1] < m[1] + m[3] - 1 &&
+            r[1] + r[3] > m[1] + 1) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  List<List<double>> _prevMyScreens = [];
+
   /// Re-reads our screens; a moved stand-in display moves the layout.
   Future<void> _refreshScreens() async {
+    final before = _prevMyScreens;
     await _readScreens();
+    _prevMyScreens = myScreens;
+    // Our own screens moved (OS rearranged, or a real monitor was moved):
+    // not a move of the other computer – just put the stand-ins back.
+    final realMoved = before.isNotEmpty && !_sameScreens(before, myScreens);
     virtualScreens = nativeReady && virtualMode
         ? await backend.virtualScreens()
         : [];
@@ -610,6 +639,10 @@ class KvmService {
       if ((last == null || last.length != virtualScreens.length) &&
           p.rect != null) {
         // Just created: put them where the computers are already arranged.
+        await _placeVirtualFromLayout();
+      } else if (realMoved && p.rect != null) {
+        _log('egna skärmar flyttade – lägger tillbaka virtuella skärmar');
+        _lastVirtual = null;
         await _placeVirtualFromLayout();
       } else if (last != null && !_sameScreens(virtualScreens, last)) {
         // The user moved one in the OS display settings: shift the whole
@@ -629,9 +662,20 @@ class KvmService {
           }
         }
         if (rect != null) {
-          _log('virtuell skärm flyttad i inställningarna → ${_fmt(rect)}');
-          await setRect(rect);
-          return;
+          final old = p.rect;
+          p.rect = rect;
+          final bad = _overlapsReal(_expectedVirtual());
+          p.rect = old;
+          if (bad) {
+            // Would put the other computer on top of our own screen.
+            _log('ignorerar flytt som överlappar egen skärm → ${_fmt(rect)}');
+            _lastVirtual = null;
+            await _placeVirtualFromLayout();
+          } else {
+            _log('virtuell skärm flyttad i inställningarna → ${_fmt(rect)}');
+            await setRect(rect);
+            return;
+          }
         }
       }
     }

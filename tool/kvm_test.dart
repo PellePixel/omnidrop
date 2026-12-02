@@ -245,6 +245,24 @@ Future<void> main() async {
     () => ma.calls.any((c) => c.startsWith('placeVirtual -2970,0 ')),
     'den andra virtuella skärmen följer med',
   );
+  // What happened for real: a virtual display ends up on top of the Mac's
+  // own screen. Must be ignored (else it could become the main display).
+  final before = List<double>.from(a.activePair!.rect!);
+  ma.calls.clear();
+  ma.virtual = [
+    [0, 0, 1920, 1080],
+    ma.virtual[1],
+  ];
+  ma.fire({'t': 'screens'});
+  await until(
+    () => ma.calls.any((c) => c.startsWith('placeVirtual')),
+    'virtuell skärm ovanpå Macen läggs tillbaka',
+  );
+  check(near(a.activePair!.rect, before), 'placeringen ändras inte');
+  check(
+    a.log.any((l) => l.contains('överlappar egen skärm')),
+    'loggen förklarar varför',
+  );
   await a.setVirtualMode(false);
   await until(
     () => ma.calls.contains('setVirtual false '),

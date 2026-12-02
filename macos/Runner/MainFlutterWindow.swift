@@ -103,12 +103,18 @@ final class InputController {
       case "placeVirtual":
         let origins = a["origins"] as? [[Double]] ?? []
         if !self.virtualIDs.isEmpty {
+          let real = self.displays()
           var cfg: CGDisplayConfigRef?
           CGBeginDisplayConfiguration(&cfg)
           for (id, o) in zip(self.virtualIDs, origins) where o.count == 2 {
-            CGConfigureDisplayOrigin(cfg, id, Int32(o[0].rounded()), Int32(o[1].rounded()))
+            let b = CGDisplayBounds(id)
+            let want = CGRect(x: o[0].rounded(), y: o[1].rounded(), width: b.width, height: b.height)
+            // Never on top of a real screen (that could make it the main one).
+            if real.contains(where: { $0.insetBy(dx: 1, dy: 1).intersects(want) }) { continue }
+            CGConfigureDisplayOrigin(cfg, id, Int32(want.minX), Int32(want.minY))
           }
           CGCompleteDisplayConfiguration(cfg, .permanently)
+          self.ensureRealMain()
         }
         result(nil)
       case "debug":
@@ -169,7 +175,10 @@ final class InputController {
     }
     NotificationCenter.default.addObserver(
       forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
-    ) { [weak self] _ in self?.emit(["t": "screens"]) }
+    ) { [weak self] _ in
+      self?.ensureRealMain()
+      self?.emit(["t": "screens"])
+    }
   }
 
   private func emit(_ e: [String: Any]) {
@@ -340,6 +349,29 @@ final class InputController {
 
   // MARK: - Virtual display
 
+  /// The main display (menu bar, Dock, new windows) is whichever sits at
+  /// (0,0). A virtual display must never be it – otherwise the cursor and
+  /// menu bar end up on an invisible screen. Shift everything so a real
+  /// screen is at (0,0) again.
+  private func ensureRealMain() {
+    guard virtualIDs.contains(CGMainDisplayID()) else { return }
+    var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+    var n: UInt32 = 0
+    CGGetActiveDisplayList(16, &ids, &n)
+    let all = Array(ids.prefix(Int(n)))
+    guard let real = all.first(where: { CGDisplayIsBuiltin($0) != 0 && !virtualIDs.contains($0) })
+      ?? all.first(where: { !virtualIDs.contains($0) })
+    else { return }
+    let shift = CGDisplayBounds(real).origin
+    var cfg: CGDisplayConfigRef?
+    CGBeginDisplayConfiguration(&cfg)
+    for id in all {
+      let o = CGDisplayBounds(id).origin
+      CGConfigureDisplayOrigin(cfg, id, Int32(o.x - shift.x), Int32(o.y - shift.y))
+    }
+    CGCompleteDisplayConfiguration(cfg, .permanently)
+  }
+
   /// One virtual display per screen of the other computer.
   private func setVirtual(enable: Bool, sizes: [[Double]], name: String) -> Bool {
     virtualDisplays = []  // releasing them removes the displays
@@ -368,6 +400,7 @@ final class InputController {
       virtualDisplays.append(d)
       virtualIDs.append(d.displayID)
     }
+    ensureRealMain()
     return !virtualIDs.isEmpty
   }
 

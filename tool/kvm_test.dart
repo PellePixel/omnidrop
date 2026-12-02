@@ -260,8 +260,42 @@ Future<void> main() async {
   );
   check(near(a.activePair!.rect, before), 'placeringen ändras inte');
   check(
-    a.log.any((l) => l.contains('överlappar egen skärm')),
+    a.log.any((l) => l.contains('ignorerar flytt')),
     'loggen förklarar varför',
+  );
+  // Last night: macOS moved the virtual displays far away so the PC no
+  // longer touched the Mac. Must be ignored.
+  ma.virtual = [
+    for (final v in ma.virtual) [v[0], v[1] - 2000, v[2], v[3]],
+  ];
+  ma.fire({'t': 'screens'});
+  await until(
+    () =>
+        a.log.last.contains('ignorerar flytt') ||
+        a.log.any((l) => l.contains('rör inte')),
+    'flytt där skärmarna inte möts ignoreras',
+  );
+  check(near(a.activePair!.rect, before), 'placeringen är kvar');
+
+  // Divergent layouts after a reconnect (one side broken while the other
+  // was offline): the newest VALID one wins on both.
+  a.activePair!
+    ..rect =
+        [-2160, -3780, 3341.25, 2359.125] // not touching the Mac
+    ..layoutTime = 0;
+  a.setActive(null);
+  a.setActive('bbb');
+  await until(() => a.connected && b.connected, 'återansluter');
+  await until(
+    () => near(
+      a.activePair!.rect,
+      mirrorRect(
+        b.activePair!.rect!,
+        unionOf(mb.screenList)!,
+        unionOf(ma.screenList)!,
+      ),
+    ),
+    'Macen tar PC:ns giltiga placering i stället för sin trasiga',
   );
   await a.setVirtualMode(false);
   await until(

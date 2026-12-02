@@ -109,6 +109,7 @@ class PairInfo {
     required this.key,
     this.rect,
     this.placed = false,
+    this.layoutTime = 0,
   });
 
   factory PairInfo.fromJson(Map<String, dynamic> j) => PairInfo(
@@ -118,6 +119,7 @@ class PairInfo {
     key: base64Decode(j['key'] as String),
     rect: (j['rect'] as List?)?.map((v) => (v as num).toDouble()).toList(),
     placed: j['placed'] as bool? ?? false,
+    layoutTime: j['time'] as int? ?? 0,
   );
 
   final String id;
@@ -132,6 +134,10 @@ class PairInfo {
   /// True once the user placed it (else it follows real sizes).
   bool placed;
 
+  /// When the layout was last changed (ms since epoch). On connect, the two
+  /// computers keep the newest valid one.
+  int layoutTime;
+
   Map<String, dynamic> toJson() => {
     'id': id,
     'name': name,
@@ -139,6 +145,7 @@ class PairInfo {
     'key': base64Encode(key),
     'rect': rect,
     'placed': placed,
+    'time': layoutTime,
   };
 }
 
@@ -259,6 +266,10 @@ class KvmService {
   String? _lastClip;
   StreamSubscription<Map<String, dynamic>>? _evSub;
   int _ticks = 0;
+
+  /// Our layout is sent once the peer's screens are known (needed to
+  /// express it), right after connecting.
+  bool _layoutSentOnConnect = false;
 
   // Motion is merged while the previous packet is on its way, so a 1000 Hz
   // mouse never builds a queue (that is what makes it feel choppy).
@@ -471,14 +482,20 @@ class KvmService {
     if (p == null || rect[2] <= 0 || rect[3] <= 0) return;
     final old = p.rect;
     p.rect = rect;
-    if (_overlapsReal(_expectedVirtual())) {
-      p.rect = old;
+    final overlaps = _overlapsReal(_mappedPeer(rect));
+    p.rect = old;
+    if (overlaps) {
       _log('vägrar placering ovanpå egen skärm: ${_fmt(rect)}');
+      return;
+    }
+    if (!_touchesReal(rect)) {
+      _log('vägrar placering där skärmarna inte möts: ${_fmt(rect)}');
       return;
     }
     p
       ..rect = rect
-      ..placed = placed;
+      ..placed = placed
+      ..layoutTime = placed ? DateTime.now().millisecondsSinceEpoch : 0;
     persist();
     _log('placering: ${_fmt(rect)}${placed ? '' : ' (standard)'}');
     await _placeVirtualFromLayout();
@@ -500,6 +517,7 @@ class KvmService {
       'from': mine,
       'to': theirs,
       'placed': p.placed,
+      'time': p.layoutTime,
     });
   }
 
@@ -621,6 +639,61 @@ class KvmService {
 
   List<List<double>> _prevMyScreens = [];
 
+  /// Peer screens mapped into our coordinates for a given placement.
+  List<List<double>> _mappedPeer(List<double> r) {
+    final tu = unionOf(peerScreens);
+    if (tu == null) return [r];
+    final k = r[2] / tu[2];
+    return [
+      for (final s in peerScreens)
+        [
+          r[0] + (s[0] - tu[0]) * k,
+          r[1] + (s[1] - tu[1]) * k,
+          s[2] * k,
+          s[3] * k,
+        ],
+    ];
+  }
+
+  /// A placement is only valid if a peer screen shares an edge with one of
+  /// ours – otherwise the cursor could leave but never come back.
+  bool _touchesReal(List<double>? r) {
+    if (r == null) return false;
+    if (myScreens.isEmpty || peerScreens.isEmpty) return true; // unknown yet
+    const gap = 3.0, minShared = 20.0;
+    for (final a in _mappedPeer(r)) {
+      for (final b in myScreens) {
+        final vShared = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1]);
+        final hShared = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0]);
+        final sideBySide =
+            ((a[0] + a[2]) - b[0]).abs() <= gap ||
+            ((b[0] + b[2]) - a[0]).abs() <= gap;
+        final stacked =
+            ((a[1] + a[3]) - b[1]).abs() <= gap ||
+            ((b[1] + b[3]) - a[1]).abs() <= gap;
+        if ((sideBySide && vShared >= minShared) ||
+            (stacked && hShared >= minShared)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /// Windows: the driver's monitor may end up a different size than the
+  /// layout (e.g. the mode didn't exist); then its real size is the layout.
+  Future<bool> _adoptVirtualSize() async {
+    final p = activePair, r = p?.rect;
+    if (myOs != 'windows' || r == null || virtualScreens.isEmpty) return false;
+    final v = virtualScreens.first;
+    if ((v[2] - r[2]).abs() <= 2 && (v[3] - r[3]).abs() <= 2) return false;
+    _log(
+      'virtuell skärm är ${v[2].round()}×${v[3].round()} – använder den storleken',
+    );
+    await setRect([r[0], r[1], v[2], v[3]]);
+    return true;
+  }
+
   /// Re-reads our screens; a moved stand-in display moves the layout.
   Future<void> _refreshScreens() async {
     final before = _prevMyScreens;
@@ -640,10 +713,12 @@ class KvmService {
           p.rect != null) {
         // Just created: put them where the computers are already arranged.
         await _placeVirtualFromLayout();
+        if (await _adoptVirtualSize()) return;
       } else if (realMoved && p.rect != null) {
         _log('egna skärmar flyttade – lägger tillbaka virtuella skärmar');
         _lastVirtual = null;
         await _placeVirtualFromLayout();
+        if (await _adoptVirtualSize()) return;
       } else if (last != null && !_sameScreens(virtualScreens, last)) {
         // The user moved one in the OS display settings: shift the whole
         // layout by the same amount (Windows: adopt its rect as is).
@@ -662,13 +737,12 @@ class KvmService {
           }
         }
         if (rect != null) {
-          final old = p.rect;
-          p.rect = rect;
-          final bad = _overlapsReal(_expectedVirtual());
-          p.rect = old;
+          final bad = _overlapsReal(_mappedPeer(rect)) || !_touchesReal(rect);
           if (bad) {
             // Would put the other computer on top of our own screen.
-            _log('ignorerar flytt som överlappar egen skärm → ${_fmt(rect)}');
+            _log(
+              'ignorerar flytt (överlappar eller rör inte egen skärm) → ${_fmt(rect)}',
+            );
             _lastVirtual = null;
             await _placeVirtualFromLayout();
           } else {
@@ -739,6 +813,7 @@ class KvmService {
     await link.send({'t': 'ready', 'ok': nativeReady});
     await link.send({'t': 'screens', 'screens': myScreens, 'scale': myScale});
     await link.send({'t': 'diag?'});
+    _layoutSentOnConnect = false;
     await _arm();
   }
 
@@ -894,6 +969,14 @@ class KvmService {
         );
         _log('${p?.name} för över musen hit → $at');
         if (p == null || at == null) return;
+        if (!_touchesReal(p.rect)) {
+          // Our layout says there is no way back: refuse instead of trapping
+          // the cursor here, and resync the layout.
+          _log('vägrar ta emot musen – placeringen saknar väg tillbaka');
+          await _link?.send({'t': 'leave', 'x': at.$1, 'y': at.$2});
+          await _link?.send({'t': 'layout?'});
+          return;
+        }
         if (role == KvmRole.controlling) {
           await _giveBackHere(); // both pushed at once: incoming side wins
         }
@@ -978,6 +1061,10 @@ class KvmService {
         }
         await _ensureDefaultRect();
         await _applyVirtual();
+        if (!_layoutSentOnConnect) {
+          _layoutSentOnConnect = true;
+          await _sendLayout();
+        }
         _notify();
       case 'layout':
         final mine = unionOf(myScreens);
@@ -987,15 +1074,35 @@ class KvmService {
           [for (final v in m['from'] as List) (v as num).toDouble()],
           [for (final v in m['to'] as List) (v as num).toDouble()],
         );
+        final theirTime = m['time'] as int? ?? 0;
+        final mineValid = p.rect != null && _touchesReal(p.rect);
+        final theirsValid = _touchesReal(rect);
+        final takeTheirs =
+            theirsValid &&
+            (!mineValid ||
+                theirTime > p.layoutTime ||
+                (theirTime == p.layoutTime && p.id.compareTo(myId) < 0));
+        if (!takeTheirs) {
+          _log(
+            'behåller egen placering (${p.name}s är '
+            '${theirsValid ? 'äldre' : 'ogiltig'})',
+          );
+          // Make sure the peer ends up with the same layout as us.
+          if (mineValid && theirTime != p.layoutTime) await _sendLayout();
+          return;
+        }
         p
           ..rect = rect
-          ..placed = m['placed'] as bool? ?? true;
+          ..placed = m['placed'] as bool? ?? true
+          ..layoutTime = theirTime;
         persist();
         _log('placering från ${p.name}: ${_fmt(rect)}');
         await _applyVirtual(); // size may have changed
         await _placeVirtualFromLayout();
         await _arm();
         _notify();
+      case 'layout?':
+        await _sendLayout();
       case 'diag?':
         await _link?.send({
           't': 'diag',

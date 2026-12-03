@@ -1866,15 +1866,23 @@ class KvmService {
   }
 
   Future<void> _readLoop(SecureLink link) async {
+    String? why;
     try {
       while (true) {
         final m = await link.receive();
         if (m == null) break;
-        await _onRemote(link.peerId, m);
+        try {
+          await _onRemote(link.peerId, m);
+        } on Object catch (e) {
+          // One message we couldn't handle (a bug, or a newer version's
+          // message) must not drop the whole connection.
+          _log('meddelande "${m['t']}" från ${link.peerName}: $e');
+        }
       }
-    } on Object {
-      // fall through to cleanup
+    } on Object catch (e) {
+      why = '$e';
     }
+    if (why != null) _log('länken till ${link.peerName}: $why');
     final p = _peers[link.peerId];
     if (p != null && p.link == link) {
       p

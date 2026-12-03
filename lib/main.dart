@@ -640,6 +640,18 @@ class _HomePageState extends State<HomePage> {
                   ),
                 ),
               ),
+            if (canShow)
+              IconButton(
+                tooltip: 'Använd den här enheten som extra skärm',
+                icon: const Icon(Icons.add_to_queue),
+                onPressed: () => Navigator.push(
+                  context,
+                  MaterialPageRoute<void>(
+                    builder: (_) =>
+                        ScreenViewPage(app: app, peerId: p.id, extend: true),
+                  ),
+                ),
+              ),
             const Icon(Icons.send),
           ],
         ),

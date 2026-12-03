@@ -11,10 +11,20 @@ import 'core/kvm.dart';
 /// Shows another computer's screen and lets you control it: mouse, wheel,
 /// keyboard, or touch on phones. On computers it can shrink to an
 /// always-on-top picture-in-picture window or go full screen.
+///
+/// With [extend], that computer instead gets an extra display the size of
+/// this device's screen, and this device shows it full screen: it becomes
+/// an extended screen you drag windows to.
 class ScreenViewPage extends StatefulWidget {
-  const ScreenViewPage({super.key, required this.app, required this.peerId});
+  const ScreenViewPage({
+    super.key,
+    required this.app,
+    required this.peerId,
+    this.extend = false,
+  });
   final AppState app;
   final String peerId;
+  final bool extend;
 
   @override
   State<ScreenViewPage> createState() => _ScreenViewPageState();
@@ -62,6 +72,12 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
   int _fps = 0;
   Timer? _fpsTimer;
 
+  static bool get _phone => Platform.isAndroid || Platform.isIOS;
+
+  // Two-finger scrolling on touch screens.
+  final _touches = <int, Offset>{};
+  bool _scrolling = false;
+
   @override
   void initState() {
     super.initState();
@@ -69,7 +85,11 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
     if (!kvm.enabled.contains(widget.peerId)) {
       kvm.setEnabled(widget.peerId, true);
     }
-    unawaited(kvm.watch(widget.peerId, true));
+    if (widget.extend) {
+      unawaited(_startExtend());
+    } else {
+      unawaited(kvm.watch(widget.peerId, true));
+    }
     _subs
       ..add(
         kvm.frames.where((id) => id == widget.peerId).listen((_) {
@@ -84,8 +104,48 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
     });
   }
 
+  /// Fills this device's screen first (landscape on phones), then asks for
+  /// a display of exactly that size.
+  Future<void> _startExtend() async {
+    if (_phone) {
+      await SystemChrome.setPreferredOrientations([
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+      await Future<void>.delayed(const Duration(milliseconds: 700));
+    } else {
+      await ViewerWindow.fullscreen(true);
+      _full = true;
+    }
+    if (!mounted) return;
+    final view = View.of(context);
+    var size = view.physicalSize;
+    if (!_phone) {
+      // The whole display this window is on, not just the window.
+      size = view.display.size;
+    } else if (size.height > size.width) {
+      size = Size(size.height, size.width); // still turning
+    }
+    await kvm.watch(
+      widget.peerId,
+      true,
+      extend: {
+        'w': size.width.round(),
+        'h': size.height.round(),
+        'dpr': view.devicePixelRatio,
+      },
+    );
+  }
+
   @override
   void dispose() {
+    if (widget.extend && _phone) {
+      unawaited(
+        SystemChrome.setPreferredOrientations(DeviceOrientation.values),
+      );
+      unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+    }
     for (final s in _subs) {
       unawaited(s.cancel());
     }
@@ -180,9 +240,45 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
         return Listener(
           behavior: HitTestBehavior.opaque,
           onPointerHover: (e) => _pointer(e.localPosition, shown, f.rect),
-          onPointerMove: (e) => _pointer(e.localPosition, shown, f.rect),
+          onPointerMove: (e) {
+            if (e.kind == PointerDeviceKind.touch &&
+                _touches.containsKey(e.pointer)) {
+              _touches[e.pointer] = e.localPosition;
+              if (_scrolling) {
+                // Two fingers: scroll, in the other computer's units.
+                if (_control && e.pointer == _touches.keys.first) {
+                  final k = f.rect[2] / shown.width;
+                  unawaited(
+                    kvm.viewWheel(
+                      widget.peerId,
+                      e.delta.dx * k,
+                      e.delta.dy * k,
+                    ),
+                  );
+                }
+                return;
+              }
+            }
+            _pointer(e.localPosition, shown, f.rect);
+          },
+          onPointerCancel: (e) {
+            _touches.remove(e.pointer);
+            if (_touches.isEmpty) _scrolling = false;
+          },
           onPointerDown: (e) {
             _focus.requestFocus();
+            if (e.kind == PointerDeviceKind.touch) {
+              _touches[e.pointer] = e.localPosition;
+              if (_touches.length >= 2) {
+                // Second finger: it's a scroll, not a drag.
+                _scrolling = true;
+                for (final b in _down) {
+                  unawaited(kvm.viewButton(widget.peerId, b, false));
+                }
+                _down.clear();
+                return;
+              }
+            }
             if (!_control || _remote(e.localPosition, shown, f.rect) == null) {
               return;
             }
@@ -194,6 +290,8 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
             unawaited(kvm.viewButton(widget.peerId, b, true));
           },
           onPointerUp: (e) {
+            _touches.remove(e.pointer);
+            if (_touches.isEmpty) _scrolling = false;
             for (final b in _down.toList()) {
               unawaited(kvm.viewButton(widget.peerId, b, false));
             }
@@ -244,16 +342,20 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
             const SizedBox(height: 16),
             Text(
               err ??
-                  (connected
-                      ? 'Väntar på bild från $name…'
-                      : 'Ansluter till $name…'),
+                  (!connected
+                      ? 'Ansluter till $name…'
+                      : widget.extend
+                      ? 'Skapar en extra skärm på $name…'
+                      : 'Väntar på bild från $name…'),
               textAlign: TextAlign.center,
               style: const TextStyle(color: Colors.white70),
             ),
             if (err != null) ...[
               const SizedBox(height: 12),
               FilledButton(
-                onPressed: () => kvm.watch(widget.peerId, true),
+                onPressed: () => widget.extend
+                    ? _startExtend()
+                    : kvm.watch(widget.peerId, true),
                 child: const Text('Försök igen'),
               ),
             ],
@@ -264,7 +366,7 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
   }
 
   Widget _toolbar() {
-    final desktop = ViewerWindow.supported;
+    final desktop = ViewerWindow.supported && !widget.extend;
     return Material(
       color: Colors.black54,
       borderRadius: BorderRadius.circular(8),
@@ -310,7 +412,7 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final f = peer.frame;
-    final bare = _pip || _full;
+    final bare = _pip || _full || widget.extend;
     final body = Focus(
       focusNode: _focus,
       autofocus: true,
@@ -324,6 +426,21 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
             // Controls: always in the normal view, on hover in PiP/full screen.
             if (!bare || _hover)
               Positioned(top: 8, right: 8, child: _toolbar()),
+            // Touch screens have no hover: a faint close button instead.
+            if (widget.extend && _phone)
+              Positioned(
+                top: 4,
+                left: 4,
+                child: Opacity(
+                  opacity: 0.35,
+                  child: IconButton(
+                    tooltip: 'Sluta vara skärm',
+                    color: Colors.white,
+                    icon: const Icon(Icons.close),
+                    onPressed: () => Navigator.of(context).maybePop(),
+                  ),
+                ),
+              ),
             if (!bare && f != null)
               Positioned(
                 left: 12,
@@ -342,7 +459,7 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
       appBar: bare
           ? null
           : AppBar(
-              title: Text('$name – skärm'),
+              title: Text(widget.extend ? 'Skärm till $name' : '$name – skärm'),
               backgroundColor: Colors.black,
               foregroundColor: Colors.white,
             ),

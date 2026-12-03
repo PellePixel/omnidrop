@@ -154,12 +154,18 @@ class ChannelInputBackend implements InputBackend {
   }
 
   @override
-  Future<String?> startCapture({int maxWidth = 1600, int fps = 20}) async {
+  Future<String?> startCapture({
+    int maxWidth = 1600,
+    int fps = 20,
+    bool ext = false,
+  }) async {
     try {
-      return await _ch.invokeMethod<String>('startCapture', {
+      final r = await _ch.invokeMethod<String>('startCapture', {
         'maxWidth': maxWidth,
         'fps': fps,
+        'ext': ext,
       });
+      return _messages[r] ?? r;
     } on MissingPluginException {
       return 'Skärmdelning stöds inte på den här enheten';
     } on PlatformException catch (e) {
@@ -171,6 +177,44 @@ class ChannelInputBackend implements InputBackend {
   Future<void> stopCapture() async {
     try {
       await _ch.invokeMethod('stopCapture');
+    } on Object {
+      // not supported
+    }
+  }
+
+  /// Windows reports short codes (its source files are kept ASCII).
+  static const _messages = {
+    'noext': 'Den extra skärmen finns inte längre',
+    'badsize': 'Ogiltig skärmstorlek',
+    'novdd':
+        'PC:n behöver den virtuella skärmen: öppna OmniDrop på PC:n, '
+        'musikonen → Virtuell skärm → Installera.',
+    'inuse':
+        'PC:ns virtuella skärm används redan för musdelningen. Stäng av '
+        '"virtuell skärm" på PC:n först.',
+  };
+
+  @override
+  Future<String?> extendStart(int w, int h, double dpr, String name) async {
+    try {
+      final r = await _ch.invokeMethod<String>('extendStart', {
+        'w': w,
+        'h': h,
+        'dpr': dpr,
+        'name': name,
+      });
+      return _messages[r] ?? r;
+    } on MissingPluginException {
+      return 'Utökad skärm stöds inte på den här datorn';
+    } on PlatformException catch (e) {
+      return e.message;
+    }
+  }
+
+  @override
+  Future<void> extendStop() async {
+    try {
+      await _ch.invokeMethod('extendStop');
     } on Object {
       // not supported
     }
@@ -230,10 +274,18 @@ class NullInputBackend implements InputBackend {
   @override
   Future<Map<String, dynamic>> debug() async => {};
   @override
-  Future<String?> startCapture({int maxWidth = 1600, int fps = 20}) async =>
-      'Skärmdelning stöds inte på den här enheten';
+  Future<String?> startCapture({
+    int maxWidth = 1600,
+    int fps = 20,
+    bool ext = false,
+  }) async => 'Skärmdelning stöds inte på den här enheten';
   @override
   Future<void> stopCapture() async {}
+  @override
+  Future<String?> extendStart(int w, int h, double dpr, String name) async =>
+      'Bara Mac- och Windows-datorer kan ge en utökad skärm';
+  @override
+  Future<void> extendStop() async {}
   @override
   Future<void> pointTo(double x, double y) async {}
   @override

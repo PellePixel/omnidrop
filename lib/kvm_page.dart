@@ -221,6 +221,20 @@ class _KvmPageState extends State<KvmPage> {
                     ),
                   ),
                 ),
+                IconButton(
+                  tooltip: 'Använd den här enheten som extra skärm',
+                  icon: const Icon(Icons.add_to_queue),
+                  onPressed: () => Navigator.push(
+                    context,
+                    MaterialPageRoute<void>(
+                      builder: (_) => ScreenViewPage(
+                        app: widget.app,
+                        peerId: p.id,
+                        extend: true,
+                      ),
+                    ),
+                  ),
+                ),
                 PopupMenuButton<String>(
                   onSelected: (_) => kvm.forget(p.id),
                   itemBuilder: (_) => const [

@@ -365,6 +365,8 @@ void InputController::HandleCall(
                      EncodableValue(static_cast<double>(r.bottom - r.top))})}});
           },
           [this]() {
+            RECT e;
+            if (capture_ext_ && ExtRect(&e)) return e;
             RECT u{0, 0, 0, 0};
             bool first = true;
             for (const RECT& r : Monitors()) {
@@ -378,8 +380,28 @@ void InputController::HandleCall(
             return u;
           });
     }
+    const bool ext = GetBool(a, "ext", false);
+    RECT e;
+    if (ext && !ExtRect(&e)) {
+      result->Success(EncodableValue("noext"));
+      return;
+    }
+    capture_ext_ = ext;
     capture_->Start(GetInt(a, "maxWidth", 1600), GetInt(a, "fps", 20));
     result->Success();  // null = started
+  } else if (name == "extendStart") {
+    const std::string err = ExtendStart(GetInt(a, "w", 0), GetInt(a, "h", 0),
+                                        GetDouble(a, "dpr", 1.0));
+    if (err.empty()) {
+      result->Success();
+    } else {
+      result->Success(EncodableValue(err));
+    }
+    OnDisplayChange();
+  } else if (name == "extendStop") {
+    ExtendStop();
+    result->Success();
+    OnDisplayChange();
   } else if (name == "stopCapture") {
     if (capture_) capture_->Stop();
     result->Success();
@@ -848,6 +870,78 @@ bool InputController::SizeVirtual(DWORD w, DWORD h) {
              DISP_CHANGE_SUCCESSFUL;
     }
     dm.dmSize = sizeof(dm);
+  }
+  return false;
+}
+
+// ------------------------------------------------------------ extended screen
+
+std::string InputController::ExtendStart(int w, int h, double dpr) {
+  if (w < 200 || h < 200) return "badsize";
+  std::wstring dev;
+  for (const auto& m : AllMonitors()) {
+    if (AdapterOf(m.device).find("Virtual Display") != std::string::npos) {
+      dev = m.device;
+      break;
+    }
+  }
+  if (dev.empty()) {
+    return "novdd";
+  }
+  const std::string dev8 = Utf8(dev.c_str());
+  if (dev8 == VirtualDevice()) {
+    return "inuse";
+  }
+  // Windows draws the driver's monitor at 100 %: aim for a size where
+  // text is readable on the other device, then take the closest mode.
+  const double k = std::clamp(dpr, 1.0, 1.5);
+  const double tw = w / k, th = h / k;
+  DEVMODEW dm{};
+  dm.dmSize = sizeof(dm);
+  DEVMODEW best{};
+  double best_score = std::numeric_limits<double>::max();
+  for (DWORD i = 0; EnumDisplaySettingsW(dev.c_str(), i, &dm); i++) {
+    if (dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0) {
+      const double aspect = std::log((double(dm.dmPelsWidth) / dm.dmPelsHeight) / (tw / th));
+      const double area = std::log((double(dm.dmPelsWidth) * dm.dmPelsHeight) / (tw * th));
+      const double score = 4 * std::abs(aspect) + std::abs(area);
+      if (score < best_score) {
+        best_score = score;
+        best = dm;
+      }
+    }
+    dm.dmSize = sizeof(dm);
+  }
+  if (best_score < std::numeric_limits<double>::max()) {
+    best.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    ChangeDisplaySettingsExW(dev.c_str(), &best, nullptr, CDS_UPDATEREGISTRY,
+                             nullptr);
+  }
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    ext_device_ = dev8;
+  }
+  return std::string();
+}
+
+void InputController::ExtendStop() {
+  capture_ext_ = false;
+  std::lock_guard<std::mutex> lock(mu_);
+  ext_device_.clear();
+}
+
+bool InputController::ExtRect(RECT* out) const {
+  std::string dev;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    dev = ext_device_;
+  }
+  if (dev.empty()) return false;
+  for (const auto& m : AllMonitors()) {
+    if (Utf8(m.device.c_str()) == dev) {
+      *out = m.rect;
+      return true;
+    }
   }
   return false;
 }

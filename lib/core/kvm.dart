@@ -70,9 +70,20 @@ abstract class InputBackend {
   /// Starts sending {t: frame, data: JPEG bytes, rect: [x, y, w, h]} events
   /// (rect = the desktop area the picture shows, in our coordinates).
   /// Returns null on success, else a reason to show the viewer.
-  Future<String?> startCapture({int maxWidth = 1600, int fps = 20}) async =>
-      'Skärmdelning stöds inte på den här enheten';
+  /// With [ext], only the extended screen (see [extendStart]) is captured.
+  Future<String?> startCapture({
+    int maxWidth = 1600,
+    int fps = 20,
+    bool ext = false,
+  }) async => 'Skärmdelning stöds inte på den här enheten';
   Future<void> stopCapture() async {}
+
+  /// Extended screen: creates an extra display on this computer for another
+  /// device that is [w]×[h] pixels with [dpr] pixels per point. Returns null
+  /// on success, else a reason to show on that device.
+  Future<String?> extendStart(int w, int h, double dpr, String name) async =>
+      'Bara Mac- och Windows-datorer kan ge en utökad skärm';
+  Future<void> extendStop() async {}
 
   /// Moves the cursor to an absolute desktop point (viewer clicks there).
   Future<void> pointTo(double x, double y) async {}
@@ -191,6 +202,11 @@ class PeerState {
   bool watchingUs = false;
   bool frameInFlight = false;
   bool watched = false;
+
+  /// Extended screen: it uses us as an extra display ({w, h, dpr}) / we
+  /// ask it for one.
+  Map<String, dynamic>? extendsUs;
+  Map<String, dynamic>? extendAsk;
   ScreenFrame? frame;
   String? viewError;
 
@@ -340,12 +356,24 @@ class KvmService {
     for (final p in _peers.values)
       if (p.watchingUs && p.connected) p.id,
   ];
-  bool _capturing = false;
+
+  /// What we capture now: null, 'desk' (whole screen) or 'ext:<peer>'.
+  String? _captureMode;
+
+  /// The device using us as an extended screen, if any.
+  String? get extendedBy {
+    for (final id in watchers) {
+      if (peer(id).extendsUs != null) return id;
+    }
+    return null;
+  }
 
   /// Stops everyone watching our screen.
   Future<void> stopSharing() async {
     for (final id in watchers) {
-      peer(id).watchingUs = false;
+      peer(id)
+        ..watchingUs = false
+        ..extendsUs = null;
       await peer(id).link
           ?.send({'t': 'viewerr', 'error': 'Delningen stoppades på $myName'});
     }
@@ -353,14 +381,21 @@ class KvmService {
     _notify();
   }
 
-  /// Starts/stops watching [peerId]'s screen.
-  Future<void> watch(String peerId, bool on) async {
+  /// Starts/stops watching [peerId]'s screen. With [extend] ({w, h, dpr}:
+  /// this device's screen in pixels) it instead makes an extra display for
+  /// us on that computer and shows that one: we become its extended screen.
+  Future<void> watch(
+    String peerId,
+    bool on, {
+    Map<String, dynamic>? extend,
+  }) async {
     final p = peer(peerId);
     p
       ..watched = on
+      ..extendAsk = on ? extend : null
       ..viewError = null;
     if (!on) p.frame = null;
-    await p.link?.send({'t': 'view', 'on': on});
+    await p.link?.send({'t': 'view', 'on': on, 'ext': ?p.extendAsk});
     _notify();
   }
 
@@ -378,28 +413,91 @@ class KvmService {
       peer(peerId).link?.send({'t': 'vkey', 'hid': hid, 'd': down}) ??
       Future.value();
 
-  /// Starts or stops our capture depending on whether anyone is watching.
+  bool _captureBusy = false;
+  bool _captureAgain = false;
+
+  /// Starts, switches or stops our capture (and the extended screen)
+  /// depending on who is watching.
   Future<void> _updateCapture() async {
-    final want = watchers.isNotEmpty;
-    if (want == _capturing) return;
-    if (want) {
-      final err = await backend.startCapture();
+    if (_captureBusy) {
+      _captureAgain = true;
+      return;
+    }
+    _captureBusy = true;
+    try {
+      do {
+        _captureAgain = false;
+        await _applyCapture();
+      } while (_captureAgain);
+    } finally {
+      _captureBusy = false;
+    }
+  }
+
+  Future<void> _fail(List<String> ids, String err) async {
+    _log('skärmdelning: $err');
+    for (final id in ids) {
+      peer(id)
+        ..watchingUs = false
+        ..extendsUs = null;
+      await peer(id).link?.send({'t': 'viewerr', 'error': err});
+    }
+  }
+
+  Future<void> _applyCapture() async {
+    // Only one device at a time can be our extended screen.
+    final ext = extendedBy;
+    for (final id in watchers) {
+      if (id != ext && peer(id).extendsUs != null) {
+        await _fail([id], '$myName används redan som skärm av ${_name(ext!)}');
+      }
+    }
+    final want = watchers.isEmpty
+        ? null
+        : ext != null
+        ? 'ext:$ext'
+        : 'desk';
+    if (want == _captureMode) return;
+    final was = _captureMode;
+    if (was != null) await backend.stopCapture();
+    if (was != null && was.startsWith('ext:')) await backend.extendStop();
+    _captureMode = null;
+    if (want == null) {
+      _log('slutar dela skärmen');
+      _notify();
+      return;
+    }
+    if (ext != null) {
+      final e = peer(ext).extendsUs!;
+      final w = (e['w'] as num?)?.toInt() ?? 0;
+      final h = (e['h'] as num?)?.toInt() ?? 0;
+      final dpr = (e['dpr'] as num?)?.toDouble() ?? 1;
+      final err = w < 200 || h < 200
+          ? 'Ogiltig skärmstorlek'
+          : await backend.extendStart(w, h, dpr, 'OmniDrop – ${_name(ext)}');
       if (err != null) {
-        _log('skärmdelning: $err');
-        for (final id in watchers) {
-          peer(id).watchingUs = false;
-          await peer(id).link?.send({'t': 'viewerr', 'error': err});
-        }
+        await _fail([ext], err);
+        _captureAgain = true; // the rest may still want the whole screen
         _notify();
         return;
       }
-      _capturing = true;
-      _log('delar skärmen med ${watchers.map(_name).join(', ')}');
-    } else {
-      _capturing = false;
-      await backend.stopCapture();
-      _log('slutar dela skärmen');
+      _log('${_name(ext)} är utökad skärm (${w}x$h)');
     }
+    final err = await backend.startCapture(
+      maxWidth: ext != null
+          ? min(2560, (peer(ext).extendsUs!['w'] as num).toInt())
+          : 1600,
+      fps: ext != null ? 30 : 20,
+      ext: ext != null,
+    );
+    if (err != null) {
+      if (ext != null) await backend.extendStop();
+      await _fail(watchers, err);
+      _notify();
+      return;
+    }
+    _captureMode = want;
+    _log('delar skärmen med ${watchers.map(_name).join(', ')}');
     _notify();
   }
 
@@ -428,6 +526,9 @@ class KvmService {
       case 'view':
         p
           ..watchingUs = m['on'] == true
+          ..extendsUs = m['on'] == true
+              ? (m['ext'] as Map?)?.cast<String, dynamic>()
+              : null
           ..frameInFlight = false;
         await _updateCapture();
         _notify();
@@ -1255,7 +1356,9 @@ class KvmService {
     await link.send({'t': 'screens', 'screens': myScreens, 'scale': myScale});
     await link.send({'t': 'diag?'});
     // Keep watching its screen across reconnects.
-    if (p.watched) await link.send({'t': 'view', 'on': true});
+    if (p.watched) {
+      await link.send({'t': 'view', 'on': true, 'ext': ?p.extendAsk});
+    }
     await _arm();
   }
 
@@ -1285,6 +1388,7 @@ class KvmService {
         ..link = null
         ..ready = false
         ..watchingUs = false
+        ..extendsUs = null
         ..frameInFlight = false
         ..watched = false;
       _log('anslutningen till ${link.peerName} bröts');

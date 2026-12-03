@@ -100,6 +100,9 @@ final class InputController {
   // Stand-in display for the other computer (System Settings → Displays).
   private var virtualDisplays: [CGVirtualDisplay] = []
   private var virtualIDs: [CGDirectDisplayID] = []
+  /// Extended screen: a real extra display shown on another device.
+  private var extDisplay: CGVirtualDisplay?
+  private var extID: CGDirectDisplayID = 0
   private var remote = false
   private var cursorHidden = false
   private var escTimes: [TimeInterval] = []
@@ -199,7 +202,16 @@ final class InputController {
         result(nil)
       case "startCapture":
         self.startCapture(
-          maxWidth: a["maxWidth"] as? Int ?? 1600, fps: a["fps"] as? Int ?? 20, result: result)
+          maxWidth: a["maxWidth"] as? Int ?? 1600, fps: a["fps"] as? Int ?? 20,
+          ext: a["ext"] as? Bool ?? false, result: result)
+      case "extendStart":
+        result(
+          self.extendStart(
+            w: a["w"] as? Int ?? 0, h: a["h"] as? Int ?? 0, dpr: a["dpr"] as? Double ?? 1,
+            name: a["name"] as? String ?? "OmniDrop"))
+      case "extendStop":
+        self.extendStop()
+        result(nil)
       case "stopCapture":
         self.stopCapture()
         result(nil)
@@ -431,13 +443,14 @@ final class InputController {
   /// menu bar end up on an invisible screen. Shift everything so a real
   /// screen is at (0,0) again.
   private func ensureRealMain() {
-    guard virtualIDs.contains(CGMainDisplayID()) else { return }
+    let standIns = virtualIDs + (extID != 0 ? [extID] : [])
+    guard standIns.contains(CGMainDisplayID()) else { return }
     var ids = [CGDirectDisplayID](repeating: 0, count: 16)
     var n: UInt32 = 0
     CGGetActiveDisplayList(16, &ids, &n)
     let all = Array(ids.prefix(Int(n)))
-    guard let real = all.first(where: { CGDisplayIsBuiltin($0) != 0 && !virtualIDs.contains($0) })
-      ?? all.first(where: { !virtualIDs.contains($0) })
+    guard let real = all.first(where: { CGDisplayIsBuiltin($0) != 0 && !standIns.contains($0) })
+      ?? all.first(where: { !standIns.contains($0) })
     else { return }
     let shift = CGDisplayBounds(real).origin
     var cfg: CGDisplayConfigRef?
@@ -479,6 +492,53 @@ final class InputController {
     }
     ensureRealMain()
     return !virtualIDs.isEmpty
+  }
+
+  /// Extended screen: an extra display the size of the other device's
+  /// screen ([w]×[h] pixels). Sharp (HiDPI) on phones and retina screens.
+  private func extendStart(w: Int, h: Int, dpr: Double, name: String) -> String? {
+    extendStop()
+    guard w >= 200, h >= 200 else { return "Ogiltig skärmstorlek" }
+    let hiDPI = dpr >= 1.5
+    let pw = w & ~1, ph = h & ~1
+    let lw = hiDPI ? (pw / 2) & ~1 : pw, lh = hiDPI ? (ph / 2) & ~1 : ph
+    let desc = CGVirtualDisplayDescriptor()
+    desc.queue = DispatchQueue.main
+    desc.name = name
+    desc.maxPixelsWide = UInt32(pw)
+    desc.maxPixelsHigh = UInt32(ph)
+    desc.sizeInMillimeters = CGSize(width: Double(lw) * 0.2646, height: Double(lh) * 0.2646)
+    desc.vendorID = 0x4F44
+    desc.productID = 0x4D45
+    desc.serialNum = 1
+    desc.terminationHandler = { _, _ in }
+    let settings = CGVirtualDisplaySettings()
+    settings.hiDPI = hiDPI ? 1 : 0
+    settings.modes = [
+      CGVirtualDisplayMode(width: UInt32(pw), height: UInt32(ph), refreshRate: 60)
+    ] + (hiDPI ? [CGVirtualDisplayMode(width: UInt32(lw), height: UInt32(lh), refreshRate: 60)] : [])
+    guard let d = CGVirtualDisplay(descriptor: desc), d.apply(settings) else {
+      return "macOS kunde inte skapa en extra skärm"
+    }
+    extDisplay = d
+    extID = d.displayID
+    // Pick the sharp mode: all the pixels, drawn at half size.
+    let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+    if let modes = CGDisplayCopyAllDisplayModes(extID, opts) as? [CGDisplayMode] {
+      let best = modes.first { $0.pixelWidth == pw && $0.width == lw }
+        ?? modes.first { $0.width == lw && $0.height == lh }
+      if let m = best { CGDisplaySetDisplayMode(extID, m, nil) }
+    }
+    ensureRealMain()
+    emit(["t": "screens"])
+    return nil
+  }
+
+  private func extendStop() {
+    guard extDisplay != nil else { return }
+    extDisplay = nil  // releasing it removes the display
+    extID = 0
+    emit(["t": "screens"])
   }
 
   private func desktop() -> CGRect {
@@ -604,7 +664,7 @@ final class InputController {
 
   private var streamer: AnyObject?
 
-  private func startCapture(maxWidth: Int, fps: Int, result: @escaping FlutterResult) {
+  private func startCapture(maxWidth: Int, fps: Int, ext: Bool, result: @escaping FlutterResult) {
     guard #available(macOS 12.3, *) else {
       result("Skärmdelning kräver macOS 12.3 eller senare")
       return
@@ -617,7 +677,12 @@ final class InputController {
       return
     }
     stopCapture()
-    let s = ScreenStreamer(maxWidth: maxWidth, fps: fps) { [weak self] jpg, rect in
+    if ext && extID == 0 {
+      result("Den extra skärmen finns inte längre")
+      return
+    }
+    let target = ext ? extID : CGMainDisplayID()
+    let s = ScreenStreamer(displayID: target, maxWidth: maxWidth, fps: fps) { [weak self] jpg, rect in
       self?.emit([
         "t": "frame",
         "data": FlutterStandardTypedData(bytes: jpg),
@@ -704,15 +769,17 @@ final class InputController {
 }
 
 
-/// Captures the main display with ScreenCaptureKit and hands out JPEGs.
+/// Captures one display with ScreenCaptureKit and hands out JPEGs.
 @available(macOS 12.3, *)
 final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
-  init(maxWidth: Int, fps: Int, onFrame: @escaping (Data, CGRect) -> Void) {
+  init(displayID: CGDirectDisplayID, maxWidth: Int, fps: Int, onFrame: @escaping (Data, CGRect) -> Void) {
+    self.displayID = displayID
     self.maxWidth = maxWidth
     self.fps = max(1, fps)
     self.onFrame = onFrame
   }
 
+  private let displayID: CGDirectDisplayID
   private let maxWidth: Int
   private let fps: Int
   private let onFrame: (Data, CGRect) -> Void
@@ -721,20 +788,28 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
   private var stream: SCStream?
   private var bounds = CGRect.zero
 
-  func start(done: @escaping (String?) -> Void) {
+  func start(attempt: Int = 0, done: @escaping (String?) -> Void) {
     SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) {
       [weak self] content, error in
       guard let self = self else { return }
       guard
         let content = content,
-        let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() })
-          ?? content.displays.first
+        let display = content.displays.first(where: { $0.displayID == self.displayID })
       else {
-        DispatchQueue.main.async { done("Hittade ingen skärm att dela (\(error?.localizedDescription ?? "?"))") }
+        // A display that was just created shows up after a moment.
+        if attempt < 15 {
+          DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            self.start(attempt: attempt + 1, done: done)
+          }
+        } else {
+          DispatchQueue.main.async { done("Hittade ingen skärm att dela (\(error?.localizedDescription ?? "?"))") }
+        }
         return
       }
       self.bounds = CGDisplayBounds(display.displayID)
-      let k = min(1.0, Double(self.maxWidth) / Double(self.bounds.width))
+      // Up to the display's real pixels (sharp on retina), at most maxWidth.
+      let px = Double(CGDisplayCopyDisplayMode(display.displayID)?.pixelWidth ?? Int(self.bounds.width))
+      let k = min(px / Double(self.bounds.width), Double(self.maxWidth) / Double(self.bounds.width))
       let cfg = SCStreamConfiguration()
       // Even sizes keep the JPEG encoder happy.
       cfg.width = Int(Double(self.bounds.width) * k) & ~1

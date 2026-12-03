@@ -78,10 +78,23 @@ class FakeBackend implements InputBackend {
   @override
   Future<Map<String, dynamic>> debug() async => {};
   @override
-  Future<String?> startCapture({int maxWidth = 1600, int fps = 20}) async {
-    calls.add('startCapture');
+  Future<String?> startCapture({
+    int maxWidth = 1600,
+    int fps = 20,
+    bool ext = false,
+  }) async {
+    calls.add(ext ? 'startCapture ext $maxWidth' : 'startCapture');
     return null;
   }
+
+  @override
+  Future<String?> extendStart(int w, int h, double dpr, String name) async {
+    calls.add('extendStart ${w}x$h $dpr');
+    return null;
+  }
+
+  @override
+  Future<void> extendStop() async => calls.add('extendStop');
 
   @override
   Future<void> stopCapture() async => calls.add('stopCapture');
@@ -384,6 +397,26 @@ Future<void> main() async {
     () => ma.calls.contains('stopCapture'),
     'skärmfångsten stoppas när ingen tittar',
   );
+  // 9c. Extended screen: the PC becomes an extra display of the Mac.
+  ma.calls.clear();
+  await b.watch('aaa', true, extend: {'w': 2340, 'h': 1080, 'dpr': 2.5});
+  await until(
+    () => ma.calls.contains('startCapture ext 2340'),
+    'Macen skapar en skärm i rätt storlek och fångar bara den',
+  );
+  check(
+    ma.calls.indexOf('extendStart 2340x1080 2.5') <
+        ma.calls.indexOf('startCapture ext 2340'),
+    'skärmen skapas innan den fångas',
+  );
+  check(a.extendedBy == 'bbb', 'Macen vet vem som är utökad skärm');
+  await b.watch('aaa', false);
+  await until(
+    () => ma.calls.contains('extendStop'),
+    'den extra skärmen tas bort när PC:n slutar',
+  );
+  check(a.extendedBy == null, 'ingen utökad skärm kvar');
+
   ma.calls.clear();
   await a.viewPointer('bbb', 5, 5); // not watching: nothing may happen
   await Future<void>.delayed(const Duration(milliseconds: 200));

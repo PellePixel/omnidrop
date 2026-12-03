@@ -68,6 +68,11 @@ class InputController {
   bool SizeVirtual(DWORD w, DWORD h);
   std::wstring VirtualDeviceW() const;
   std::string VirtualDevice() const;
+  // Extended screen: the virtual display driver's monitor, shown on another
+  // device. Returns an error to show there, or empty on success.
+  std::string ExtendStart(int w, int h, double dpr);
+  void ExtendStop();
+  bool ExtRect(RECT* out) const;
 
   void InjectMove(double dx, double dy);
   void InjectPoint(double x, double y);  // absolute (screen viewer)
@@ -102,6 +107,8 @@ class InputController {
   // Device name (\\.\DISPLAYn) of the monitor standing in for the other
   // computer, e.g. from a virtual display driver. Empty = none.
   std::string virtual_device_;
+  // Device name of the monitor used as extended screen. Empty = none.
+  std::string ext_device_;
   POINT park_{0, 0};
   double park_scale_ = 1.0;
   // Moves still computed from before the cursor was parked are dropped.
@@ -117,6 +124,7 @@ class InputController {
 
   // Screen sharing (someone is watching this PC).
   std::unique_ptr<ScreenCapture> capture_;
+  std::atomic<bool> capture_ext_{false};  // capture only the extended screen
 
   // Platform thread only.
   double move_rest_x_ = 0, move_rest_y_ = 0;

@@ -207,6 +207,10 @@ class PairInfo {
   /// True once the user placed it (else it follows real sizes).
   bool placed;
 
+  /// Which computer made the current placement (equal times: the lowest
+  /// origin wins, wherever it arrives from). Not saved.
+  String? origin;
+
   /// When the layout was last changed (ms since epoch). On connect, the two
   /// computers keep the newest valid one.
   int layoutTime;
@@ -461,6 +465,11 @@ class KvmService {
   String? get virtualPeer {
     if (virtualPeerChoice != null && enabled.contains(virtualPeerChoice)) {
       return virtualPeerChoice;
+    }
+    // The computer most likely meant: a Mac first (the usual pair), then
+    // any placed computer.
+    for (final id in enabledIds) {
+      if (pairs[id]?.rect != null && pairs[id]?.os == 'macos') return id;
     }
     for (final id in enabledIds) {
       if (pairs[id]?.rect != null) return id;
@@ -1538,6 +1547,7 @@ class KvmService {
     p
       ..rect = rect
       ..placed = placed
+      ..origin = myId
       ..layoutTime = placed ? DateTime.now().millisecondsSinceEpoch : 0;
     persist();
     _log('placering av ${p.name}: ${_fmt(rect)}${placed ? '' : ' (standard)'}');
@@ -1545,7 +1555,83 @@ class KvmService {
     await _placeVirtualFromLayout();
     await _arm();
     await _sendLayout(peerId);
+    // One arrangement for everyone: the others learn where this computer
+    // now is relative to them (a placement made here must hold everywhere,
+    // not only between this pair). Defaults only from the decider.
+    if (placed || _decidesDefaults) await _broadcastArrangement();
     _notify();
+  }
+
+  /// Computers (devices that share their screens) connected now.
+  Iterable<String> get _connectedComputers => [
+    for (final id in enabledIds)
+      if (peer(id).connected && peer(id).screens.isNotEmpty) id,
+  ];
+
+  /// The lowest id among the computers decides default placements for all
+  /// (else each pair decides its own and three of them can form a ring
+  /// that can't exist on a desk).
+  bool get _decidesDefaults =>
+      myScreens.isNotEmpty &&
+      _connectedComputers.every((id) => myId.compareTo(id) < 0);
+
+  /// [r] (in our coordinates) in [to]'s own coordinates.
+  List<double>? _inPeerCoords(String to, List<double> r) {
+    final place = pairs[to]?.rect;
+    final tu = unionOf(peer(to).screens);
+    if (place == null || tu == null) return null;
+    final k = place[2] / tu[2]; // our units per its unit
+    return [
+      tu[0] + (r[0] - place[0]) / k,
+      tu[1] + (r[1] - place[1]) / k,
+      r[2] / k,
+      r[3] / k,
+    ];
+  }
+
+  /// Tells every connected computer where all the others (and we) are, in
+  /// its own coordinates.
+  Future<void> _broadcastArrangement() async {
+    final mine = unionOf(myScreens);
+    if (mine == null) return;
+    for (final to in _connectedComputers) {
+      final rects = <String, Object>{};
+      final times = <String, Object>{};
+      final placedMap = <String, Object>{};
+      final origins = <String, Object>{};
+      // Where we are, seen from [to].
+      final me = _inPeerCoords(to, mine);
+      final toPair = pairs[to];
+      if (me != null && toPair != null) {
+        rects[myId] = me;
+        times[myId] = toPair.layoutTime;
+        placedMap[myId] = toPair.placed;
+        origins[myId] = toPair.origin ?? myId;
+      }
+      for (final q in enabledIds) {
+        final qp = pairs[q];
+        if (q == to || qp?.rect == null || peer(q).screens.isEmpty) continue;
+        final r = _inPeerCoords(to, qp!.rect!);
+        if (r == null) continue;
+        // Where q is relative to [to] depends on both their placements:
+        // it is as new as the newer of the two.
+        final newer = toPair != null && toPair.layoutTime > qp.layoutTime
+            ? toPair
+            : qp;
+        rects[q] = r;
+        times[q] = newer.layoutTime;
+        placedMap[q] = qp.placed || (toPair?.placed ?? false);
+        origins[q] = newer.origin ?? myId;
+      }
+      if (rects.isEmpty) continue;
+      await _linkOf(to)?.send({
+        't': 'arrangement',
+        'rects': rects,
+        'times': times,
+        'placed': placedMap,
+        'origins': origins,
+      });
+    }
   }
 
   static String _fmt(List<double> r) => r.map((v) => v.round()).join(',');
@@ -1562,6 +1648,7 @@ class KvmService {
       'to': theirs,
       'placed': p.placed,
       'time': p.layoutTime,
+      'origin': p.origin ?? myId,
     });
   }
 
@@ -1573,6 +1660,9 @@ class KvmService {
     final mine = unionOf(myScreens), theirs = unionOf(peer(peerId).screens);
     if (p == null || p.placed || mine == null || theirs == null) return;
     if (myId.compareTo(p.id) > 0) return;
+    // A default already given by a lower computer (the decider) stands.
+    final o = p.origin;
+    if (p.rect != null && o != null && o.compareTo(myId) < 0) return;
     final s = myScale / peer(peerId).scale; // our units per peer unit
     final w = theirs[2] * s, h = theirs[3] * s;
     final cx = mine[0] + (mine[2] - w) / 2, cy = mine[1] + (mine[3] - h) / 2;
@@ -1592,6 +1682,46 @@ class KvmService {
       await setRect(peerId, want, placed: false);
       return;
     }
+  }
+
+  /// A computer's arrangement (where we and others are, in our
+  /// coordinates). Newer wins; equal (e.g. defaults) goes to the lower id.
+  Future<void> _onArrangement(String from, Map<String, dynamic> m) async {
+    final rects = (m['rects'] as Map?)?.cast<String, dynamic>() ?? {};
+    final times = (m['times'] as Map?)?.cast<String, dynamic>() ?? {};
+    final placedMap = (m['placed'] as Map?)?.cast<String, dynamic>() ?? {};
+    final origins = (m['origins'] as Map?)?.cast<String, dynamic>() ?? {};
+    var changed = false;
+    for (final e in rects.entries) {
+      final q = e.key;
+      final pq = pairs[q];
+      if (pq == null || q == myId || !enabled.contains(q)) continue;
+      if (peer(q).screens.isEmpty) continue;
+      final r = [for (final v in e.value as List) (v as num).toDouble()];
+      if (r.length != 4 || r[2] <= 0 || r[3] <= 0) continue;
+      final t = (times[q] as num?)?.toInt() ?? 0;
+      final origin = origins[q] as String? ?? from;
+      final newer =
+          t > pq.layoutTime ||
+          (t == pq.layoutTime && origin.compareTo(pq.origin ?? myId) < 0);
+      if (!newer || _sameRect(pq.rect, r)) continue;
+      // Never on top of our own screens; anything else holds (it may touch
+      // another computer instead of us: a row of three).
+      if (_overlapsReal(_mappedPeer(q, r))) continue;
+      pq
+        ..rect = r
+        ..placed = placedMap[q] as bool? ?? true
+        ..origin = origin
+        ..layoutTime = t;
+      changed = true;
+      _log('placering av ${pq.name} via ${_name(from)}: ${_fmt(r)}');
+    }
+    if (!changed) return;
+    persist();
+    await _applyVirtual();
+    await _placeVirtualFromLayout();
+    await _arm();
+    _notify();
   }
 
   static bool _sameRect(List<double>? a, List<double>? b) {
@@ -2273,6 +2403,10 @@ class KvmService {
           'screens': myScreens,
           'scale': myScale,
         });
+        // Our desktop changed: the mirrored layouts depend on it.
+        for (final id in _connectedComputers) {
+          await _sendLayout(id);
+        }
         _notify();
     }
   }
@@ -2449,24 +2583,32 @@ class KvmService {
         _lastClip = t;
         await setClipboard?.call(t);
       case 'screens':
+        final oldUnion = unionOf(p.screens);
         p.screens = [
           for (final s in m['screens'] as List)
             [for (final v in s as List) (v as num).toDouble()],
         ];
         p.scale = (m['scale'] as num?)?.toDouble() ?? 1;
         if (pair != null && pair.placed && pair.rect != null) {
-          // Keep its position but always at true size (1:1 in points):
-          // its desktop can grow or shrink (a monitor or virtual display
-          // added or resized), and keeping the old width would stretch it.
+          // Keep its screens where they were but always at true size (1:1
+          // in points): its desktop can grow or shrink (a monitor or virtual
+          // display added), and keeping the old width would stretch it. If
+          // it grew to the left or up, its old screens stay put.
           final theirs = unionOf(p.screens)!;
           final r = pair.rect!;
           final k = myScale / p.scale;
           final w = theirs[2] * k, h = theirs[3] * k;
-          if ((w - r[2]).abs() > 1 || (h - r[3]).abs() > 1) {
-            pair.rect = [r[0], r[1], w, h];
-            // Resized so it no longer touches our screens: place it anew,
-            // or the cursor and the stand-in displays end up elsewhere.
-            if (!_touchesReal(from, pair.rect)) {
+          final dx = oldUnion == null ? 0.0 : (theirs[0] - oldUnion[0]) * k;
+          final dy = oldUnion == null ? 0.0 : (theirs[1] - oldUnion[1]) * k;
+          if ((w - r[2]).abs() > 1 ||
+              (h - r[3]).abs() > 1 ||
+              dx.abs() > 1 ||
+              dy.abs() > 1) {
+            pair.rect = [r[0] + dx, r[1] + dy, w, h];
+            // Now on top of our screens, or touching nothing at all: place
+            // it anew, or the cursor and stand-ins end up elsewhere.
+            if (_overlapsReal(_mappedPeer(from, pair.rect!)) ||
+                !_touchesAny(from, pair.rect)) {
               _log(
                 '${pair.name} ändrade storlek (${_fmt(r)} → '
                 '${_fmt(pair.rect!)}, skala ${p.scale}): placeras om',
@@ -2483,6 +2625,9 @@ class KvmService {
           p.layoutSentOnConnect = true;
           await _sendLayout(from);
         }
+        // A computer joined or changed: the decider shares the whole
+        // arrangement so all agree.
+        if (_decidesDefaults) await _broadcastArrangement();
         _notify();
       case 'layout':
         final mine = unionOf(myScreens);
@@ -2494,18 +2639,22 @@ class KvmService {
           scale: p.scale > 0 && myScale > 0 ? p.scale / myScale : null,
         );
         final theirTime = m['time'] as int? ?? 0;
+        // Only refused if it lands on our own screens: it may touch
+        // another computer rather than us (a row), and our own placements
+        // of third computers may be older than the sender's.
         bool valid(List<double>? r) =>
-            r != null &&
-            _touchesAny(from, r) &&
-            !_overlapsReal(_mappedPeer(from, r)) &&
-            _overlapsOther(from, _mappedPeer(from, r)) == null;
+            r != null && !_overlapsReal(_mappedPeer(from, r));
         final mineValid = valid(pair.rect);
         final theirsValid = valid(rect);
+        final theirOrigin = m['origin'] as String? ?? from;
         final takeTheirs =
             theirsValid &&
             (!mineValid ||
                 theirTime > pair.layoutTime ||
-                (theirTime == pair.layoutTime && from.compareTo(myId) < 0));
+                (theirTime == pair.layoutTime &&
+                    theirOrigin.compareTo(pair.origin ?? myId) < 0));
+        // Same place as we already have: nothing to do or say.
+        if (!takeTheirs && _sameRect(rect, pair.rect)) return;
         if (!takeTheirs) {
           _log(
             'behåller egen placering (${pair.name}s är '
@@ -2522,6 +2671,7 @@ class KvmService {
         pair
           ..rect = rect
           ..placed = m['placed'] as bool? ?? true
+          ..origin = theirOrigin
           ..layoutTime = theirTime;
         persist();
         _log('placering från ${pair.name}: ${_fmt(rect)}');
@@ -2531,6 +2681,8 @@ class KvmService {
         _notify();
       case 'layout?':
         await _sendLayout(from);
+      case 'arrangement':
+        await _onArrangement(from, m);
       case 'diag?':
         await fromLink?.send({
           't': 'diag',

@@ -92,6 +92,8 @@ jobs:
         run: dart run tool/messages_test.dart
       - name: Filöverföring (många filer, samma namn, läckor)
         run: dart run tool/transfer_test.dart
+      - name: Tre datorer och en telefon (gemensam placering, musen runt)
+        run: dart run tool/multi_test.dart
       - run: flutter build linux --release --build-name=1.0.${{ github.run_number }} --build-number=${{ github.run_number }} --dart-define=APP_BUILD=${{ github.run_number }}
       - uses: actions/upload-artifact@v5
         with:

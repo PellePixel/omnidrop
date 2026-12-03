@@ -208,6 +208,7 @@ skärmdrivrutinen inlagd (verifierad med SHA-256).
 dart run tool/bench.dart 2048   # filöverföring: 2 GB med avbrott, återupptagning och byte-för-byte-kontroll
 dart run tool/kvm_test.dart     # musdelning: parkoppling, kryptering, placering och flera datorer i rad
 dart run tool/messages_test.dart # meddelanden mellan enheter
+dart run tool/transfer_test.dart # många filer, samma namn, Windows-namn, läckor
 dart run tool/update_test.dart  # uppdatering mot riktiga releaser, inklusive en manipulerad fil
 ```
 

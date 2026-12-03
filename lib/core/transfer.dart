@@ -122,6 +122,9 @@ class Node {
 
   ServerSocket? _server;
   final _incoming = <String, _Incoming>{};
+
+  /// Partial-file keys of transfers being received right now.
+  final _receiving = <String>{};
   Timer? _ticker;
 
   Future<void> start() async {
@@ -132,6 +135,7 @@ class Node {
     }
     port = _server!.port;
     _server!.listen(_onConnection);
+    unawaited(_cleanOldPartials());
     _ticker = Timer.periodic(const Duration(milliseconds: 250), (_) {
       var any = false;
       for (final t in transfers) {
@@ -142,6 +146,22 @@ class Node {
       }
       if (any) _notify();
     });
+  }
+
+  /// Partial files of transfers never finished, older than two weeks.
+  Future<void> _cleanOldPartials() async {
+    try {
+      final dir = Directory('$downloadDir/.omnidrop-partial');
+      if (!await dir.exists()) return;
+      final cutoff = DateTime.now().subtract(const Duration(days: 14));
+      await for (final e in dir.list()) {
+        if (e is File && (await e.lastModified()).isBefore(cutoff)) {
+          await e.delete();
+        }
+      }
+    } on Object {
+      // best effort
+    }
   }
 
   Future<void> stop() async {
@@ -165,6 +185,19 @@ class Node {
       s.destroy();
       return;
     }
+    try {
+      await _route(s, r, first);
+    } on Object {
+      // A malformed request or a peer that vanished: drop just this one.
+      s.destroy();
+    }
+  }
+
+  Future<void> _route(
+    Socket s,
+    SocketReader r,
+    Map<String, dynamic> first,
+  ) async {
     switch (first['type']) {
       case 'offer':
         await _handleOffer(s, r, first);
@@ -190,13 +223,42 @@ class Node {
     SocketReader r,
     Map<String, dynamic> m,
   ) async {
-    final files = [
-      for (final f in (m['files'] as List).cast<Map<String, dynamic>>())
-        FileEntry(
-          relPath: sanitizeRelPath(f['path'] as String),
-          size: f['size'] as int,
-        ),
-    ];
+    final list = m['files'];
+    if (list is! List || m['tid'] is! String || m['from'] is! String) {
+      s.destroy();
+      return;
+    }
+    // Same path twice (two files with one name, or names that only become
+    // equal once cleaned up, or differ only in case): each gets its own.
+    final used = <String>{};
+    final files = <FileEntry>[];
+    for (final f in list) {
+      if (f is! Map || f['path'] is! String || f['size'] is! int) {
+        s.destroy();
+        return;
+      }
+      final size = f['size'] as int;
+      if (size < 0) {
+        s.destroy();
+        return;
+      }
+      var rel = sanitizeRelPath(f['path'] as String);
+      if (used.contains(rel.toLowerCase())) {
+        final slash = rel.lastIndexOf('/');
+        final dir = slash < 0 ? '' : rel.substring(0, slash + 1);
+        final name = rel.substring(slash + 1);
+        final dot = name.lastIndexOf('.');
+        final stem = dot > 0 ? name.substring(0, dot) : name;
+        final ext = dot > 0 ? name.substring(dot) : '';
+        var n = 2;
+        while (used.contains('$dir$stem ($n)$ext'.toLowerCase())) {
+          n++;
+        }
+        rel = '$dir$stem ($n)$ext';
+      }
+      used.add(rel.toLowerCase());
+      files.add(FileEntry(relPath: rel, size: size));
+    }
     final t = Transfer(
       id: m['tid'] as String,
       direction: Direction.receive,
@@ -224,9 +286,24 @@ class Node {
     }
 
     final inc = _Incoming(this, t, m['from'] as String, s);
+    // The same file already on its way in another transfer (sent twice):
+    // they would write into one partial file.
+    if (inc.keys.any(_receiving.contains)) {
+      t._finish(TransferStatus.failed, 'Tas redan emot');
+      writeFrame(s, {
+        'type': 'answer',
+        'accept': false,
+        'error': 'Samma fil tas redan emot',
+      });
+      s.destroy();
+      _notify();
+      return;
+    }
+    _receiving.addAll(inc.keys);
     try {
       await inc.prepare();
     } on Object catch (e) {
+      _receiving.removeAll(inc.keys);
       t._finish(TransferStatus.failed, '$e');
       writeFrame(s, {'type': 'answer', 'accept': false, 'error': '$e'});
       s.destroy();
@@ -304,10 +381,13 @@ class Node {
       final ans = await cr.readFrame();
       if (ans == null || ans['accept'] != true) {
         t._finish(
-          ans?['error'] != null
+          ans == null
+              ? TransferStatus
+                    .failed // gone, not a "no"
+              : ans['error'] != null
               ? TransferStatus.failed
               : TransferStatus.declined,
-          ans?['error'] as String?,
+          ans == null ? 'Mottagaren svarade inte' : ans['error'] as String?,
         );
         ctrl.destroy();
         _notify();
@@ -363,33 +443,63 @@ class Node {
         sockets.add(s);
         s.setOption(SocketOption.tcpNoDelay, true);
         writeFrame(s, {'type': 'data', 'tid': t.id});
-        final rafs = <int, RandomAccessFile>{};
+        // One file open at a time (a folder of thousands of small files
+        // would otherwise run out of file handles).
+        RandomAccessFile? raf;
+        var rafFor = -1;
         try {
           while (!cancelled && next < queue.length) {
             final (fi, ci) = queue[next++];
             final f = t.files[fi];
-            final raf = rafs[fi] ??= await File(f.localPath!).open();
+            if (rafFor != fi) {
+              await raf?.close();
+              raf = null;
+              raf = await File(f.localPath!).open();
+              rafFor = fi;
+            }
             final off = ci * kChunkSize;
             final len = _chunkLen(f.size, ci);
             writeFrame(s, {'type': 'chunk', 'f': fi, 'c': ci, 'len': len});
             await s.addStream(
-              _readRange(raf, off, len, (n) => t.bytesDone += n),
+              _readRange(raf!, off, len, (n) => t.bytesDone += n),
             );
           }
           writeFrame(s, {'type': 'end'});
           await s.flush();
           await s.close();
         } finally {
-          for (final r in rafs.values) {
-            await r.close();
-          }
+          await raf?.close();
+          s.destroy(); // fully closed, no handle left behind
         }
       }
 
-      await Future.wait([
-        for (var i = 0; i < min(kStreams, queue.length); i++) worker(),
-      ]);
-      await completed.future;
+      // Nothing moving for a minute (the receiver went to sleep, Wi-Fi
+      // gone): TCP would wait for ages, so give up.
+      var lastBytes = t.bytesDone;
+      var still = 0;
+      final watchdog = Timer.periodic(const Duration(seconds: 5), (_) {
+        if (t.bytesDone != lastBytes) {
+          lastBytes = t.bytesDone;
+          still = 0;
+        } else if (++still >= 12) {
+          for (final s in sockets) {
+            s.destroy();
+          }
+        }
+      });
+      try {
+        // The first failing stream stops the transfer (eagerError).
+        await Future.wait([
+          for (var i = 0; i < min(kStreams, queue.length); i++) worker(),
+        ], eagerError: true);
+        await completed.future.timeout(
+          const Duration(minutes: 2),
+          onTimeout: () =>
+              throw const SocketException('Mottagaren bekräftade aldrig'),
+        );
+      } finally {
+        watchdog.cancel();
+      }
       ctrl.destroy();
       t.bytesDone = t.totalBytes;
       t._finish(TransferStatus.done);
@@ -442,7 +552,15 @@ class _Incoming {
   final Socket ctrl;
   final _have = <Set<int>>[];
   final _parts = <File>[];
-  final _logs = <IOSink>[];
+  // Opened when a file gets its first chunk, closed as soon as it is
+  // complete: never one open log per file of a big folder.
+  final _logs = <IOSink?>[];
+  final _logFiles = <File>[];
+
+  /// The partial-file key of each file.
+  late final keys = [
+    for (final f in t.files) fnv64('$senderId|${f.relPath}|${f.size}'),
+  ];
   final _dataSockets = <Socket>{};
   int _activeData = 0;
   bool _finished = false;
@@ -451,17 +569,19 @@ class _Incoming {
 
   Future<void> prepare() async {
     await Directory(_partDir).create(recursive: true);
-    for (final f in t.files) {
-      final key = fnv64('$senderId|${f.relPath}|${f.size}');
+    for (var i = 0; i < t.files.length; i++) {
+      final f = t.files[i];
+      final key = keys[i];
       final part = File('$_partDir/$key.part');
       final log = File('$_partDir/$key.chunks');
       final have = <int>{};
+      final count = chunkCount(f.size);
       if (await part.exists() &&
           await log.exists() &&
           await part.length() == f.size) {
         for (final l in await log.readAsLines()) {
           final n = int.tryParse(l.trim());
-          if (n != null) have.add(n);
+          if (n != null && n >= 0 && n < count) have.add(n);
         }
       } else {
         final raf = await part.open(mode: FileMode.write);
@@ -471,7 +591,8 @@ class _Incoming {
       }
       _have.add(have);
       _parts.add(part);
-      _logs.add(log.openWrite(mode: FileMode.append));
+      _logs.add(null);
+      _logFiles.add(log);
       for (final c in have) {
         t.bytesDone += _chunkLen(f.size, c);
       }
@@ -492,20 +613,36 @@ class _Incoming {
     }
     _dataSockets.add(s);
     _activeData++;
-    final rafs = <int, RandomAccessFile>{};
+    // Nothing for a minute: the sender is gone.
+    r.idle = const Duration(seconds: 60);
+    RandomAccessFile? raf;
+    var rafFor = -1;
     try {
       while (true) {
         final m = await r.readFrame();
         if (m == null || m['type'] == 'end') break;
         if (m['type'] != 'chunk') throw const FormatException('Oväntad ram');
-        final fi = m['f'] as int, ci = m['c'] as int, len = m['len'] as int;
-        if (fi < 0 ||
+        final fi = m['f'], ci = m['c'], len = m['len'];
+        if (fi is! int ||
+            ci is! int ||
+            len is! int ||
+            fi < 0 ||
             fi >= t.files.length ||
+            ci < 0 ||
+            ci >= chunkCount(t.files[fi].size) ||
+            len <= 0 ||
             len != _chunkLen(t.files[fi].size, ci)) {
           throw const FormatException('Ogiltig chunk');
         }
-        final raf = rafs[fi] ??= await _parts[fi].open(mode: FileMode.append);
-        await raf.setPosition(ci * kChunkSize);
+        // One file open at a time per stream.
+        if (rafFor != fi) {
+          await raf?.close();
+          raf = null;
+          raf = await _parts[fi].open(mode: FileMode.append);
+          rafFor = fi;
+        }
+        final out = raf!;
+        await out.setPosition(ci * kChunkSize);
         final bb = BytesBuilder(copy: false);
         var left = len;
         while (left > 0) {
@@ -514,10 +651,19 @@ class _Incoming {
           left -= b.length;
           t.bytesDone += b.length;
           if (bb.length >= 4 << 20 || left == 0) {
-            await raf.writeFrom(bb.takeBytes());
+            await out.writeFrom(bb.takeBytes());
           }
         }
-        if (_have[fi].add(ci)) _logs[fi].writeln(ci);
+        if (_have[fi].add(ci)) {
+          final log = _logs[fi] ??= _logFiles[fi].openWrite(
+            mode: FileMode.append,
+          );
+          log.writeln(ci);
+          if (_have[fi].length == chunkCount(t.files[fi].size)) {
+            _logs[fi] = null;
+            await log.close();
+          }
+        }
       }
     } on Object catch (e) {
       if (!_finished) {
@@ -525,11 +671,17 @@ class _Incoming {
         _abort();
       }
     } finally {
-      for (final raf in rafs.values) {
-        await raf.flush();
-        await raf.close();
+      try {
+        await raf?.flush();
+        await raf?.close();
+      } on Object catch (e) {
+        if (!_finished) {
+          t._finish(TransferStatus.failed, _errText(e)); // disk full…
+          _abort();
+        }
       }
       _dataSockets.remove(s);
+      s.destroy(); // never leave it half-closed (leaked handles)
       _activeData--;
       checkComplete();
     }
@@ -552,7 +704,7 @@ class _Incoming {
   Future<void> _finalize() async {
     try {
       for (final l in _logs) {
-        await l.close();
+        await l?.close();
       }
       String? firstDest;
       final roots = <String>{};
@@ -563,8 +715,7 @@ class _Incoming {
         final dest = await _uniqueDest(rel, roots, top);
         await File(dest).parent.create(recursive: true);
         await _parts[i].rename(dest);
-        final key = fnv64('$senderId|$rel|${t.files[i].size}');
-        await File('$_partDir/$key.chunks')
+        await File('$_partDir/${keys[i]}.chunks')
             .delete()
             .catchError((_) => File(''));
         firstDest ??= dest;
@@ -572,10 +723,12 @@ class _Incoming {
       t.savedTo = t.files.length == 1 ? firstDest : node.downloadDir;
       t.bytesDone = t.totalBytes;
       t._finish(TransferStatus.done);
+      node._receiving.removeAll(keys);
       writeFrame(ctrl, {'type': 'complete'});
       await ctrl.flush();
     } on Object catch (e) {
       t._finish(TransferStatus.failed, _errText(e));
+      node._receiving.removeAll(keys);
       try {
         writeFrame(ctrl, {'type': 'error', 'error': _errText(e)});
       } on Object {
@@ -631,7 +784,8 @@ class _Incoming {
       s.destroy();
     }
     for (final l in _logs) {
-      unawaited(l.close().catchError((_) {}));
+      unawaited(l?.close().catchError((_) {}));
     }
+    node._receiving.removeAll(keys);
   }
 }

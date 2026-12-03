@@ -75,14 +75,27 @@ class SocketReader {
     w?.complete();
   }
 
+  /// If set: nothing at all arriving for this long fails the read (a
+  /// peer that went to sleep or lost the network never closes the socket).
+  Duration? idle;
+
   Future<void> _need(int n) async {
     while (_available < n) {
       if (_done) {
         throw _error ?? const SocketException('Anslutningen stängdes');
       }
       if (_sub.isPaused) _sub.resume();
-      _waiter = Completer<void>();
-      await _waiter!.future;
+      final w = _waiter = Completer<void>();
+      final limit = idle;
+      if (limit == null) {
+        await w.future;
+      } else {
+        await w.future.timeout(
+          limit,
+          onTimeout: () =>
+              throw const SocketException('Inget svar från den andra enheten'),
+        );
+      }
     }
   }
 
@@ -151,13 +164,34 @@ String fnv64(String s) {
   return h.toUnsigned(64).toRadixString(16).padLeft(16, '0');
 }
 
-/// Strips anything that could escape the download folder.
+/// Strips anything that could escape the download folder, and makes every
+/// part a valid name on Windows too (no reserved names like CON, no
+/// trailing dots or spaces, at most 200 characters).
 String sanitizeRelPath(String p) {
   final parts = p
       .replaceAll('\\', '/')
       .split('/')
       .map((s) => s.replaceAll(RegExp(r'[<>:"|?*\x00-\x1f]'), '_').trim())
       .where((s) => s.isNotEmpty && s != '.' && s != '..')
+      .map(_windowsSafe)
+      .where((s) => s.isNotEmpty)
       .toList();
   return parts.isEmpty ? 'fil' : parts.join('/');
+}
+
+final _reserved = RegExp(
+  r'^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$',
+  caseSensitive: false,
+);
+
+String _windowsSafe(String s) {
+  var n = s.replaceAll(RegExp(r'[. ]+$'), '');
+  if (n.isEmpty) n = '_';
+  if (_reserved.hasMatch(n)) n = '_$n';
+  if (n.length > 200) {
+    final dot = n.lastIndexOf('.');
+    final ext = dot > 0 && n.length - dot <= 16 ? n.substring(dot) : '';
+    n = n.substring(0, 200 - ext.length) + ext;
+  }
+  return n;
 }

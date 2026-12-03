@@ -74,11 +74,11 @@ class UpdateService {
     _applyTimer = Timer.periodic(const Duration(seconds: 15), (t) {
       if (isBusy()) return;
       t.cancel();
-      unawaited(applyNow());
+      unawaited(applyNow().then((_) {}));
     });
     if (!isBusy()) {
       _applyTimer?.cancel();
-      unawaited(applyNow());
+      unawaited(applyNow().then((_) {}));
     }
   }
 
@@ -114,25 +114,31 @@ class UpdateService {
   }
 
   /// Installs the downloaded update now (also the "Uppdatera nu" button).
-  Future<void> applyNow() async {
-    if (_applying) return; // never twice (two scripts, two instances)
+  /// Returns null when it went ahead, else why not (shown to the user).
+  Future<String?> applyNow() async {
+    if (_applying) return null; // never twice (two scripts, two instances)
     final f = updater?.file;
-    if (f == null || !f.existsSync()) return;
+    if (f == null || !f.existsSync()) {
+      return 'Uppdateringen finns inte längre – den hämtas igen.';
+    }
     _applying = true;
     _applyTimer?.cancel();
-    _timer?.cancel();
     try {
       if (Platform.isAndroid) {
         await _channel.invokeMethod('installApk', {'path': f.path});
-        _applying = false;
+        _applying = false; // Android asks; we keep running and checking
       } else if (Platform.isWindows) {
+        _timer?.cancel();
         await _applyWindows(f);
       } else if (Platform.isLinux) {
+        _timer?.cancel();
         await _applyLinux(f);
       }
+      return null;
     } on Object catch (e, st) {
       _applying = false;
       Health.instance.error('uppdatering: $e', st);
+      return 'Kunde inte installera: $e';
     }
   }
 

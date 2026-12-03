@@ -1007,7 +1007,14 @@ class _UpdateRow extends StatelessWidget {
                   : '${latest?.tag} installeras när du inte använder '
                         'musdelning eller skickar filer';
               action = FilledButton.tonal(
-                onPressed: updates.applyNow,
+                onPressed: () async {
+                  final err = await updates.applyNow();
+                  if (err != null && context.mounted) {
+                    ScaffoldMessenger.of(context)
+                        .showSnackBar(SnackBar(content: Text(err)));
+                    unawaited(updates.checkNow());
+                  }
+                },
                 child: Text(Platform.isAndroid ? 'Installera' : 'Uppdatera nu'),
               );
             case UpdateState.failed:

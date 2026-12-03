@@ -175,7 +175,13 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
         DeviceOrientation.landscapeRight,
       ]);
       await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-      await Future<void>.delayed(const Duration(milliseconds: 700));
+      // Wait until it has actually turned (up to 3 s), not a fixed time.
+      for (var i = 0; i < 30; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        if (!mounted) return;
+        final s = View.of(context).physicalSize;
+        if (s.width > s.height && i >= 3) break;
+      }
     } else {
       await ViewerWindow.fullscreen(true);
       _full = true;

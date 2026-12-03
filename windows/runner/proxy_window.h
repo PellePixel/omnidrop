@@ -36,6 +36,10 @@ class ProxyWindows {
     std::vector<uint8_t> bgra;
     int w = 0;
     int h = 0;
+    // Dragged by its title bar: it follows the mouse right here.
+    bool dragging = false;
+    POINT drag_from{0, 0};
+    POINT window_from{0, 0};
   };
 
   static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);

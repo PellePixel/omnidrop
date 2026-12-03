@@ -47,8 +47,10 @@ void ProxyWindows::Show(const std::string& key, RECT r,
   const int h = std::max<LONG>(r.bottom - r.top, 1);
   auto it = proxies_.find(key);
   if (it != proxies_.end()) {
-    SetWindowPos(it->second->hwnd, nullptr, r.left, r.top, w, h,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
+    if (!it->second->dragging) {
+      SetWindowPos(it->second->hwnd, nullptr, r.left, r.top, w, h,
+                   SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     SetWindowTextW(it->second->hwnd, title.c_str());
     return;
   }
@@ -214,13 +216,28 @@ LRESULT ProxyWindows::Handle(Proxy* p, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEACTIVATE:
       return MA_ACTIVATE;
     case WM_MOUSEMOVE:
+      if (p->dragging) {
+        POINT m;
+        GetCursorPos(&m);
+        SetWindowPos(hwnd, nullptr, p->window_from.x + m.x - p->drag_from.x,
+                     p->window_from.y + m.y - p->drag_from.y, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+      }
       Pointer(p, lp);
       return 0;
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK:
+      if (GET_Y_LPARAM(lp) < 32) {  // the title bar strip
+        RECT wr;
+        GetWindowRect(hwnd, &wr);
+        GetCursorPos(&p->drag_from);
+        p->window_from = POINT{wr.left, wr.top};
+        p->dragging = true;
+      }
       Button(p, lp, 0, true);
       return 0;
     case WM_LBUTTONUP:
+      p->dragging = false;
       Button(p, lp, 0, false);
       return 0;
     case WM_RBUTTONDOWN:

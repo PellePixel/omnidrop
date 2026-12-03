@@ -846,7 +846,10 @@ final class InputController {
     let h = NSScreen.screens.first?.frame.height ?? 0
     let frame = NSRect(x: rect.minX, y: h - rect.maxY, width: rect.width, height: rect.height)
     if let p = proxies[key] {
-      if p.frame != frame { p.setFrame(frame, display: true) }
+      // Being dragged here: it follows the mouse, not the (later) updates.
+      if p.frame != frame, !((p.contentView as? ProxyView)?.dragging ?? false) {
+        p.setFrame(frame, display: true)
+      }
       p.title = title
       return
     }
@@ -1357,15 +1360,35 @@ final class ProxyView: NSView {
   func askWhole() { emit(["t": "wev", "key": key, "k": "whole"]) }
 
   override func mouseMoved(with e: NSEvent) { pointer(e) }
-  override func mouseDragged(with e: NSEvent) { pointer(e) }
+  override func mouseDragged(with e: NSEvent) {
+    if dragging, let w = window {
+      let m = NSEvent.mouseLocation
+      w.setFrameOrigin(NSPoint(x: windowFrom.x + m.x - dragFrom.x, y: windowFrom.y + m.y - dragFrom.y))
+    }
+    pointer(e)
+  }
   override func rightMouseDragged(with e: NSEvent) { pointer(e) }
   override func otherMouseDragged(with e: NSEvent) { pointer(e) }
+  /// Dragged by its title bar: moves right here with the mouse.
+  private(set) var dragging = false
+  private var dragFrom = NSPoint.zero
+  private var windowFrom = NSPoint.zero
+
   override func mouseDown(with e: NSEvent) {
     window?.makeKeyAndOrderFront(nil)
     window?.makeFirstResponder(self)
+    let p = convert(e.locationInWindow, from: nil)
+    if p.y > bounds.height - 32, let w = window {  // the title bar strip
+      dragging = true
+      dragFrom = NSEvent.mouseLocation
+      windowFrom = w.frame.origin
+    }
     button(e, 0, true)
   }
-  override func mouseUp(with e: NSEvent) { button(e, 0, false) }
+  override func mouseUp(with e: NSEvent) {
+    dragging = false
+    button(e, 0, false)
+  }
   override func rightMouseDown(with e: NSEvent) { button(e, 1, true) }
   override func rightMouseUp(with e: NSEvent) { button(e, 1, false) }
   override func otherMouseDown(with e: NSEvent) { button(e, e.buttonNumber, true) }

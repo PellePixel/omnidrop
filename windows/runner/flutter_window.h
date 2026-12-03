@@ -38,6 +38,16 @@ class FlutterWindow : public Win32Window {
 
   // Shared mouse/keyboard with another computer.
   std::unique_ptr<InputController> input_;
+
+  // Picture-in-picture / full screen for the screen viewer.
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      window_channel_;
+  void SetPip(bool on);
+  void SetFullscreen(bool on);
+  bool pip_ = false;
+  bool full_ = false;
+  RECT saved_rect_{0, 0, 0, 0};
+  LONG_PTR saved_style_ = 0;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

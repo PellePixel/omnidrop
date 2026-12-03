@@ -68,6 +68,33 @@ bool FlutterWindow::OnCreate() {
   }
   RegisterPlugins(flutter_controller_->engine());
 
+  window_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "omnidrop/window",
+          &flutter::StandardMethodCodec::GetInstance());
+  window_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        bool on = false;
+        if (const auto* args =
+                std::get_if<flutter::EncodableMap>(call.arguments())) {
+          auto it = args->find(flutter::EncodableValue("on"));
+          if (it != args->end()) {
+            if (const auto* b = std::get_if<bool>(&it->second)) on = *b;
+          }
+        }
+        if (call.method_name() == "pip") {
+          SetPip(on);
+          result->Success();
+        } else if (call.method_name() == "fullscreen") {
+          SetFullscreen(on);
+          result->Success();
+        } else {
+          result->NotImplemented();
+        }
+      });
+
   clipboard_channel_ =
       std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
           flutter_controller_->engine()->messenger(), "omnidrop/clipboard",
@@ -101,6 +128,7 @@ bool FlutterWindow::OnCreate() {
 
 void FlutterWindow::OnDestroy() {
   input_ = nullptr;
+  window_channel_ = nullptr;
   clipboard_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
@@ -139,4 +167,51 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   return Win32Window::MessageHandler(hwnd, message, wparam, lparam);
+}
+
+// A small always-on-top window in the corner of the current monitor.
+void FlutterWindow::SetPip(bool on) {
+  HWND hwnd = GetHandle();
+  if (!hwnd || on == pip_) return;
+  if (on) {
+    if (full_) SetFullscreen(false);
+    GetWindowRect(hwnd, &saved_rect_);
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+    const UINT dpi = GetDpiForWindow(hwnd);
+    const int w = MulDiv(480, dpi, 96), h = MulDiv(300, dpi, 96);
+    const int margin = MulDiv(16, dpi, 96);
+    SetWindowPos(hwnd, HWND_TOPMOST, mi.rcWork.right - w - margin,
+                 mi.rcWork.bottom - h - margin, w, h, SWP_SHOWWINDOW);
+  } else {
+    SetWindowPos(hwnd, HWND_NOTOPMOST, saved_rect_.left, saved_rect_.top,
+                 saved_rect_.right - saved_rect_.left,
+                 saved_rect_.bottom - saved_rect_.top, SWP_SHOWWINDOW);
+  }
+  pip_ = on;
+}
+
+// Borderless window covering the whole monitor.
+void FlutterWindow::SetFullscreen(bool on) {
+  HWND hwnd = GetHandle();
+  if (!hwnd || on == full_) return;
+  if (on) {
+    if (pip_) SetPip(false);
+    GetWindowRect(hwnd, &saved_rect_);
+    saved_style_ = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    MONITORINFO mi{sizeof(mi)};
+    GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+    SetWindowLongPtrW(hwnd, GWL_STYLE, saved_style_ & ~WS_OVERLAPPEDWINDOW);
+    SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+                 mi.rcMonitor.right - mi.rcMonitor.left,
+                 mi.rcMonitor.bottom - mi.rcMonitor.top,
+                 SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+  } else {
+    SetWindowLongPtrW(hwnd, GWL_STYLE, saved_style_);
+    SetWindowPos(hwnd, HWND_NOTOPMOST, saved_rect_.left, saved_rect_.top,
+                 saved_rect_.right - saved_rect_.left,
+                 saved_rect_.bottom - saved_rect_.top,
+                 SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+  }
+  full_ = on;
 }

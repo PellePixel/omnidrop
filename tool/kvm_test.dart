@@ -4,6 +4,7 @@
 // Usage: dart run tool/kvm_test.dart
 import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:omnidrop/core/kvm.dart';
 import 'package:omnidrop/core/secure_link.dart';
@@ -76,6 +77,17 @@ class FakeBackend implements InputBackend {
   Future<List<Map<String, dynamic>>> monitors() async => [];
   @override
   Future<Map<String, dynamic>> debug() async => {};
+  @override
+  Future<String?> startCapture({int maxWidth = 1600, int fps = 20}) async {
+    calls.add('startCapture');
+    return null;
+  }
+
+  @override
+  Future<void> stopCapture() async => calls.add('stopCapture');
+  @override
+  Future<void> pointTo(double x, double y) async =>
+      calls.add('pointTo ${x.round()},${y.round()}');
   @override
   Future<void> move(double dx, double dy) async => calls.add('move $dx $dy');
   @override
@@ -327,6 +339,57 @@ Future<void> main() async {
   await until(
     () => a.peer('bbb').diagnostics?['os'] == 'windows',
     'Macen ser PC:ns diagnostik',
+  );
+
+  // 9b. Screen sharing: the PC watches the Mac's screen and controls it.
+  await b.watch('aaa', true);
+  await until(
+    () => ma.calls.contains('startCapture'),
+    'Macen börjar fånga skärmen när PC:n tittar',
+  );
+  check(a.watchers.contains('bbb'), 'Macen vet att PC:n tittar');
+  ma.fire({
+    't': 'frame',
+    'data': Uint8List.fromList([0xFF, 0xD8, 1, 2, 3]),
+    'rect': [0.0, 0.0, 1440.0, 900.0],
+  });
+  await until(
+    () => b.peer('aaa').frame?.jpeg.length == 5,
+    'bilden kommer fram till PC:n',
+  );
+  check(
+    b.peer('aaa').frame!.rect[2] == 1440,
+    'med vilken del av skrivbordet den visar',
+  );
+  // A second picture right after: only sent once the first was received.
+  ma.fire({
+    't': 'frame',
+    'data': Uint8List.fromList([0xFF, 0xD8, 9]),
+    'rect': [0.0, 0.0, 1440.0, 900.0],
+  });
+  await until(
+    () => b.peer('aaa').frame?.jpeg.length == 3,
+    'nästa bild kommer också',
+  );
+  await b.viewPointer('aaa', 100, 200);
+  await b.viewButton('aaa', 0, true);
+  await b.viewButton('aaa', 0, false);
+  await b.viewKey('aaa', 0xE0, true); // Ctrl on the PC keyboard
+  await until(() => ma.calls.contains('pointTo 100,200'), 'klick hamnar rätt');
+  await until(() => ma.calls.contains('button 0 false'), 'musknapp');
+  await until(() => ma.calls.contains('key 0x37 true'), 'Ctrl blir ⌘ även här');
+  await b.viewKey('aaa', 0xE0, false);
+  await b.watch('aaa', false);
+  await until(
+    () => ma.calls.contains('stopCapture'),
+    'skärmfångsten stoppas när ingen tittar',
+  );
+  ma.calls.clear();
+  await a.viewPointer('bbb', 5, 5); // not watching: nothing may happen
+  await Future<void>.delayed(const Duration(milliseconds: 200));
+  check(
+    !mb.calls.any((c) => c.startsWith('pointTo')),
+    'den som inte tittar kan inte styra',
   );
 
   // 10. Unknown device rejected.

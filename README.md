@@ -11,11 +11,13 @@ konto, ingen molntjänst. Enheterna pratar direkt med varandra på ditt nätverk
 | Skicka filer och mappar i valfri storlek | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Klistra in kopierade filer (Ctrl/⌘+V) | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Dela mus och tangentbord (upp till 5 datorer) | ✅ | ✅ | – | – | – |
+| Se och styra en annan dators skärm (bild-i-bild) | ✅ | ✅ | ✅ ³ | ✅ ³ | ✅ ³ |
 | Den andra datorn som extra skärm i systeminställningarna | ✅ | ✅ | – | – | – |
 | Uppdaterar sig själv | ✅ | – ¹ | ✅ | ✅ ² | – |
 
 ¹ Mac-appen byggs och signeras lokalt (se [Bygga](#bygga)).
 ² Android hämtar uppdateringen själv men ber dig trycka *Installera*.
+³ Kan se och styra Mac- och Windows-datorer. Den egna skärmen kan inte delas härifrån än.
 
 ---
 
@@ -30,6 +32,19 @@ konto, ingen molntjänst. Enheterna pratar direkt med varandra på ditt nätverk
    - **Linux:** `OmniDrop-Linux.tar.gz`. Packa upp och kör `./omnidrop`.
 2. Starta OmniDrop på enheterna. På samma nätverk hittar de varandra automatiskt.
 3. Klicka på en enhet för att skicka filer, eller tryck **Via IP** om den inte syns.
+
+### Se och styra en annan dators skärm
+
+Tryck på **skärmikonen** vid en ihopkopplad dator, på startsidan eller under
+musikonen. Du ser dess skärm och styr den med mus, tangentbord och scroll, eller
+med fingret på en telefon.
+- **Bild-i-bild:** fönstret krymper till ett litet fönster i hörnet som ligger
+  överst, över andra program.
+- **Helskärm:** fyller hela skärmen.
+- **Bara titta:** stänger av styrningen så att du inte klickar av misstag.
+- På datorn som visas syns en banner om vem som tittar, med en knapp som stoppar delningen.
+- **macOS:** första gången frågar Macen om behörigheten *Skärminspelning*. Slå på
+  OmniDrop och starta om appen.
 
 ### Dela mus och tangentbord
 
@@ -88,6 +103,14 @@ TCP på port **47822**, alltid krypterat.
 - **Native-delar:** `macos/Runner/MainFlutterWindow.swift` (CGEventTap, CGVirtualDisplay)
   och `windows/runner/input_controller.cpp` (low-level hooks på egen tråd, Raw Input,
   SendInput).
+
+### Skärmdelning
+Samma krypterade länk som musdelningen. Datorn som visas fångar skärmen
+(macOS: ScreenCaptureKit, Windows: GDI på en egen tråd) och skickar JPEG-bilder.
+Oförändrade bilder skickas inte. Varje tittare får en ny bild först när den förra
+har kommit fram, så en långsam anslutning ger färre bilder i stället för fördröjning.
+Klick och tangenter skickas tillbaka som absoluta punkter och HID-koder. Bara en
+ihopkopplad enhet som faktiskt tittar kan styra.
 
 ### Uppdateringar
 Appen frågar GitHub efter senaste release vid start och sedan var 6:e timme. Den nya

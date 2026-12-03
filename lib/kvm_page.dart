@@ -8,6 +8,7 @@ import 'app_state.dart';
 import 'core/discovery.dart';
 import 'core/kvm.dart';
 import 'input_backend.dart';
+import 'screen_view_page.dart';
 
 /// "Mus & tangentbord": pair with another computer and arrange its screens.
 class KvmPage extends StatefulWidget {
@@ -69,15 +70,23 @@ class _KvmPageState extends State<KvmPage> {
     final cs = Theme.of(context).colorScheme;
     final on = kvm.enabledIds;
     return Scaffold(
-      appBar: AppBar(title: const Text('Mus & tangentbord')),
+      appBar: AppBar(
+        title: Text(
+          ChannelInputBackend.supported
+              ? 'Mus, tangentbord & skärm'
+              : 'Datorer',
+        ),
+      ),
       body: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 760),
           child: ListView(
             padding: const EdgeInsets.all(16),
             children: [
-              if (!kvm.nativeReady) _permissionCard(cs),
-              if (on.isNotEmpty) ..._linked(cs, on),
+              if (ChannelInputBackend.supported && !kvm.nativeReady)
+                _permissionCard(cs),
+              if (ChannelInputBackend.supported && on.isNotEmpty)
+                ..._linked(cs, on),
               ..._computers(cs),
               if (_error != null || kvm.status != null)
                 Padding(
@@ -88,15 +97,16 @@ class _KvmPageState extends State<KvmPage> {
                   ),
                 ),
               const SizedBox(height: 24),
-              Text(
-                'Så funkar det: dra musen över kanten mot en annan dators '
-                'skärm så tar den över, med tangentbord och urklipp. Upp till '
-                '${kMaxPeers + 1} datorer kan sitta ihop, och musen går vidare '
-                'från dator till dator. Kortkommandon följer med: ⌘C på Macen '
-                'blir Ctrl+C på Windows och tvärtom.\n\n'
-                'Tryck Esc tre gånger snabbt för att alltid ta tillbaka musen.',
-                style: TextStyle(color: cs.onSurfaceVariant),
-              ),
+              if (ChannelInputBackend.supported)
+                Text(
+                  'Så funkar det: dra musen över kanten mot en annan dators '
+                  'skärm så tar den över, med tangentbord och urklipp. Upp till '
+                  '${kMaxPeers + 1} datorer kan sitta ihop, och musen går vidare '
+                  'från dator till dator. Kortkommandon följer med: ⌘C på Macen '
+                  'blir Ctrl+C på Windows och tvärtom.\n\n'
+                  'Tryck Esc tre gånger snabbt för att alltid ta tillbaka musen.',
+                  style: TextStyle(color: cs.onSurfaceVariant),
+                ),
             ],
           ),
         ),
@@ -170,9 +180,15 @@ class _KvmPageState extends State<KvmPage> {
       Text('Datorer', style: Theme.of(context).textTheme.titleMedium),
       const SizedBox(height: 4),
       Text(
-        'Slå på de datorer som ska dela mus och tangentbord (högst '
-        '${kMaxPeers + 1} inklusive den här). Nya datorer kopplas ihop en gång: '
-        'båda visar en kod – kontrollera att den är samma och godkänn på båda.',
+        ChannelInputBackend.supported
+            ? 'Slå på de datorer som ska dela mus och tangentbord (högst '
+                  '${kMaxPeers + 1} inklusive den här). Tryck på skärmikonen '
+                  'för att se och styra en dators skärm. Nya datorer kopplas '
+                  'ihop en gång: båda visar en kod – kontrollera att den är '
+                  'samma och godkänn på båda.'
+            : 'Koppla ihop med en dator, och tryck sedan på skärmikonen för att '
+                  'se och styra dess skärm. Båda visar en kod första gången – '
+                  'kontrollera att den är samma och godkänn på båda.',
         style: TextStyle(color: cs.onSurfaceVariant),
       ),
       const SizedBox(height: 8),
@@ -193,6 +209,17 @@ class _KvmPageState extends State<KvmPage> {
                   onChanged: !kvm.enabled.contains(p.id) && full
                       ? null
                       : (v) => kvm.setEnabled(p.id, v),
+                ),
+                IconButton(
+                  tooltip: 'Visa och styr skärmen',
+                  icon: const Icon(Icons.screen_share_outlined),
+                  onPressed: () => Navigator.push(
+                    context,
+                    MaterialPageRoute<void>(
+                      builder: (_) =>
+                          ScreenViewPage(app: widget.app, peerId: p.id),
+                    ),
+                  ),
                 ),
                 PopupMenuButton<String>(
                   onSelected: (_) => kvm.forget(p.id),

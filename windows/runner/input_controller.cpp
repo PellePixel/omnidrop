@@ -139,6 +139,7 @@ InputController::InputController(flutter::BinaryMessenger* messenger,
 }
 
 InputController::~InputController() {
+  capture_.reset();  // joins the capture thread before anything else goes
   if (hook_thread_.joinable()) {
     PostThreadMessageW(hook_thread_id_, WM_QUIT, 0, 0);
     hook_thread_.join();
@@ -348,6 +349,42 @@ void InputController::HandleCall(
   } else if (name == "stopRemote") {
     StopRemote(POINT{static_cast<LONG>(GetDouble(a, "x", 0)),
                      static_cast<LONG>(GetDouble(a, "y", 0))});
+    result->Success();
+  } else if (name == "startCapture") {
+    if (!capture_) {
+      capture_ = std::make_unique<ScreenCapture>(
+          [this](std::vector<uint8_t> jpeg, RECT r) {
+            Emit(EncodableMap{
+                {EncodableValue("t"), EncodableValue("frame")},
+                {EncodableValue("data"), EncodableValue(std::move(jpeg))},
+                {EncodableValue("rect"),
+                 EncodableValue(EncodableList{
+                     EncodableValue(static_cast<double>(r.left)),
+                     EncodableValue(static_cast<double>(r.top)),
+                     EncodableValue(static_cast<double>(r.right - r.left)),
+                     EncodableValue(static_cast<double>(r.bottom - r.top))})}});
+          },
+          [this]() {
+            RECT u{0, 0, 0, 0};
+            bool first = true;
+            for (const RECT& r : Monitors()) {
+              if (first) {
+                u = r;
+                first = false;
+              } else {
+                UnionRect(&u, &u, &r);
+              }
+            }
+            return u;
+          });
+    }
+    capture_->Start(GetInt(a, "maxWidth", 1600), GetInt(a, "fps", 20));
+    result->Success();  // null = started
+  } else if (name == "stopCapture") {
+    if (capture_) capture_->Stop();
+    result->Success();
+  } else if (name == "pointTo") {
+    InjectPoint(GetDouble(a, "x", 0), GetDouble(a, "y", 0));
     result->Success();
   } else if (name == "warpTo") {
     POINT p = Inside(POINT{static_cast<LONG>(GetDouble(a, "x", 0)),
@@ -878,6 +915,28 @@ void InputController::InjectMove(double dx, double dy) {
   // Windows maps n back to the pixel floor(n * size / 65536); rounding up
   // here makes that exactly p (the old 65535/(size-1) form could land one
   // pixel off, on the neighbouring monitor).
+  const LONGLONG uw = std::max<LONG>(u.right - u.left, 1);
+  const LONGLONG uh = std::max<LONG>(u.bottom - u.top, 1);
+  INPUT in{};
+  in.type = INPUT_MOUSE;
+  in.mi.dx = static_cast<LONG>(((p.x - u.left) * 65536LL + uw - 1) / uw);
+  in.mi.dy = static_cast<LONG>(((p.y - u.top) * 65536LL + uh - 1) / uh);
+  in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+  SendInput(1, &in, sizeof(INPUT));
+}
+
+void InputController::InjectPoint(double x, double y) {
+  const POINT p = ClampToMonitors(
+      POINT{static_cast<LONG>(std::lround(x)), static_cast<LONG>(std::lround(y))});
+  RECT u;
+  u.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+  u.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+  u.right = u.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+  u.bottom = u.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+  inj_pos_ = p;
+  inj_valid_ = true;
+  inj_time_ = GetTickCount64();
+  move_rest_x_ = move_rest_y_ = 0;
   const LONGLONG uw = std::max<LONG>(u.right - u.left, 1);
   const LONGLONG uh = std::max<LONG>(u.bottom - u.top, 1);
   INPUT in{};

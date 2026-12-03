@@ -1,0 +1,352 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'app_state.dart';
+import 'core/kvm.dart';
+
+/// Shows another computer's screen and lets you control it: mouse, wheel,
+/// keyboard, or touch on phones. On computers it can shrink to an
+/// always-on-top picture-in-picture window or go full screen.
+class ScreenViewPage extends StatefulWidget {
+  const ScreenViewPage({super.key, required this.app, required this.peerId});
+  final AppState app;
+  final String peerId;
+
+  @override
+  State<ScreenViewPage> createState() => _ScreenViewPageState();
+}
+
+/// Window tricks for the viewer (macOS: MainFlutterWindow.swift,
+/// Windows: flutter_window.cpp).
+class ViewerWindow {
+  static const _ch = MethodChannel('omnidrop/window');
+  static bool get supported => Platform.isMacOS || Platform.isWindows;
+
+  static Future<void> pip(bool on) async {
+    if (!supported) return;
+    try {
+      await _ch.invokeMethod('pip', {'on': on});
+    } on Object {
+      // not available
+    }
+  }
+
+  static Future<void> fullscreen(bool on) async {
+    if (!supported) return;
+    try {
+      await _ch.invokeMethod('fullscreen', {'on': on});
+    } on Object {
+      // not available
+    }
+  }
+}
+
+class _ScreenViewPageState extends State<ScreenViewPage> {
+  KvmService get kvm => widget.app.kvm!;
+  PeerState get peer => kvm.peer(widget.peerId);
+  String get name => kvm.pairs[widget.peerId]?.name ?? 'Datorn';
+
+  final _subs = <StreamSubscription<Object?>>[];
+  final _focus = FocusNode();
+  bool _pip = false;
+  bool _full = false;
+  bool _control = true;
+  bool _hover = false;
+  final _down = <int>{};
+  DateTime _lastMove = DateTime.fromMillisecondsSinceEpoch(0);
+  int _frames = 0;
+  int _fps = 0;
+  Timer? _fpsTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    // Watching needs a live link: switch the computer on if it was off.
+    if (!kvm.enabled.contains(widget.peerId)) {
+      kvm.setEnabled(widget.peerId, true);
+    }
+    unawaited(kvm.watch(widget.peerId, true));
+    _subs
+      ..add(
+        kvm.frames.where((id) => id == widget.peerId).listen((_) {
+          _frames++;
+          if (mounted) setState(() {});
+        }),
+      )
+      ..add(kvm.changes.listen((_) => mounted ? setState(() {}) : null));
+    _fpsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      _fps = _frames;
+      _frames = 0;
+    });
+  }
+
+  @override
+  void dispose() {
+    for (final s in _subs) {
+      unawaited(s.cancel());
+    }
+    _fpsTimer?.cancel();
+    for (final b in _down) {
+      unawaited(kvm.viewButton(widget.peerId, b, false));
+    }
+    unawaited(kvm.watch(widget.peerId, false));
+    if (_pip) unawaited(ViewerWindow.pip(false));
+    if (_full) unawaited(ViewerWindow.fullscreen(false));
+    _focus.dispose();
+    super.dispose();
+  }
+
+  Future<void> _setPip(bool on) async {
+    if (on && _full) await _setFull(false);
+    await ViewerWindow.pip(on);
+    setState(() => _pip = on);
+  }
+
+  Future<void> _setFull(bool on) async {
+    if (on && _pip) await _setPip(false);
+    await ViewerWindow.fullscreen(on);
+    setState(() => _full = on);
+  }
+
+  // ------------------------------------------------------------- input
+
+  /// Local position in the picture → point on the other computer's desktop.
+  (double, double)? _remote(Offset local, Rect shown, List<double> rect) {
+    if (!shown.contains(local)) return null;
+    final fx = (local.dx - shown.left) / shown.width;
+    final fy = (local.dy - shown.top) / shown.height;
+    return (rect[0] + fx * rect[2], rect[1] + fy * rect[3]);
+  }
+
+  void _pointer(
+    Offset local,
+    Rect shown,
+    List<double> rect, {
+    bool force = false,
+  }) {
+    final at = _remote(local, shown, rect);
+    if (at == null || !_control) return;
+    // Pointer moves are sent at most ~120 times a second.
+    final now = DateTime.now();
+    if (!force && now.difference(_lastMove).inMilliseconds < 8) return;
+    _lastMove = now;
+    unawaited(kvm.viewPointer(widget.peerId, at.$1, at.$2));
+  }
+
+  static int _button(int buttons) {
+    if (buttons & kSecondaryMouseButton != 0) return 1;
+    if (buttons & kMiddleMouseButton != 0) return 2;
+    if (buttons & kBackMouseButton != 0) return 3;
+    if (buttons & kForwardMouseButton != 0) return 4;
+    return 0;
+  }
+
+  KeyEventResult _onKey(FocusNode node, KeyEvent e) {
+    if (!_control) return KeyEventResult.ignored;
+    final usage = e.physicalKey.usbHidUsage;
+    if (usage >> 16 != 0x07)
+      return KeyEventResult.ignored; // not a keyboard key
+    final hid = usage & 0xFFFF;
+    if (e is KeyDownEvent || e is KeyRepeatEvent) {
+      unawaited(kvm.viewKey(widget.peerId, hid, true));
+    } else if (e is KeyUpEvent) {
+      unawaited(kvm.viewKey(widget.peerId, hid, false));
+    }
+    return KeyEventResult.handled;
+  }
+
+  // ------------------------------------------------------------- UI
+
+  Widget _picture(ScreenFrame f) {
+    return LayoutBuilder(
+      builder: (context, c) {
+        // Fit the picture (aspect of the shared desktop area) into the view.
+        final aspect = f.rect[2] / f.rect[3];
+        var w = c.maxWidth, h = w / aspect;
+        if (h > c.maxHeight) {
+          h = c.maxHeight;
+          w = h * aspect;
+        }
+        final shown = Rect.fromLTWH(
+          (c.maxWidth - w) / 2,
+          (c.maxHeight - h) / 2,
+          w,
+          h,
+        );
+        return Listener(
+          behavior: HitTestBehavior.opaque,
+          onPointerHover: (e) => _pointer(e.localPosition, shown, f.rect),
+          onPointerMove: (e) => _pointer(e.localPosition, shown, f.rect),
+          onPointerDown: (e) {
+            _focus.requestFocus();
+            if (!_control || _remote(e.localPosition, shown, f.rect) == null) {
+              return;
+            }
+            _pointer(e.localPosition, shown, f.rect, force: true);
+            final b = e.kind == PointerDeviceKind.touch
+                ? 0
+                : _button(e.buttons);
+            _down.add(b);
+            unawaited(kvm.viewButton(widget.peerId, b, true));
+          },
+          onPointerUp: (e) {
+            for (final b in _down.toList()) {
+              unawaited(kvm.viewButton(widget.peerId, b, false));
+            }
+            _down.clear();
+          },
+          onPointerSignal: (e) {
+            if (e is PointerScrollEvent && _control) {
+              _pointer(e.localPosition, shown, f.rect, force: true);
+              unawaited(
+                kvm.viewWheel(
+                  widget.peerId,
+                  -e.scrollDelta.dx,
+                  -e.scrollDelta.dy,
+                ),
+              );
+            }
+          },
+          child: Stack(
+            children: [
+              Positioned.fromRect(
+                rect: shown,
+                child: Image.memory(
+                  f.jpeg,
+                  gaplessPlayback: true,
+                  fit: BoxFit.fill,
+                  filterQuality: FilterQuality.medium,
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _waiting(ColorScheme cs) {
+    final err = peer.viewError;
+    final connected = peer.connected;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (err == null) const CircularProgressIndicator(),
+            if (err != null)
+              Icon(Icons.desktop_access_disabled, size: 48, color: cs.error),
+            const SizedBox(height: 16),
+            Text(
+              err ??
+                  (connected
+                      ? 'Väntar på bild från $name…'
+                      : 'Ansluter till $name…'),
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.white70),
+            ),
+            if (err != null) ...[
+              const SizedBox(height: 12),
+              FilledButton(
+                onPressed: () => kvm.watch(widget.peerId, true),
+                child: const Text('Försök igen'),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _toolbar() {
+    final desktop = ViewerWindow.supported;
+    return Material(
+      color: Colors.black54,
+      borderRadius: BorderRadius.circular(8),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IconButton(
+            tooltip: _control
+                ? 'Styr (klicka för att bara titta)'
+                : 'Bara titta',
+            color: Colors.white,
+            icon: Icon(_control ? Icons.mouse : Icons.visibility),
+            onPressed: () => setState(() => _control = !_control),
+          ),
+          if (desktop)
+            IconButton(
+              tooltip: _pip ? 'Större fönster' : 'Bild-i-bild (alltid överst)',
+              color: Colors.white,
+              icon: Icon(
+                _pip ? Icons.open_in_full : Icons.picture_in_picture_alt,
+              ),
+              onPressed: () => _setPip(!_pip),
+            ),
+          if (desktop)
+            IconButton(
+              tooltip: _full ? 'Avsluta helskärm' : 'Helskärm',
+              color: Colors.white,
+              icon: Icon(_full ? Icons.fullscreen_exit : Icons.fullscreen),
+              onPressed: () => _setFull(!_full),
+            ),
+          IconButton(
+            tooltip: 'Stäng',
+            color: Colors.white,
+            icon: const Icon(Icons.close),
+            onPressed: () => Navigator.of(context).maybePop(),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final f = peer.frame;
+    final bare = _pip || _full;
+    final body = Focus(
+      focusNode: _focus,
+      autofocus: true,
+      onKeyEvent: _onKey,
+      child: MouseRegion(
+        onEnter: (_) => setState(() => _hover = true),
+        onExit: (_) => setState(() => _hover = false),
+        child: Stack(
+          children: [
+            Positioned.fill(child: f == null ? _waiting(cs) : _picture(f)),
+            // Controls: always in the normal view, on hover in PiP/full screen.
+            if (!bare || _hover)
+              Positioned(top: 8, right: 8, child: _toolbar()),
+            if (!bare && f != null)
+              Positioned(
+                left: 12,
+                bottom: 8,
+                child: Text(
+                  '$_fps bilder/s',
+                  style: const TextStyle(color: Colors.white54, fontSize: 11),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: bare
+          ? null
+          : AppBar(
+              title: Text('$name – skärm'),
+              backgroundColor: Colors.black,
+              foregroundColor: Colors.white,
+            ),
+      body: SafeArea(child: body),
+    );
+  }
+}

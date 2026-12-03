@@ -13,6 +13,8 @@ import 'core/transfer.dart';
 import 'core/updater.dart';
 import 'update_service.dart';
 import 'kvm_page.dart';
+import 'input_backend.dart';
+import 'screen_view_page.dart';
 
 final app = AppState();
 
@@ -456,7 +458,9 @@ class _HomePageState extends State<HomePage> {
           ),
           if (app.kvm != null)
             IconButton(
-              tooltip: 'Mus & tangentbord',
+              tooltip: ChannelInputBackend.supported
+                  ? 'Mus, tangentbord & skärm'
+                  : 'Datorer – se och styra skärmar',
               icon: Icon(
                 app.kvm!.connected ? Icons.mouse : Icons.mouse_outlined,
               ),
@@ -483,6 +487,7 @@ class _HomePageState extends State<HomePage> {
           child: ListView(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
             children: [
+              if (app.kvm?.watchers.isNotEmpty ?? false) _sharingBanner(cs),
               Card(
                 child: Padding(
                   padding: const EdgeInsets.all(16),
@@ -584,15 +589,55 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _peerTile(Peer p) => Card(
-    child: ListTile(
-      leading: CircleAvatar(child: Icon(_osIcon(p.os))),
-      title: Text(p.name),
-      subtitle: Text('${p.address.address} · ${_osName(p.os)}'),
-      trailing: const Icon(Icons.send),
-      onTap: () => _sendMenu(p.address, p.port, p.name),
-    ),
-  );
+  /// Always visible while another device sees this screen.
+  Widget _sharingBanner(ColorScheme cs) {
+    final kvm = app.kvm!;
+    final who = kvm.watchers.map((id) => kvm.pairs[id]?.name ?? id).join(', ');
+    return Card(
+      color: cs.tertiaryContainer,
+      child: ListTile(
+        leading: Icon(Icons.screen_share, color: cs.onTertiaryContainer),
+        title: Text(
+          '$who ser och kan styra din skärm',
+          style: TextStyle(color: cs.onTertiaryContainer),
+        ),
+        trailing: FilledButton(
+          onPressed: kvm.stopSharing,
+          child: const Text('Stoppa'),
+        ),
+      ),
+    );
+  }
+
+  Widget _peerTile(Peer p) {
+    final paired = app.kvm?.pairs.containsKey(p.id) ?? false;
+    final canShow = paired && (p.os == 'macos' || p.os == 'windows');
+    return Card(
+      child: ListTile(
+        leading: CircleAvatar(child: Icon(_osIcon(p.os))),
+        title: Text(p.name),
+        subtitle: Text('${p.address.address} · ${_osName(p.os)}'),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (canShow)
+              IconButton(
+                tooltip: 'Visa och styra skärmen',
+                icon: const Icon(Icons.screen_share_outlined),
+                onPressed: () => Navigator.push(
+                  context,
+                  MaterialPageRoute<void>(
+                    builder: (_) => ScreenViewPage(app: app, peerId: p.id),
+                  ),
+                ),
+              ),
+            const Icon(Icons.send),
+          ],
+        ),
+        onTap: () => _sendMenu(p.address, p.port, p.name),
+      ),
+    );
+  }
 }
 
 class _Header extends StatelessWidget {

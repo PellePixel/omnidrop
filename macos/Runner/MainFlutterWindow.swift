@@ -1,9 +1,29 @@
 import ApplicationServices
 import Cocoa
 import FlutterMacOS
+import ScreenCaptureKit
 
 class MainFlutterWindow: NSWindow {
   private var input: InputController?
+  private var windowChannel: FlutterMethodChannel?
+  private var framBeforePip: NSRect?
+
+  /// Picture-in-picture: a small always-on-top window in the corner.
+  private func setPip(_ on: Bool) {
+    if on {
+      if framBeforePip == nil { framBeforePip = frame }
+      level = .floating
+      collectionBehavior.insert([.canJoinAllSpaces, .fullScreenAuxiliary])
+      let vf = (screen ?? NSScreen.main)?.visibleFrame ?? frame
+      let w: CGFloat = 480, h: CGFloat = 300
+      setFrame(NSRect(x: vf.maxX - w - 16, y: vf.minY + 16, width: w, height: h), display: true, animate: true)
+    } else {
+      level = .normal
+      collectionBehavior.remove(.canJoinAllSpaces)
+      if let f = framBeforePip { setFrame(f, display: true, animate: true) }
+      framBeforePip = nil
+    }
+  }
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -31,6 +51,23 @@ class MainFlutterWindow: NSWindow {
           options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
       result(urls.map { $0.path })
     }
+
+    let win = FlutterMethodChannel(name: "omnidrop/window", binaryMessenger: messenger)
+    win.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else { return }
+      let on = (call.arguments as? [String: Any])?["on"] as? Bool ?? false
+      switch call.method {
+      case "pip":
+        self.setPip(on)
+        result(nil)
+      case "fullscreen":
+        if on != self.styleMask.contains(.fullScreen) { self.toggleFullScreen(nil) }
+        result(nil)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    windowChannel = win
 
     input = InputController(
       channel: FlutterMethodChannel(name: "omnidrop/input", binaryMessenger: messenger))
@@ -159,6 +196,15 @@ final class InputController {
         result(1.0)
       case "stopRemote":
         self.stopRemote(at: CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0))
+        result(nil)
+      case "startCapture":
+        self.startCapture(
+          maxWidth: a["maxWidth"] as? Int ?? 1600, fps: a["fps"] as? Int ?? 20, result: result)
+      case "stopCapture":
+        self.stopCapture()
+        result(nil)
+      case "pointTo":
+        self.injectPoint(CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0))
         result(nil)
       case "warpTo":
         let p = self.inside(CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0))
@@ -535,6 +581,58 @@ final class InputController {
     post(e)
   }
 
+  /// Viewer clicked/moved at an absolute point of our desktop.
+  private func injectPoint(_ want: CGPoint) {
+    let p = clampToScreens(want)
+    let type: CGEventType
+    let btn: CGMouseButton
+    if heldButtons.contains(0) {
+      (type, btn) = (.leftMouseDragged, .left)
+    } else if heldButtons.contains(1) {
+      (type, btn) = (.rightMouseDragged, .right)
+    } else if !heldButtons.isEmpty {
+      (type, btn) = (.otherMouseDragged, .center)
+    } else {
+      (type, btn) = (.mouseMoved, .left)
+    }
+    injPos = p
+    injTime = ProcessInfo.processInfo.systemUptime
+    post(mouseEvent(type: type, at: p, button: btn))
+  }
+
+  // MARK: - Screen sharing
+
+  private var streamer: AnyObject?
+
+  private func startCapture(maxWidth: Int, fps: Int, result: @escaping FlutterResult) {
+    guard #available(macOS 12.3, *) else {
+      result("Skärmdelning kräver macOS 12.3 eller senare")
+      return
+    }
+    if !CGPreflightScreenCaptureAccess() {
+      CGRequestScreenCaptureAccess()  // shows the system prompt once
+      result(
+        "Macen behöver behörigheten Skärminspelning: Systeminställningar → Integritet och "
+          + "säkerhet → Skärm- och systemljudinspelning → slå på OmniDrop, och starta om OmniDrop.")
+      return
+    }
+    stopCapture()
+    let s = ScreenStreamer(maxWidth: maxWidth, fps: fps) { [weak self] jpg, rect in
+      self?.emit([
+        "t": "frame",
+        "data": FlutterStandardTypedData(bytes: jpg),
+        "rect": [rect.minX, rect.minY, rect.width, rect.height],
+      ])
+    }
+    streamer = s
+    s.start { err in result(err) }
+  }
+
+  private func stopCapture() {
+    if #available(macOS 12.3, *), let s = streamer as? ScreenStreamer { s.stop() }
+    streamer = nil
+  }
+
   private func injectButton(_ b: Int, down: Bool) {
     // Click where our last injected move put the cursor, not where the
     // system position still lags behind.
@@ -602,5 +700,95 @@ final class InputController {
     }
     e.flags = modFlags
     post(e)
+  }
+}
+
+
+/// Captures the main display with ScreenCaptureKit and hands out JPEGs.
+@available(macOS 12.3, *)
+final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
+  init(maxWidth: Int, fps: Int, onFrame: @escaping (Data, CGRect) -> Void) {
+    self.maxWidth = maxWidth
+    self.fps = max(1, fps)
+    self.onFrame = onFrame
+  }
+
+  private let maxWidth: Int
+  private let fps: Int
+  private let onFrame: (Data, CGRect) -> Void
+  private let queue = DispatchQueue(label: "omnidrop.capture")
+  private let ctx = CIContext(options: [.useSoftwareRenderer: false])
+  private var stream: SCStream?
+  private var bounds = CGRect.zero
+
+  func start(done: @escaping (String?) -> Void) {
+    SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) {
+      [weak self] content, error in
+      guard let self = self else { return }
+      guard
+        let content = content,
+        let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() })
+          ?? content.displays.first
+      else {
+        DispatchQueue.main.async { done("Hittade ingen skärm att dela (\(error?.localizedDescription ?? "?"))") }
+        return
+      }
+      self.bounds = CGDisplayBounds(display.displayID)
+      let k = min(1.0, Double(self.maxWidth) / Double(self.bounds.width))
+      let cfg = SCStreamConfiguration()
+      // Even sizes keep the JPEG encoder happy.
+      cfg.width = Int(Double(self.bounds.width) * k) & ~1
+      cfg.height = Int(Double(self.bounds.height) * k) & ~1
+      cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(self.fps))
+      cfg.pixelFormat = kCVPixelFormatType_32BGRA
+      cfg.showsCursor = true
+      cfg.queueDepth = 3
+      let s = SCStream(
+        filter: SCContentFilter(display: display, excludingWindows: []),
+        configuration: cfg, delegate: self)
+      do {
+        try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.queue)
+      } catch {
+        DispatchQueue.main.async { done("Kunde inte starta skärmfångst: \(error.localizedDescription)") }
+        return
+      }
+      self.stream = s
+      s.startCapture { err in
+        DispatchQueue.main.async {
+          done(err.map { "Kunde inte starta skärmfångst: \($0.localizedDescription)" })
+        }
+      }
+    }
+  }
+
+  func stop() {
+    stream?.stopCapture { _ in }
+    stream = nil
+  }
+
+  func stream(
+    _ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType
+  ) {
+    guard type == .screen, sb.isValid, let pb = sb.imageBuffer else { return }
+    // Only pictures with new content (idle frames repeat the last one).
+    if let info = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false)
+      as? [[SCStreamFrameInfo: Any]],
+      let raw = info.first?[.status] as? Int,
+      SCFrameStatus(rawValue: raw) != .complete
+    {
+      return
+    }
+    let image = CIImage(cvPixelBuffer: pb)
+    guard
+      let jpg = ctx.jpegRepresentation(
+        of: image, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+        options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.6])
+    else { return }
+    let rect = bounds
+    DispatchQueue.main.async { self.onFrame(jpg, rect) }
+  }
+
+  func stream(_ stream: SCStream, didStopWithError error: Error) {
+    self.stream = nil
   }
 }

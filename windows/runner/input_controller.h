@@ -6,6 +6,8 @@
 #include <flutter/method_channel.h>
 #include <windows.h>
 
+#include "screen_capture.h"
+
 #include <atomic>
 #include <deque>
 #include <future>
@@ -68,6 +70,7 @@ class InputController {
   std::string VirtualDevice() const;
 
   void InjectMove(double dx, double dy);
+  void InjectPoint(double x, double y);  // absolute (screen viewer)
   void InjectButton(int b, bool down);
   void InjectWheel(double dx, double dy);
   void InjectKey(int code, bool down);
@@ -111,6 +114,9 @@ class InputController {
   std::set<int> local_buttons_;
 
   HANDLE vdd_process_ = nullptr;  // elevated driver install in progress
+
+  // Screen sharing (someone is watching this PC).
+  std::unique_ptr<ScreenCapture> capture_;
 
   // Platform thread only.
   double move_rest_x_ = 0, move_rest_y_ = 0;

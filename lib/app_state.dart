@@ -100,10 +100,10 @@ class AppState {
       addresses = await localAddresses();
     });
 
-    if (ChannelInputBackend.supported) {
-      _kvmFile = File('${support.path}/kvm.json');
-      await _startKvm();
-    }
+    // Every device pairs and can watch/control other screens; only macOS
+    // and Windows can also share their own mouse, keyboard and screen.
+    _kvmFile = File('${support.path}/kvm.json');
+    await _startKvm();
 
     // Never restart for an update in the middle of something.
     updates = UpdateService(
@@ -121,12 +121,12 @@ class AppState {
   late final UpdateService updates;
 
   Future<void> _startKvm() async {
-    input = ChannelInputBackend();
+    input = ChannelInputBackend.supported ? ChannelInputBackend() : null;
     final k = KvmService(
       myId: id,
       myName: name,
       myOs: Platform.operatingSystem,
-      backend: input!,
+      backend: input ?? NullInputBackend(),
       addressOf: (peer) => discovery.peers[peer]?.address,
       confirmPairing: (o) async => await askPairing?.call(o) ?? false,
       persist: _saveKvm,

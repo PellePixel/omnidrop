@@ -154,6 +154,33 @@ class ChannelInputBackend implements InputBackend {
   }
 
   @override
+  Future<String?> startCapture({int maxWidth = 1600, int fps = 20}) async {
+    try {
+      return await _ch.invokeMethod<String>('startCapture', {
+        'maxWidth': maxWidth,
+        'fps': fps,
+      });
+    } on MissingPluginException {
+      return 'Skärmdelning stöds inte på den här enheten';
+    } on PlatformException catch (e) {
+      return e.message;
+    }
+  }
+
+  @override
+  Future<void> stopCapture() async {
+    try {
+      await _ch.invokeMethod('stopCapture');
+    } on Object {
+      // not supported
+    }
+  }
+
+  @override
+  Future<void> pointTo(double x, double y) =>
+      _ch.invokeMethod('pointTo', {'x': x, 'y': y});
+
+  @override
   Future<void> move(double dx, double dy) =>
       _ch.invokeMethod('move', {'dx': dx, 'dy': dy});
 
@@ -168,4 +195,53 @@ class ChannelInputBackend implements InputBackend {
   @override
   Future<void> key(int code, bool down) =>
       _ch.invokeMethod('key', {'code': code, 'd': down});
+}
+
+/// For devices that can't share mouse/keyboard (phones, Linux for now):
+/// they can still pair, watch and control other computers' screens.
+class NullInputBackend implements InputBackend {
+  @override
+  Stream<Map<String, dynamic>> get events => const Stream.empty();
+  @override
+  Future<bool> start() async => false;
+  @override
+  Future<List<List<double>>> screens() async => [];
+  @override
+  Future<double> unitScale() async => 1;
+  @override
+  Future<void> arm(List<List<double>> peerRects) async {}
+  @override
+  Future<void> stopRemote(double x, double y) async {}
+  @override
+  Future<void> warpTo(double x, double y) async {}
+  @override
+  Future<List<List<double>>> virtualScreens() async => [];
+  @override
+  Future<bool> setVirtual({
+    required bool enable,
+    List<List<double>> sizes = const [],
+    String name = '',
+    String? monitor,
+  }) async => false;
+  @override
+  Future<List<Map<String, dynamic>>> monitors() async => [];
+  @override
+  Future<void> placeVirtual(List<List<double>> origins) async {}
+  @override
+  Future<Map<String, dynamic>> debug() async => {};
+  @override
+  Future<String?> startCapture({int maxWidth = 1600, int fps = 20}) async =>
+      'Skärmdelning stöds inte på den här enheten';
+  @override
+  Future<void> stopCapture() async {}
+  @override
+  Future<void> pointTo(double x, double y) async {}
+  @override
+  Future<void> move(double dx, double dy) async {}
+  @override
+  Future<void> button(int b, bool down) async {}
+  @override
+  Future<void> wheel(double dx, double dy) async {}
+  @override
+  Future<void> key(int code, bool down) async {}
 }

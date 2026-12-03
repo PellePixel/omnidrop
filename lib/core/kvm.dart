@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'keymap.dart';
 import 'secure_link.dart';
@@ -63,6 +64,18 @@ abstract class InputBackend {
 
   /// Native state for diagnostics.
   Future<Map<String, dynamic>> debug() async => {};
+
+  // ---- Screen sharing (default: not available on this platform) ----
+
+  /// Starts sending {t: frame, data: JPEG bytes, rect: [x, y, w, h]} events
+  /// (rect = the desktop area the picture shows, in our coordinates).
+  /// Returns null on success, else a reason to show the viewer.
+  Future<String?> startCapture({int maxWidth = 1600, int fps = 20}) async =>
+      'Skärmdelning stöds inte på den här enheten';
+  Future<void> stopCapture() async {}
+
+  /// Moves the cursor to an absolute desktop point (viewer clicks there).
+  Future<void> pointTo(double x, double y) async {}
 
   Future<void> move(double dx, double dy);
   Future<void> button(int b, bool down);
@@ -174,10 +187,26 @@ class PeerState {
   /// Its diagnostics, fetched over the link (for troubleshooting).
   Map<String, dynamic>? diagnostics;
 
+  /// Screen sharing: it is watching our screen / we are watching its screen.
+  bool watchingUs = false;
+  bool frameInFlight = false;
+  bool watched = false;
+  ScreenFrame? frame;
+  String? viewError;
+
   bool get connected => link != null;
 }
 
 enum KvmRole { idle, controlling, controlled }
+
+/// One picture of another computer's screen.
+class ScreenFrame {
+  ScreenFrame(this.jpeg, this.rect);
+  final Uint8List jpeg;
+
+  /// The desktop area shown, in that computer's coordinates.
+  final List<double> rect;
+}
 
 class KvmService {
   KvmService({
@@ -301,6 +330,145 @@ class KvmService {
   final _changes = StreamController<void>.broadcast();
   Stream<void> get changes => _changes.stream;
   void _notify() => _changes.add(null);
+
+  /// New pictures from computers we are watching (peer id).
+  final _frames = StreamController<String>.broadcast();
+  Stream<String> get frames => _frames.stream;
+
+  /// Computers currently watching our screen.
+  List<String> get watchers => [
+    for (final p in _peers.values)
+      if (p.watchingUs && p.connected) p.id,
+  ];
+  bool _capturing = false;
+
+  /// Stops everyone watching our screen.
+  Future<void> stopSharing() async {
+    for (final id in watchers) {
+      peer(id).watchingUs = false;
+      await peer(id).link
+          ?.send({'t': 'viewerr', 'error': 'Delningen stoppades på $myName'});
+    }
+    await _updateCapture();
+    _notify();
+  }
+
+  /// Starts/stops watching [peerId]'s screen.
+  Future<void> watch(String peerId, bool on) async {
+    final p = peer(peerId);
+    p
+      ..watched = on
+      ..viewError = null;
+    if (!on) p.frame = null;
+    await p.link?.send({'t': 'view', 'on': on});
+    _notify();
+  }
+
+  /// Viewer → watched computer: pointer at an absolute point of its desktop,
+  /// buttons, wheel and keys (as USB HID usages).
+  Future<void> viewPointer(String peerId, double x, double y) =>
+      peer(peerId).link?.send({'t': 'vptr', 'x': x, 'y': y}) ?? Future.value();
+  Future<void> viewButton(String peerId, int b, bool down) =>
+      peer(peerId).link?.send({'t': 'vbtn', 'b': b, 'd': down}) ??
+      Future.value();
+  Future<void> viewWheel(String peerId, double dx, double dy) =>
+      peer(peerId).link?.send({'t': 'vwheel', 'dx': dx, 'dy': dy}) ??
+      Future.value();
+  Future<void> viewKey(String peerId, int hid, bool down) =>
+      peer(peerId).link?.send({'t': 'vkey', 'hid': hid, 'd': down}) ??
+      Future.value();
+
+  /// Starts or stops our capture depending on whether anyone is watching.
+  Future<void> _updateCapture() async {
+    final want = watchers.isNotEmpty;
+    if (want == _capturing) return;
+    if (want) {
+      final err = await backend.startCapture();
+      if (err != null) {
+        _log('skärmdelning: $err');
+        for (final id in watchers) {
+          peer(id).watchingUs = false;
+          await peer(id).link?.send({'t': 'viewerr', 'error': err});
+        }
+        _notify();
+        return;
+      }
+      _capturing = true;
+      _log('delar skärmen med ${watchers.map(_name).join(', ')}');
+    } else {
+      _capturing = false;
+      await backend.stopCapture();
+      _log('slutar dela skärmen');
+    }
+    _notify();
+  }
+
+  /// Sends a captured picture to everyone watching who is ready for one
+  /// (one in flight each, so a slow viewer only gets fewer pictures).
+  Future<void> _sendFrame(Map<String, dynamic> e) async {
+    final data = e['data'];
+    if (data is! Uint8List) return;
+    final rect = [for (final v in e['rect'] as List) (v as num).toDouble()];
+    for (final id in watchers) {
+      final p = peer(id);
+      if (p.frameInFlight) continue;
+      p.frameInFlight = true;
+      unawaited(
+        p.link
+                ?.send({'t': 'frame', 'jpg': base64Encode(data), 'rect': rect})
+                .catchError((Object _) => p.frameInFlight = false) ??
+            Future.value(),
+      );
+    }
+  }
+
+  Future<void> _onViewMessage(String from, Map<String, dynamic> m) async {
+    final p = peer(from);
+    switch (m['t']) {
+      case 'view':
+        p
+          ..watchingUs = m['on'] == true
+          ..frameInFlight = false;
+        await _updateCapture();
+        _notify();
+      case 'frame':
+        p.frame = ScreenFrame(base64Decode(m['jpg'] as String), [
+          for (final v in m['rect'] as List) (v as num).toDouble(),
+        ]);
+        await p.link?.send({'t': 'vack'});
+        _frames.add(from);
+      case 'vack':
+        p.frameInFlight = false;
+      case 'viewerr':
+        p
+          ..viewError = m['error'] as String?
+          ..watched = false;
+        _notify();
+      case 'vptr':
+        if (p.watchingUs) {
+          await backend.pointTo(
+            (m['x'] as num).toDouble(),
+            (m['y'] as num).toDouble(),
+          );
+        }
+      case 'vbtn':
+        if (p.watchingUs) await backend.button(m['b'] as int, m['d'] as bool);
+      case 'vwheel':
+        if (p.watchingUs) {
+          await backend.wheel(
+            (m['dx'] as num).toDouble(),
+            (m['dy'] as num).toDouble(),
+          );
+        }
+      case 'vkey':
+        if (p.watchingUs) {
+          final os = pairs[from]?.os ?? '';
+          final hid = remapModifiers(m['hid'] as int, fromOs: os, toOs: myOs);
+          final code = fromHid(myOs, hid);
+          if (code != null) await backend.key(code, m['d'] as bool);
+        }
+    }
+  }
 
   ServerSocket? _server;
   Timer? _timer;
@@ -1086,6 +1254,8 @@ class KvmService {
     await link.send({'t': 'ready', 'ok': nativeReady});
     await link.send({'t': 'screens', 'screens': myScreens, 'scale': myScale});
     await link.send({'t': 'diag?'});
+    // Keep watching its screen across reconnects.
+    if (p.watched) await link.send({'t': 'view', 'on': true});
     await _arm();
   }
 
@@ -1113,8 +1283,12 @@ class KvmService {
     if (p != null && p.link == link) {
       p
         ..link = null
-        ..ready = false;
+        ..ready = false
+        ..watchingUs = false
+        ..frameInFlight = false
+        ..watched = false;
       _log('anslutningen till ${link.peerName} bröts');
+      await _updateCapture();
       if (target == link.peerId || controller == link.peerId) {
         await _dropRole();
       }
@@ -1180,6 +1354,7 @@ class KvmService {
   // ------------------------------------------------- events from this machine
 
   Future<void> _onLocalEvent(Map<String, dynamic> e) async {
+    if (e['t'] == 'frame') return _sendFrame(e);
     final link = _linkOf(target);
     switch (e['t']) {
       case 'edge':
@@ -1264,7 +1439,12 @@ class KvmService {
 
   // ------------------------------------------------- messages from peers
 
+  static const _viewTypes = {
+    'view', 'frame', 'vack', 'viewerr', 'vptr', 'vbtn', 'vwheel', 'vkey', //
+  };
+
   Future<void> _onRemote(String from, Map<String, dynamic> m) async {
+    if (_viewTypes.contains(m['t'])) return _onViewMessage(from, m);
     final pair = pairs[from];
     final p = peer(from);
     final fromLink = p.link;

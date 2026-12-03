@@ -102,6 +102,7 @@ void ScreenCapture::Run(int max_width, int fps) {
   void* bits = nullptr;
   int dib_w = 0, dib_h = 0;
   HGDIOBJ original = nullptr;
+  int still_frames = 0;
   std::vector<uint8_t> previous;
   auto last_key = std::chrono::steady_clock::now();
   std::vector<uint8_t> jpeg;
@@ -147,8 +148,10 @@ void ScreenCapture::Run(int max_width, int fps) {
     if (dib && bits) {
       SetStretchBltMode(mem, HALFTONE);
       SetBrushOrgEx(mem, 0, 0, nullptr);
-      StretchBlt(mem, 0, 0, w, h, screen, u.left, u.top, uw, uh,
-                 SRCCOPY | CAPTUREBLT);
+      // No CAPTUREBLT: with the compositor on (Windows 8+) the screen DC
+      // already includes layered windows, and CAPTUREBLT makes the cursor
+      // flicker and the grab much slower.
+      StretchBlt(mem, 0, 0, w, h, screen, u.left, u.top, uw, uh, SRCCOPY);
 
       // The real cursor isn't part of a screen grab: draw it in.
       CURSORINFO ci{};
@@ -198,6 +201,7 @@ void ScreenCapture::Run(int max_width, int fps) {
         }
       }
       const bool changed = key || y1 > y0;
+      still_frames = changed ? 0 : still_frames + 1;
       if (changed) {
         if (!key) {
           // JPEG works in 16-pixel blocks: align so patches fit seamlessly.
@@ -226,8 +230,13 @@ void ScreenCapture::Run(int max_width, int fps) {
       }
     }
 
+    // A still screen: look less often (5 times a second) until it changes,
+    // instead of copying the whole desktop 20-30 times a second for nothing.
+    const auto pace = still_frames > 30 ? std::max(interval,
+                                                   std::chrono::milliseconds(200))
+                                        : interval;
     const auto spent = std::chrono::steady_clock::now() - started;
-    if (spent < interval) std::this_thread::sleep_for(interval - spent);
+    if (spent < pace) std::this_thread::sleep_for(pace - spent);
   }
 
   if (dib) {

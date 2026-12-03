@@ -87,6 +87,10 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
   bool _enabledByUs = false;
   String? _startError;
 
+  // Zoom on phones (a desktop is hard to read and hit at phone size).
+  double _zoom = 1;
+  Offset _pan = Offset.zero;
+
   // Two-finger scrolling on touch screens.
   final _touches = <int, Offset>{};
   bool _scrolling = false;
@@ -376,12 +380,30 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
           h = c.maxHeight;
           w = h * aspect;
         }
-        final shown = Rect.fromLTWH(
+        var shown = Rect.fromLTWH(
           (c.maxWidth - w) / 2,
           (c.maxHeight - h) / 2,
           w,
           h,
         );
+        // Zoomed in (phones): a bigger picture, moved by _pan but never
+        // past its edges.
+        if (_zoom > 1) {
+          final zw = w * _zoom, zh = h * _zoom;
+          double place(double size, double view, double pan) {
+            if (size <= view) return (view - size) / 2;
+            return ((view - size) / 2 + pan).clamp(view - size, 0.0);
+          }
+
+          final left = place(zw, c.maxWidth, _pan.dx);
+          final top = place(zh, c.maxHeight, _pan.dy);
+          // Keep _pan within what can be shown, so moving back is direct.
+          _pan = Offset(
+            left - (c.maxWidth - zw) / 2,
+            top - (c.maxHeight - zh) / 2,
+          );
+          shown = Rect.fromLTWH(left, top, zw, zh);
+        }
         return Listener(
           behavior: HitTestBehavior.opaque,
           onPointerHover: (e) => _pointer(e.localPosition, shown, rect),
@@ -390,6 +412,13 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
                 _touches.containsKey(e.pointer)) {
               _touches[e.pointer] = e.localPosition;
               if (_scrolling) {
+                // Zoomed in: two fingers move the view instead.
+                if (_zoom > 1) {
+                  if (e.pointer == _touches.keys.first) {
+                    setState(() => _pan += e.delta);
+                  }
+                  return;
+                }
                 // Two fingers: scroll, in the other computer's units.
                 if (_control && e.pointer == _touches.keys.first) {
                   final k = rect[2] / shown.width;
@@ -471,6 +500,7 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
             }
           },
           child: Stack(
+            clipBehavior: Clip.hardEdge,
             children: [
               Positioned.fromRect(
                 rect: shown,
@@ -533,6 +563,18 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (_phone && !widget.extend)
+            IconButton(
+              tooltip: _zoom > 1
+                  ? 'Zoom ${_zoom.round()}× (två fingrar flyttar)'
+                  : 'Zooma in',
+              color: Colors.white,
+              icon: Icon(_zoom >= 3 ? Icons.zoom_out_map : Icons.zoom_in),
+              onPressed: () => setState(() {
+                _zoom = _zoom >= 3 ? 1 : _zoom + 1;
+                _pan = Offset.zero;
+              }),
+            ),
           IconButton(
             tooltip: _control
                 ? 'Styr (klicka för att bara titta)'

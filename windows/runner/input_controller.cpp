@@ -797,6 +797,21 @@ LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,
       // Dropped a dragged window on the other computer: follow it there.
       if (g_instance->dragged_over_.exchange(false) && g_instance->armed_ &&
           g_instance->CachedVirtualRect(&vr) && PtInRect(&vr, m->pt)) {
+        // Only follow a window that was really dropped there (not a text
+        // selection or a slider): else back onto our own screens.
+        HWND under = GetAncestor(WindowFromPoint(m->pt), GA_ROOT);
+        RECT wr{};
+        DWORD owner = 0;
+        if (under) GetWindowThreadProcessId(under, &owner);
+        const bool window_there = under && owner != GetCurrentProcessId() &&
+                                  GetWindowRect(under, &wr) &&
+                                  PtInRect(&vr, POINT{(wr.left + wr.right) / 2,
+                                                      (wr.top + wr.bottom) / 2});
+        if (!window_there) {
+          const POINT back = g_instance->Inside(m->pt);
+          SetCursorPos(back.x, back.y);
+          return CallNextHookEx(nullptr, code, wparam, lparam);
+        }
         POINT cur = m->pt;
         if (g_instance->EnterRemote(cur)) g_instance->Emit(
             EncodableMap{{EncodableValue("t"), EncodableValue("edge")},

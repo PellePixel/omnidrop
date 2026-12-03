@@ -274,6 +274,10 @@ class PeerState {
 
   /// It understands pictures as raw bytes (see SecureLink.send).
   bool binary = false;
+
+  /// When we last heard anything from it (both sides ask each other for
+  /// diagnostics every 4 s, so a live link is never quiet for long).
+  DateTime lastHeard = DateTime.now();
 }
 
 enum KvmRole { idle, controlling, controlled }
@@ -1352,6 +1356,17 @@ class KvmService {
     await _ensureNative();
     if (myScreens.isEmpty) await _readScreens();
     if (++_ticks % 2 == 0) await _broadcast({'t': 'diag?'});
+    // A computer that went to sleep or lost the network doesn't close its
+    // connection: TCP keeps waiting for minutes. Quiet for 15 s = gone, so
+    // we reconnect as soon as it is back.
+    final now = DateTime.now();
+    for (final p in _peers.values) {
+      final link = p.link;
+      if (link != null && now.difference(p.lastHeard).inSeconds > 15) {
+        _log('${_name(p.id)} har varit tyst i 15 s – kopplar ner');
+        link.close();
+      }
+    }
     for (final id in enabledIds) {
       unawaited(_dial(id));
     }
@@ -1982,6 +1997,7 @@ class KvmService {
     final p = peer(id);
     final old = p.link;
     p.link = link;
+    p.lastHeard = DateTime.now();
     old?.close();
     final pair = pairs[id];
     if (pair != null) {
@@ -2050,6 +2066,7 @@ class KvmService {
       while (true) {
         final m = await link.receive();
         if (m == null) break;
+        _peers[link.peerId]?.lastHeard = DateTime.now();
         try {
           await _onRemote(link.peerId, m);
         } on Object catch (e) {

@@ -19,6 +19,23 @@ jobs:
           channel: stable
           cache: true
       - run: flutter build windows --release --build-name=1.0.${{ github.run_number }} --build-number=${{ github.run_number }} --dart-define=APP_BUILD=${{ github.run_number }}
+      - name: Provstart (släpper aldrig en version som inte startar)
+        shell: pwsh
+        run: |
+          $exe = "build\windows\x64\runner\Release\omnidrop.exe"
+          $p = Start-Process $exe -PassThru
+          $ok = $false
+          for ($i = 0; $i -lt 40 -and -not $ok; $i++) {
+            Start-Sleep -Seconds 1
+            if ($p.HasExited) { break }
+            $ok = (Test-NetConnection 127.0.0.1 -Port 47821 -WarningAction SilentlyContinue).TcpTestSucceeded
+          }
+          $crash = Join-Path $env:LOCALAPPDATA "omnidrop-crash.log"
+          if (Test-Path $crash) { Get-Content $crash }
+          if ($p.HasExited) { Write-Error "Appen avslutades vid start (kod $($p.ExitCode))"; exit 1 }
+          if (-not $ok) { Stop-Process $p -Force; Write-Error "Appen öppnade aldrig sin port"; exit 1 }
+          Write-Host "Appen startade och svarar"
+          Stop-Process $p -Force
       - name: Lägg med Virtual Display Driver (MIT, signerad av SignPath)
         shell: pwsh
         run: |

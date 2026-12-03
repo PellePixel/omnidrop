@@ -33,10 +33,12 @@ class Health {
     // (crash, killed, power off). Windows' native crash handler writes
     // the details next to it.
     final abrupt = wasRunning != null && exit == null;
-    String? crash;
+    String? crash, update;
     if (Platform.isWindows) {
       final local = Platform.environment['LOCALAPPDATA'];
       if (local != null) crash = read(File('$local\\omnidrop-crash.log'));
+      final temp = Platform.environment['TEMP'];
+      if (temp != null) update = read(File('$temp\\omnidrop-update.log'));
     }
     info = {
       'version': appVersion,
@@ -44,6 +46,7 @@ class Health {
       'lastExit': exit ?? (abrupt ? 'oväntat (startad $wasRunning)' : null),
       'lastCrash': ?crash,
       'errors': _tail(read(_errors), 8),
+      if (update != null) 'update': _tail(update, 6),
     };
     try {
       _exit?.deleteSync();

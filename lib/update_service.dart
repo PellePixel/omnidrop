@@ -101,17 +101,21 @@ class UpdateService {
 @echo off
 chcp 65001 >nul
 setlocal
+set "L=%TEMP%\\omnidrop-update.log"
+echo %DATE% %TIME% väntar på att appen stänger >> "%L%"
 :wait
 tasklist /FI "PID eq $pid" 2>nul | find "$pid" >nul && (ping -n 2 127.0.0.1 >nul & goto wait)
 set "T=%TEMP%\\omnidrop-update-%RANDOM%%RANDOM%"
 mkdir "%T%"
 tar -xf "${zip.path}" -C "%T%"
-if errorlevel 1 goto restart
+if errorlevel 1 (echo %TIME% uppackning misslyckades >> "%L%" & goto restart)
 robocopy "%T%" "$dir" /E /R:10 /W:1 /NFL /NDL /NJH /NJS /NP >nul
+echo %TIME% kopierat, robocopy %ERRORLEVEL% >> "%L%"
 rmdir /s /q "%T%"
 del "${zip.path}"
 :restart
-start "" "$exe"
+start "" /D "$dir" "$exe"
+echo %TIME% startar om, %ERRORLEVEL% >> "%L%"
 ''');
     await Process.start('cmd', [
       '/c',

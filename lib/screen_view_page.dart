@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
@@ -92,9 +93,9 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
     }
     _subs
       ..add(
-        kvm.frames.where((id) => id == widget.peerId).listen((_) {
-          _frames++;
-          if (mounted) setState(() {});
+        kvm.frames.where((e) => e.$1 == widget.peerId).listen((e) {
+          // In order: a part is painted onto the picture before it.
+          _paintChain = _paintChain.then((_) => _paint(e.$2));
         }),
       )
       ..add(
@@ -160,8 +161,60 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
     );
   }
 
+  // The picture shown: whole pictures replace it, changed parts are
+  // painted onto it.
+  ui.Image? _image;
+  ui.Image? _retired;
+  List<double>? _rect;
+  Future<void> _paintChain = Future.value();
+
+  Future<void> _paint(ScreenFrame f) async {
+    final ui.Image img;
+    try {
+      final codec = await ui.instantiateImageCodec(f.jpeg);
+      img = (await codec.getNextFrame()).image;
+      codec.dispose();
+    } on Object {
+      return;
+    }
+    if (!mounted) {
+      img.dispose();
+      return;
+    }
+    ui.Image next;
+    final base = _image, size = f.size, at = f.patch;
+    if (f.whole) {
+      next = img;
+    } else if (base == null ||
+        size == null ||
+        at == null ||
+        base.width != size[0] ||
+        base.height != size[1]) {
+      img.dispose(); // wait for the next whole picture
+      return;
+    } else {
+      final rec = ui.PictureRecorder();
+      Canvas(rec)
+        ..drawImage(base, Offset.zero, Paint())
+        ..drawImage(img, Offset(at[0].toDouble(), at[1].toDouble()), Paint());
+      final pic = rec.endRecording();
+      next = pic.toImageSync(size[0], size[1]);
+      pic.dispose();
+      img.dispose();
+    }
+    // The old picture may still be on screen this frame: free it later.
+    _retired?.dispose();
+    _retired = _image;
+    _image = next;
+    _rect = f.rect;
+    _frames++;
+    setState(() {});
+  }
+
   @override
   void dispose() {
+    _image?.dispose();
+    _retired?.dispose();
     if (widget.extend && _phone) {
       unawaited(_keepScreenOn(false));
       unawaited(
@@ -244,11 +297,11 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
 
   // ------------------------------------------------------------- UI
 
-  Widget _picture(ScreenFrame f) {
+  Widget _picture(ui.Image image, List<double> rect) {
     return LayoutBuilder(
       builder: (context, c) {
         // Fit the picture (aspect of the shared desktop area) into the view.
-        final aspect = f.rect[2] / f.rect[3];
+        final aspect = rect[2] / rect[3];
         var w = c.maxWidth, h = w / aspect;
         if (h > c.maxHeight) {
           h = c.maxHeight;
@@ -262,7 +315,7 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
         );
         return Listener(
           behavior: HitTestBehavior.opaque,
-          onPointerHover: (e) => _pointer(e.localPosition, shown, f.rect),
+          onPointerHover: (e) => _pointer(e.localPosition, shown, rect),
           onPointerMove: (e) {
             if (e.kind == PointerDeviceKind.touch &&
                 _touches.containsKey(e.pointer)) {
@@ -270,7 +323,7 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
               if (_scrolling) {
                 // Two fingers: scroll, in the other computer's units.
                 if (_control && e.pointer == _touches.keys.first) {
-                  final k = f.rect[2] / shown.width;
+                  final k = rect[2] / shown.width;
                   unawaited(
                     kvm.viewWheel(
                       widget.peerId,
@@ -282,7 +335,7 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
                 return;
               }
             }
-            _pointer(e.localPosition, shown, f.rect);
+            _pointer(e.localPosition, shown, rect);
           },
           onPointerCancel: (e) {
             _touches.remove(e.pointer);
@@ -302,10 +355,10 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
                 return;
               }
             }
-            if (!_control || _remote(e.localPosition, shown, f.rect) == null) {
+            if (!_control || _remote(e.localPosition, shown, rect) == null) {
               return;
             }
-            _pointer(e.localPosition, shown, f.rect, force: true);
+            _pointer(e.localPosition, shown, rect, force: true);
             final b = e.kind == PointerDeviceKind.touch
                 ? 0
                 : _button(e.buttons);
@@ -322,7 +375,7 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
           },
           onPointerSignal: (e) {
             if (e is PointerScrollEvent && _control) {
-              _pointer(e.localPosition, shown, f.rect, force: true);
+              _pointer(e.localPosition, shown, rect, force: true);
               unawaited(
                 kvm.viewWheel(
                   widget.peerId,
@@ -336,9 +389,8 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
             children: [
               Positioned.fromRect(
                 rect: shown,
-                child: Image.memory(
-                  f.jpeg,
-                  gaplessPlayback: true,
+                child: RawImage(
+                  image: image,
                   fit: BoxFit.fill,
                   filterQuality: FilterQuality.medium,
                 ),
@@ -434,7 +486,7 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final f = peer.frame;
+    final img = _image, rect = _rect;
     final bare = _pip || _full || widget.extend;
     final body = Focus(
       focusNode: _focus,
@@ -445,7 +497,11 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
         onExit: (_) => setState(() => _hover = false),
         child: Stack(
           children: [
-            Positioned.fill(child: f == null ? _waiting(cs) : _picture(f)),
+            Positioned.fill(
+              child: img == null || rect == null
+                  ? _waiting(cs)
+                  : _picture(img, rect),
+            ),
             // Controls: always in the normal view, on hover in PiP/full screen.
             if (!bare || _hover)
               Positioned(top: 8, right: 8, child: _toolbar()),
@@ -464,7 +520,7 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
                   ),
                 ),
               ),
-            if (!bare && f != null)
+            if (!bare && img != null)
               Positioned(
                 left: 12,
                 bottom: 8,

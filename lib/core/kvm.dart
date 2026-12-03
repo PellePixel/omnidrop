@@ -80,6 +80,14 @@ abstract class InputBackend {
   }) async => 'Skärmdelning stöds inte på den här enheten';
   Future<void> stopCapture({String? ext}) async {}
 
+  /// [key]: 'desk', a device id or 'w<id>'. Asks for a whole picture next
+  /// and/or sets the JPEG quality (0.2-0.9).
+  Future<void> captureControl(
+    String key, {
+    bool keyFrame = false,
+    double? quality,
+  }) async {}
+
   /// Extended screen: creates an extra display on this computer for another
   /// device that is [w]×[h] pixels with [dpr] pixels per point. Returns null
   /// on success, else a reason to show on that device.
@@ -112,7 +120,14 @@ abstract class InputBackend {
   /// in our coordinates). Input in it arrives as {t: wev, key, k: ptr|btn|
   /// wheel|key, fx, fy, b, d, dx, dy, code}.
   Future<void> proxyShow(String key, List<double> rect, String title) async {}
-  Future<void> proxyFrame(String key, Uint8List jpeg) async {}
+
+  /// [patch]: only that part ([x, y, w, h]) of a picture of [size] changed.
+  Future<void> proxyFrame(
+    String key,
+    Uint8List jpeg, {
+    List<int>? patch,
+    List<int>? size,
+  }) async {}
   Future<void> proxyClose(String key) async {}
 
   Future<void> move(double dx, double dy);
@@ -227,7 +242,7 @@ class PeerState {
 
   /// Screen sharing: it is watching our screen / we are watching its screen.
   bool watchingUs = false;
-  bool frameInFlight = false;
+  final flow = FrameFlow();
   bool watched = false;
 
   /// Extended screen: it uses us as an extra display ({w, h, dpr}) / we
@@ -241,6 +256,9 @@ class PeerState {
   String? viewError;
 
   bool get connected => link != null;
+
+  /// It understands pictures as raw bytes (see SecureLink.send).
+  bool binary = false;
 }
 
 enum KvmRole { idle, controlling, controlled }
@@ -252,16 +270,77 @@ class SharedWindow {
   List<double> local; // on our stand-in display
   List<double> remote; // where it shows on [peer]
   String title;
-  bool inFlight = false;
+  final flow = FrameFlow();
 }
 
 /// One picture of another computer's screen.
 class ScreenFrame {
-  ScreenFrame(this.jpeg, this.rect);
+  ScreenFrame(this.jpeg, this.rect, {this.patch, this.size});
   final Uint8List jpeg;
 
   /// The desktop area shown, in that computer's coordinates.
   final List<double> rect;
+
+  /// Only part of the picture changed: [jpeg] is that part, at [patch]
+  /// ([x, y, w, h] in pixels) of a picture of [size] ([w, h]). Null: whole.
+  final List<int>? patch;
+  final List<int>? size;
+
+  bool get whole => patch == null;
+}
+
+/// Pictures in flight to one viewer. Only the changed part of the screen
+/// is sent, so a viewer that missed one needs a whole picture next. A few
+/// may be underway at once; the time to the receipt sets the JPEG quality.
+class FrameFlow {
+  int inFlight = 0;
+  bool needKey = false;
+  final _sent = <int>[];
+  double rtt = 30; // ms, smoothed
+  double quality = 0.6;
+  int _tuned = 0;
+
+  static const maxInFlight = 3;
+
+  /// Whether to send this picture now; [askKey] is called when the viewer
+  /// missed a part and needs a whole picture.
+  bool take(bool whole, void Function() askKey) {
+    if (whole) needKey = false;
+    if (needKey) return false;
+    if (inFlight >= maxInFlight) {
+      if (!whole) {
+        needKey = true;
+        askKey();
+      }
+      return false;
+    }
+    inFlight++;
+    _sent.add(DateTime.now().millisecondsSinceEpoch);
+    return true;
+  }
+
+  /// A receipt came back. Returns a new quality when it should change.
+  double? ack() {
+    if (inFlight > 0) inFlight--;
+    if (_sent.isEmpty) return null;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    rtt = rtt * 0.8 + (now - _sent.removeAt(0)) * 0.2;
+    if (now - _tuned < 1000) return null;
+    final q = rtt > 150
+        ? max(0.3, quality - 0.1)
+        : rtt < 50
+        ? min(0.7, quality + 0.05)
+        : quality;
+    if ((q - quality).abs() < 0.01) return null;
+    _tuned = now;
+    return quality = q;
+  }
+
+  void reset() {
+    inFlight = 0;
+    needKey = false;
+    _sent.clear();
+  }
 }
 
 class KvmService {
@@ -387,9 +466,10 @@ class KvmService {
   Stream<void> get changes => _changes.stream;
   void _notify() => _changes.add(null);
 
-  /// New pictures from computers we are watching (peer id).
-  final _frames = StreamController<String>.broadcast();
-  Stream<String> get frames => _frames.stream;
+  /// New pictures from computers we are watching (peer id, picture), in
+  /// order: parts must be painted onto the picture before them.
+  final _frames = StreamController<(String, ScreenFrame)>.broadcast();
+  Stream<(String, ScreenFrame)> get frames => _frames.stream;
 
   /// Computers currently watching our screen.
   List<String> get watchers => [
@@ -586,18 +666,44 @@ class KvmService {
     await peer(w.peer).link?.send({'t': 'wclose', 'id': id});
   }
 
-  Future<void> _sendWindowFrame(int id, Uint8List data) async {
+  Future<void> _sendWindowFrame(int id, Map<String, dynamic> e) async {
     final w = shared[id];
-    if (w == null || w.inFlight) return;
+    final data = e['data'];
+    if (w == null || data is! Uint8List) return;
     final link = peer(w.peer).link;
     if (link == null) return;
-    w.inFlight = true;
+    final bin = peer(w.peer).binary;
+    // Older versions only understand whole pictures.
+    if (!bin && !_whole(e)) return;
+    if (!w.flow.take(_whole(e), () {
+      unawaited(backend.captureControl('w$id', keyFrame: true));
+    })) {
+      return;
+    }
     unawaited(
       link
-          .send({'t': 'wframe', 'id': id, 'jpg': base64Encode(data)})
-          .catchError((Object _) => w.inFlight = false),
+          .send({
+            't': 'wframe',
+            'id': id,
+            ..._patchFields(e),
+            if (!bin) 'jpg': base64Encode(data),
+          }, bin: bin ? data : null)
+          .catchError((Object _) => w.flow.reset()),
     );
   }
+
+  /// Whether a captured picture is whole (not just the changed part).
+  static bool _whole(Map<String, dynamic> e) {
+    final px = e['px'] as List?;
+    if (px == null) return true;
+    return px[0] == 0 && px[1] == 0 && px[2] == e['pw'] && px[3] == e['ph'];
+  }
+
+  static Map<String, dynamic> _patchFields(Map<String, dynamic> e) =>
+      _whole(e) ? const {} : {'px': e['px'], 'pw': e['pw'], 'ph': e['ph']};
+
+  static List<int>? _ints(Object? v) =>
+      v is List ? [for (final x in v) (x as num).toInt()] : null;
 
   /// Input in a window of another computer shown here → that computer.
   Future<void> _onProxyInput(Map<String, dynamic> e) async {
@@ -647,7 +753,13 @@ class KvmService {
         ], m['title'] as String? ?? '');
       case 'wframe':
         if (_proxies.contains(key)) {
-          await backend.proxyFrame(key, base64Decode(m['jpg'] as String));
+          final pw = (m['pw'] as num?)?.toInt();
+          await backend.proxyFrame(
+            key,
+            _picture(m),
+            patch: _ints(m['px']),
+            size: pw == null ? null : [pw, (m['ph'] as num).toInt()],
+          );
         }
         await peer(from).link?.send({'t': 'wack', 'id': id});
       case 'wclose':
@@ -655,7 +767,8 @@ class KvmService {
         await backend.proxyClose(key);
       // Ours, used from there:
       case 'wack':
-        shared[id]?.inFlight = false;
+        final q = shared[id]?.flow.ack();
+        if (q != null) await backend.captureControl('w$id', quality: q);
       case 'wptr':
         final w = shared[id];
         if (w == null || w.peer != from) return;
@@ -780,19 +893,34 @@ class KvmService {
     // Each picture goes to the viewers of that capture: 'desk' (or no id)
     // to plain viewers, an extended screen's to its device only.
     final key = e['id'] as String? ?? 'desk';
+    final whole = _whole(e);
     for (final id in watchers) {
       final p = peer(id);
       if ((p.extendsUs != null ? id : 'desk') != key) continue;
-      if (p.frameInFlight) continue;
-      p.frameInFlight = true;
+      // Older versions only understand whole pictures.
+      if (!p.binary && !whole) continue;
+      if (!p.flow.take(whole, () {
+        unawaited(backend.captureControl(key, keyFrame: true));
+      })) {
+        continue;
+      }
       unawaited(
         p.link
-                ?.send({'t': 'frame', 'jpg': base64Encode(data), 'rect': rect})
-                .catchError((Object _) => p.frameInFlight = false) ??
+                ?.send({
+                  't': 'frame',
+                  'rect': rect,
+                  ..._patchFields(e),
+                  if (!p.binary) 'jpg': base64Encode(data),
+                }, bin: p.binary ? data : null)
+                .catchError((Object _) => p.flow.reset()) ??
             Future.value(),
       );
     }
   }
+
+  /// A picture sent as raw bytes or (older versions) base64.
+  static Uint8List _picture(Map<String, dynamic> m) =>
+      m['bin'] as Uint8List? ?? base64Decode(m['jpg'] as String);
 
   Future<void> _onViewMessage(String from, Map<String, dynamic> m) async {
     final p = peer(from);
@@ -803,19 +931,30 @@ class KvmService {
           ..extendsUs = m['on'] == true
               ? (m['ext'] as Map?)?.cast<String, dynamic>()
               : null
-          ..frameInFlight = false;
+          ..flow.reset();
         await _updateCapture();
         _notify();
       case 'frame':
-        p.frame = ScreenFrame(base64Decode(m['jpg'] as String), [
-          for (final v in m['rect'] as List) (v as num).toDouble(),
-        ]);
+        final pw = (m['pw'] as num?)?.toInt();
+        final f = ScreenFrame(
+          _picture(m),
+          [for (final v in m['rect'] as List) (v as num).toDouble()],
+          patch: _ints(m['px']),
+          size: pw == null ? null : [pw, (m['ph'] as num).toInt()],
+        );
+        p.frame = f;
         await p.link?.send({'t': 'vack'});
-        _frames.add(from);
+        _frames.add((from, f));
       case 'extend?':
         _extendRequests.add(from);
       case 'vack':
-        p.frameInFlight = false;
+        final q = p.flow.ack();
+        if (q != null) {
+          await backend.captureControl(
+            p.extendsUs != null ? from : 'desk',
+            quality: q,
+          );
+        }
       case 'viewerr':
         p
           ..viewError = m['error'] as String?
@@ -1640,7 +1779,7 @@ class KvmService {
     _notify();
     unawaited(_readLoop(link));
     if (myScreens.isEmpty) await _readScreens();
-    await link.send({'t': 'ready', 'ok': nativeReady});
+    await link.send({'t': 'ready', 'ok': nativeReady, 'bin': true});
     await link.send({'t': 'screens', 'screens': myScreens, 'scale': myScale});
     await link.send({'t': 'diag?'});
     // Keep watching its screen across reconnects.
@@ -1682,7 +1821,7 @@ class KvmService {
         ..ready = false
         ..watchingUs = false
         ..extendsUs = null
-        ..frameInFlight = false
+        ..flow.reset()
         ..watched = false;
       _log('anslutningen till ${link.peerName} bröts');
       await _closeProxiesOf(link.peerId);
@@ -1760,9 +1899,9 @@ class KvmService {
   Future<void> _onLocalEvent(Map<String, dynamic> e) async {
     if (e['t'] == 'frame') {
       final id = e['id'] as String? ?? '';
-      if (id.startsWith('w') && e['data'] is Uint8List) {
+      if (id.startsWith('w')) {
         final n = int.tryParse(id.substring(1));
-        if (n != null) return _sendWindowFrame(n, e['data'] as Uint8List);
+        if (n != null) return _sendWindowFrame(n, e);
       }
       return _sendFrame(e);
     }
@@ -1992,6 +2131,7 @@ class KvmService {
         }
       case 'ready':
         p.ready = m['ok'] == true;
+        p.binary = m['bin'] == true;
         _log('${pair?.name} kan ta emot musen: ${p.ready}');
         if (!p.ready && role == KvmRole.controlling && target == from) {
           role = KvmRole.idle;
@@ -2011,12 +2151,16 @@ class KvmService {
         ];
         p.scale = (m['scale'] as num?)?.toDouble() ?? 1;
         if (pair != null && pair.placed && pair.rect != null) {
-          // Keep its position; adopt a changed aspect (e.g. new monitor).
+          // Keep its position but always at true size (1:1 in points):
+          // its desktop can grow or shrink (a monitor or virtual display
+          // added or resized), and keeping the old width would stretch it.
           final theirs = unionOf(p.screens)!;
           final r = pair.rect!;
-          final k = r[2] / theirs[2];
-          final h = theirs[3] * k;
-          if ((h - r[3]).abs() > 1) pair.rect = [r[0], r[1], r[2], h];
+          final k = myScale / p.scale;
+          final w = theirs[2] * k, h = theirs[3] * k;
+          if ((w - r[2]).abs() > 1 || (h - r[3]).abs() > 1) {
+            pair.rect = [r[0], r[1], w, h];
+          }
         }
         await _ensureDefaultRect(from);
         await _applyVirtual();

@@ -128,8 +128,23 @@ class FakeBackend implements InputBackend {
         'proxyShow $key ${rect.map((v) => v.round()).join(',')} $title',
       );
   @override
-  Future<void> proxyFrame(String key, Uint8List jpeg) async =>
-      calls.add('proxyFrame $key ${jpeg.length}');
+  Future<void> proxyFrame(
+    String key,
+    Uint8List jpeg, {
+    List<int>? patch,
+    List<int>? size,
+  }) async => calls.add(
+    'proxyFrame $key ${jpeg.length}${patch == null ? '' : ' patch $patch'}',
+  );
+  @override
+  Future<void> captureControl(
+    String key, {
+    bool keyFrame = false,
+    double? quality,
+  }) async => calls.add(
+    'captureControl $key${keyFrame ? ' key' : ''}'
+    '${quality == null ? '' : ' q${quality.toStringAsFixed(2)}'}',
+  );
   @override
   Future<void> proxyClose(String key) async => calls.add('proxyClose $key');
   @override
@@ -428,6 +443,52 @@ Future<void> main() async {
     () => ma.calls.contains('stopCapture'),
     'skärmfångsten stoppas när ingen tittar',
   );
+  // 9b2. Only the changed part of the screen is sent.
+  ma.calls.clear();
+  await b.watch('aaa', true);
+  await until(() => ma.calls.contains('startCapture'), 'delning igen');
+  ma.fire({
+    't': 'frame',
+    'id': 'desk',
+    'data': Uint8List.fromList([0xFF, 0xD8, 1, 2, 3, 4, 5]),
+    'rect': [0.0, 0.0, 1440.0, 900.0],
+    'px': [0, 0, 1440, 900],
+    'pw': 1440,
+    'ph': 900,
+  });
+  await until(
+    () => b.peer('aaa').frame?.jpeg.length == 7,
+    'hel bild kommer fram',
+  );
+  check(b.peer('aaa').frame!.whole, 'och räknas som hel');
+  ma.fire({
+    't': 'frame',
+    'id': 'desk',
+    'data': Uint8List.fromList([0xFF, 0xD8, 9]),
+    'rect': [0.0, 0.0, 1440.0, 900.0],
+    'px': [32, 48, 64, 16],
+    'pw': 1440,
+    'ph': 900,
+  });
+  await until(
+    () => b.peer('aaa').frame?.patch?[0] == 32,
+    'bara den ändrade biten skickas, med var den sitter',
+  );
+  check(b.peer('aaa').frame!.size?[0] == 1440, 'och hela bildens storlek');
+  // A viewer that misses a part needs a whole picture next.
+  final flow = FrameFlow();
+  var keyAsks = 0;
+  for (var i = 0; i < FrameFlow.maxInFlight; i++) {
+    check(flow.take(false, () => keyAsks++), 'del ${i + 1} skickas');
+  }
+  check(!flow.take(false, () => keyAsks++), 'för många på väg: väntar');
+  check(keyAsks == 1, 'och ber om en hel bild');
+  flow.ack();
+  check(!flow.take(false, () => keyAsks++), 'delar hoppas över tills dess');
+  check(flow.take(true, () => keyAsks++), 'den hela bilden går iväg');
+  await b.watch('aaa', false);
+  await until(() => ma.calls.contains('stopCapture'), 'delning stoppad');
+
   // 9c. Extended screen: the Mac asks the PC to be its extra display.
   ma.calls.clear();
   final asked = b.extendRequests.first;

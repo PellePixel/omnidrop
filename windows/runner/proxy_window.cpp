@@ -3,6 +3,7 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <cstring>
 
 using flutter::EncodableMap;
 using flutter::EncodableValue;
@@ -71,7 +72,8 @@ void ProxyWindows::Close(const std::string& key) {
 }
 
 void ProxyWindows::Frame(const std::string& key,
-                         const std::vector<uint8_t>& jpeg) {
+                         const std::vector<uint8_t>& jpeg, const int* patch,
+                         int pw, int ph) {
   auto it = proxies_.find(key);
   if (it == proxies_.end() || !wic_ || jpeg.empty()) return;
   Proxy* p = it->second.get();
@@ -98,14 +100,33 @@ void ProxyWindows::Frame(const std::string& key,
     }
     UINT w = 0, h = 0;
     if (FAILED(conv->GetSize(&w, &h)) || w == 0 || h == 0) break;
-    p->bgra.resize(static_cast<size_t>(w) * h * 4);
-    if (FAILED(conv->CopyPixels(nullptr, w * 4,
-                                static_cast<UINT>(p->bgra.size()),
-                                p->bgra.data()))) {
-      break;
+    if (!patch) {
+      p->bgra.resize(static_cast<size_t>(w) * h * 4);
+      if (FAILED(conv->CopyPixels(nullptr, w * 4,
+                                  static_cast<UINT>(p->bgra.size()),
+                                  p->bgra.data()))) {
+        break;
+      }
+      p->w = static_cast<int>(w);
+      p->h = static_cast<int>(h);
+    } else {
+      // Only a part changed: paint it onto the picture we have.
+      if (p->w != pw || p->h != ph || p->bgra.empty()) break;
+      std::vector<uint8_t> part(static_cast<size_t>(w) * h * 4);
+      if (FAILED(conv->CopyPixels(nullptr, w * 4,
+                                  static_cast<UINT>(part.size()),
+                                  part.data()))) {
+        break;
+      }
+      const int x0 = std::max(0, patch[0]), y0 = std::max(0, patch[1]);
+      const int cw = std::min<int>(static_cast<int>(w), p->w - x0);
+      const int ch = std::min<int>(static_cast<int>(h), p->h - y0);
+      for (int y = 0; y < ch; y++) {
+        memcpy(p->bgra.data() + (static_cast<size_t>(y0 + y) * p->w + x0) * 4,
+               part.data() + static_cast<size_t>(y) * w * 4,
+               static_cast<size_t>(std::max(cw, 0)) * 4);
+      }
     }
-    p->w = static_cast<int>(w);
-    p->h = static_cast<int>(h);
     InvalidateRect(p->hwnd, nullptr, FALSE);
   } while (false);
   if (conv) conv->Release();

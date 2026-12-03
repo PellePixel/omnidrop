@@ -92,20 +92,36 @@ class SecureLink {
   }
 
   /// Sends [msg]; frames are encrypted and written strictly in call order.
-  Future<void> send(Map<String, dynamic> msg) {
+  ///
+  /// [bin] (pictures) travels as raw bytes after the JSON instead of base64
+  /// inside it: a third smaller and much less work. Only send it to peers
+  /// that said they understand it; it arrives as msg['bin'].
+  Future<void> send(Map<String, dynamic> msg, {Uint8List? bin}) {
     final f = _sendChain.then((_) async {
       if (_closed) return;
-      final plain = utf8.encode(jsonEncode(msg));
+      final json = utf8.encode(jsonEncode(msg));
+      final Uint8List plain;
+      if (bin == null) {
+        plain = json; // starts with '{'
+      } else {
+        plain = Uint8List(5 + json.length + bin.length);
+        plain[0] = 1; // header: JSON length, JSON, bytes
+        ByteData.sublistView(plain).setUint32(1, json.length);
+        plain
+          ..setRange(5, 5 + json.length, json)
+          ..setRange(5 + json.length, plain.length, bin);
+      }
       final box = await _aead.encrypt(
         plain,
         secretKey: _txKey,
         nonce: _nonce(1, _txCounter++),
       );
-      final body = [...box.cipherText, ...box.mac.bytes];
-      final head = ByteData(4)..setUint32(0, body.length);
+      final head = ByteData(4)
+        ..setUint32(0, box.cipherText.length + box.mac.bytes.length);
       _sock
         ..add(head.buffer.asUint8List())
-        ..add(body);
+        ..add(box.cipherText)
+        ..add(box.mac.bytes);
     });
     _sendChain = f.catchError((_) {});
     return f;
@@ -133,6 +149,15 @@ class SecureLink {
       ),
       secretKey: _rxKey,
     );
+    if (plain.isNotEmpty && plain[0] == 1 && plain.length >= 5) {
+      final bytes = plain is Uint8List ? plain : Uint8List.fromList(plain);
+      final n = ByteData.sublistView(bytes).getUint32(1);
+      final m = jsonDecode(
+        utf8.decode(Uint8List.sublistView(bytes, 5, 5 + n)),
+      ) as Map<String, dynamic>;
+      m['bin'] = Uint8List.sublistView(bytes, 5 + n);
+      return m;
+    }
     return jsonDecode(utf8.decode(plain)) as Map<String, dynamic>;
   }
 

@@ -22,7 +22,10 @@ class ProxyWindows {
   ~ProxyWindows();
 
   void Show(const std::string& key, RECT r, const std::wstring& title);
-  void Frame(const std::string& key, const std::vector<uint8_t>& jpeg);
+  // [patch] (x, y, w, h; may be null = whole picture): the part of a
+  // [pw]x[ph] picture that [jpeg] shows.
+  void Frame(const std::string& key, const std::vector<uint8_t>& jpeg,
+             const int* patch, int pw, int ph);
   void Close(const std::string& key);
 
  private:

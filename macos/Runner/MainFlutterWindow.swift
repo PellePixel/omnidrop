@@ -220,6 +220,12 @@ final class InputController {
       case "stopCapture":
         self.stopCapture(key: a["ext"] as? String ?? "desk")
         result(nil)
+      case "captureControl":
+        if #available(macOS 12.3, *), let s = self.streamers[a["key"] as? String ?? "desk"] as? ScreenStreamer {
+          if a["keyFrame"] as? Bool == true { s.requestKeyFrame() }
+          if let q = a["quality"] as? Double { s.setQuality(q) }
+        }
+        result(nil)
       case "pointTo":
         self.injectPoint(
           CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0),
@@ -243,7 +249,8 @@ final class InputController {
         result(nil)
       case "proxyFrame":
         if let d = a["data"] as? FlutterStandardTypedData {
-          self.proxies[a["key"] as? String ?? ""]?.show(jpeg: d.data)
+          self.proxies[a["key"] as? String ?? ""]?.show(
+            jpeg: d.data, patch: a["patch"] as? [Int], size: a["size"] as? [Int])
         }
         result(nil)
       case "proxyClose":
@@ -752,11 +759,12 @@ final class InputController {
     stopCapture(key: key)
     let s = ScreenStreamer(
       displayID: 0, windowID: CGWindowID(id), maxWidth: maxWidth, fps: 30
-    ) { [weak self] jpg, rect in
+    ) { [weak self] jpg, rect, patch, pw, ph in
       self?.emit([
         "t": "frame", "id": key,
         "data": FlutterStandardTypedData(bytes: jpg),
         "rect": [rect.minX, rect.minY, rect.width, rect.height],
+        "px": patch, "pw": pw, "ph": ph,
       ])
     }
     streamers[key] = s
@@ -805,12 +813,14 @@ final class InputController {
       }
       target = d.displayID
     }
-    let s = ScreenStreamer(displayID: target, maxWidth: maxWidth, fps: fps) { [weak self] jpg, rect in
+    let s = ScreenStreamer(displayID: target, maxWidth: maxWidth, fps: fps) {
+      [weak self] jpg, rect, patch, pw, ph in
       self?.emit([
         "t": "frame",
         "id": key,
         "data": FlutterStandardTypedData(bytes: jpg),
         "rect": [rect.minX, rect.minY, rect.width, rect.height],
+        "px": patch, "pw": pw, "ph": ph,
       ])
     }
     streamers[key] = s
@@ -898,7 +908,7 @@ final class InputController {
 final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
   init(
     displayID: CGDirectDisplayID, windowID: CGWindowID = 0, maxWidth: Int, fps: Int,
-    onFrame: @escaping (Data, CGRect) -> Void
+    onFrame: @escaping (Data, CGRect, [Int], Int, Int) -> Void
   ) {
     self.displayID = displayID
     self.windowID = windowID
@@ -911,7 +921,27 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
   private let windowID: CGWindowID  // nonzero: capture just this window
   private let maxWidth: Int
   private let fps: Int
-  private let onFrame: (Data, CGRect) -> Void
+  private let onFrame: (Data, CGRect, [Int], Int, Int) -> Void
+  // Only the changed part of a picture is sent (see stream(_:didOutput…)).
+  private var previous = Data()
+  private var lastKey = Date.distantPast
+  private let lock = NSLock()
+  private var wantKey = true
+  private var quality = 0.6
+
+  /// The next picture is sent whole (a viewer missed a part).
+  func requestKeyFrame() {
+    lock.lock()
+    wantKey = true
+    lock.unlock()
+  }
+
+  /// JPEG quality, lowered on slow connections.
+  func setQuality(_ q: Double) {
+    lock.lock()
+    quality = min(max(q, 0.2), 0.9)
+    lock.unlock()
+  }
   private let queue = DispatchQueue(label: "omnidrop.capture")
   private let ctx = CIContext(options: [.useSoftwareRenderer: false])
   private var stream: SCStream?
@@ -1004,14 +1034,65 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     {
       return
     }
-    let image = CIImage(cvPixelBuffer: pb)
+    lock.lock()
+    var key = wantKey || Date().timeIntervalSince(lastKey) > 10
+    wantKey = false
+    let q = quality
+    lock.unlock()
+    // Find what changed since the last picture, row by row.
+    CVPixelBufferLockBaseAddress(pb, .readOnly)
+    let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+    let stride = CVPixelBufferGetBytesPerRow(pb)
+    var x0 = w, y0 = h, x1 = 0, y1 = 0
+    if let base = CVPixelBufferGetBaseAddress(pb) {
+      let total = stride * h
+      if previous.count != total { key = true }
+      if !key {
+        previous.withUnsafeBytes { (old: UnsafeRawBufferPointer) in
+          let o = old.baseAddress!
+          for y in 0..<h {
+            let a = base + y * stride, b = o + y * stride
+            if memcmp(a, b, w * 4) == 0 { continue }
+            if y < y0 { y0 = y }
+            y1 = y + 1
+            let pa = a.assumingMemoryBound(to: UInt32.self)
+            let pbm = b.assumingMemoryBound(to: UInt32.self)
+            var l = 0
+            while l < x0 && pa[l] == pbm[l] { l += 1 }
+            var r = w
+            while r > x1 && pa[r - 1] == pbm[r - 1] { r -= 1 }
+            x0 = min(x0, l)
+            x1 = max(x1, r)
+          }
+        }
+      }
+      previous = Data(bytes: base, count: total)
+    }
+    CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+    if !key {
+      if y1 <= y0 { return }  // nothing changed
+      // JPEG works in 16-pixel blocks: align so the parts fit seamlessly.
+      x0 = (x0 / 16) * 16
+      y0 = (y0 / 16) * 16
+      x1 = min(w, ((x1 + 15) / 16) * 16)
+      y1 = min(h, ((y1 + 15) / 16) * 16)
+      if (x1 - x0) * (y1 - y0) * 10 > w * h * 6 { key = true }
+    }
+    if key {
+      (x0, y0, x1, y1) = (0, 0, w, h)
+      lastKey = Date()
+    }
+    // CIImage counts from the bottom.
+    let image = CIImage(cvPixelBuffer: pb).cropped(
+      to: CGRect(x: x0, y: h - y1, width: x1 - x0, height: y1 - y0))
     guard
       let jpg = ctx.jpegRepresentation(
         of: image, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
-        options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.6])
+        options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): q])
     else { return }
     let rect = bounds
-    DispatchQueue.main.async { self.onFrame(jpg, rect) }
+    let patch = [x0, y0, x1 - x0, y1 - y0]
+    DispatchQueue.main.async { self.onFrame(jpg, rect, patch, w, h) }
   }
 
   func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -1036,9 +1117,26 @@ final class ProxyWindow: NSWindow {
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { true }
 
-  func show(jpeg: Data) {
-    guard let img = NSImage(data: jpeg) else { return }
-    (contentView as? ProxyView)?.layer?.contents = img
+  private var canvas: CGContext?
+
+  /// A whole picture, or ([patch]) a changed part of a [size] picture
+  /// painted onto the one we have.
+  func show(jpeg: Data, patch: [Int]?, size: [Int]?) {
+    guard let src = CGImageSourceCreateWithData(jpeg as CFData, nil),
+      let img = CGImageSourceCreateImageAtIndex(src, 0, nil)
+    else { return }
+    if let p = patch, let s = size, p.count == 4, s.count == 2 {
+      guard let c = canvas, c.width == s[0], c.height == s[1] else { return }
+      // CoreGraphics counts from the bottom.
+      c.draw(img, in: CGRect(x: p[0], y: s[1] - p[1] - p[3], width: p[2], height: p[3]))
+    } else {
+      canvas = CGContext(
+        data: nil, width: img.width, height: img.height, bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpace(name: CGColorSpace.sRGB)!,
+        bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue)
+      canvas?.draw(img, in: CGRect(x: 0, y: 0, width: img.width, height: img.height))
+    }
+    (contentView as? ProxyView)?.layer?.contents = canvas?.makeImage()
   }
 }
 

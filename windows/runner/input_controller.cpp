@@ -362,10 +362,19 @@ void InputController::HandleCall(
     }
     captures_.erase(key);  // stops a previous one first
     auto cap = std::make_unique<ScreenCapture>(
-        [this, key](std::vector<uint8_t> jpeg, RECT r) {
+        [this, key](std::vector<uint8_t> jpeg, RECT r, RECT pr, int pw,
+                    int ph) {
           Emit(EncodableMap{
               {EncodableValue("t"), EncodableValue("frame")},
               {EncodableValue("id"), EncodableValue(key)},
+              {EncodableValue("px"),
+               EncodableValue(EncodableList{
+                   EncodableValue(static_cast<int32_t>(pr.left)),
+                   EncodableValue(static_cast<int32_t>(pr.top)),
+                   EncodableValue(static_cast<int32_t>(pr.right - pr.left)),
+                   EncodableValue(static_cast<int32_t>(pr.bottom - pr.top))})},
+              {EncodableValue("pw"), EncodableValue(pw)},
+              {EncodableValue("ph"), EncodableValue(ph)},
               {EncodableValue("data"), EncodableValue(std::move(jpeg))},
               {EncodableValue("rect"),
                EncodableValue(EncodableList{
@@ -394,6 +403,15 @@ void InputController::HandleCall(
     cap->Start(GetInt(a, "maxWidth", 1600), GetInt(a, "fps", 20));
     captures_[key] = std::move(cap);
     result->Success();  // null = started
+  } else if (name == "captureControl") {
+    // Key frame and quality for one capture ("desk", a device id, "w<id>").
+    auto it = captures_.find(GetString(a, "key", "desk"));
+    if (it != captures_.end()) {
+      if (GetBool(a, "keyFrame", false)) it->second->RequestKeyFrame();
+      const double q = GetDouble(a, "quality", 0);
+      if (q > 0) it->second->SetQuality(static_cast<float>(q));
+    }
+    result->Success();
   } else if (name == "stopCapture") {
     const std::string ext = GetString(a, "ext", "");
     captures_.erase(ext.empty() ? std::string("desk") : ext);
@@ -428,10 +446,19 @@ void InputController::HandleCall(
     const std::string key = "w" + std::to_string(id);
     captures_.erase(key);
     auto cap = std::make_unique<ScreenCapture>(
-        [this, key](std::vector<uint8_t> jpeg, RECT r) {
+        [this, key](std::vector<uint8_t> jpeg, RECT r, RECT pr, int pw,
+                    int ph) {
           Emit(EncodableMap{
               {EncodableValue("t"), EncodableValue("frame")},
               {EncodableValue("id"), EncodableValue(key)},
+              {EncodableValue("px"),
+               EncodableValue(EncodableList{
+                   EncodableValue(static_cast<int32_t>(pr.left)),
+                   EncodableValue(static_cast<int32_t>(pr.top)),
+                   EncodableValue(static_cast<int32_t>(pr.right - pr.left)),
+                   EncodableValue(static_cast<int32_t>(pr.bottom - pr.top))})},
+              {EncodableValue("pw"), EncodableValue(pw)},
+              {EncodableValue("ph"), EncodableValue(ph)},
               {EncodableValue("data"), EncodableValue(std::move(jpeg))},
               {EncodableValue("rect"),
                EncodableValue(EncodableList{
@@ -469,7 +496,26 @@ void InputController::HandleCall(
         auto it = a->find(EncodableValue("data"));
         if (it != a->end()) {
           if (auto d = std::get_if<std::vector<uint8_t>>(&it->second)) {
-            proxies_->Frame(key, *d);
+            int patch[4] = {0, 0, 0, 0};
+            int size[2] = {0, 0};
+            bool has_patch = false;
+            auto pit = a->find(EncodableValue("patch"));
+            auto sit = a->find(EncodableValue("size"));
+            if (pit != a->end() && sit != a->end()) {
+              auto pl = std::get_if<EncodableList>(&pit->second);
+              auto sl = std::get_if<EncodableList>(&sit->second);
+              if (pl && sl && pl->size() == 4 && sl->size() == 2) {
+                has_patch = true;
+                for (int k = 0; k < 4; k++) {
+                  if (auto n = std::get_if<int32_t>(&(*pl)[k])) patch[k] = *n;
+                }
+                for (int k = 0; k < 2; k++) {
+                  if (auto n = std::get_if<int32_t>(&(*sl)[k])) size[k] = *n;
+                }
+              }
+            }
+            proxies_->Frame(key, *d, has_patch ? patch : nullptr, size[0],
+                            size[1]);
           }
         }
       }

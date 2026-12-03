@@ -13,7 +13,10 @@
 // (only when something changed), for showing this PC on another device.
 class ScreenCapture {
  public:
-  using FrameFn = std::function<void(std::vector<uint8_t> jpeg, RECT area)>;
+  // [patch]: the changed part, in picture pixels, of a picture [pw]x[ph];
+  // a whole picture (key frame) has patch == {0, 0, pw, ph}.
+  using FrameFn = std::function<void(std::vector<uint8_t> jpeg, RECT area,
+                                     RECT patch, int pw, int ph)>;
 
   // [area] returns the desktop rectangle to capture (our real monitors).
   ScreenCapture(FrameFn on_frame, std::function<RECT()> area);
@@ -21,6 +24,10 @@ class ScreenCapture {
 
   void Start(int max_width, int fps);
   void Stop();
+  // The next picture is sent whole (a viewer missed a patch).
+  void RequestKeyFrame() { key_ = true; }
+  // JPEG quality 0.2-0.9, lowered on slow connections.
+  void SetQuality(float q) { quality_ = q; }
 
  private:
   void Run(int max_width, int fps);
@@ -29,6 +36,8 @@ class ScreenCapture {
   std::function<RECT()> area_;
   std::thread thread_;
   std::atomic<bool> running_{false};
+  std::atomic<bool> key_{true};
+  std::atomic<float> quality_{0.6f};
 };
 
 #endif  // RUNNER_SCREEN_CAPTURE_H_

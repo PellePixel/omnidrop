@@ -282,9 +282,36 @@ class ChannelInputBackend implements InputBackend {
   }
 
   @override
-  Future<void> proxyFrame(String key, Uint8List jpeg) async {
+  Future<void> proxyFrame(
+    String key,
+    Uint8List jpeg, {
+    List<int>? patch,
+    List<int>? size,
+  }) async {
     try {
-      await _ch.invokeMethod('proxyFrame', {'key': key, 'data': jpeg});
+      await _ch.invokeMethod('proxyFrame', {
+        'key': key,
+        'data': jpeg,
+        'patch': ?patch,
+        'size': ?size,
+      });
+    } on Object {
+      // not supported
+    }
+  }
+
+  @override
+  Future<void> captureControl(
+    String key, {
+    bool keyFrame = false,
+    double? quality,
+  }) async {
+    try {
+      await _ch.invokeMethod('captureControl', {
+        'key': key,
+        'keyFrame': keyFrame,
+        'quality': ?quality,
+      });
     } on Object {
       // not supported
     }
@@ -378,7 +405,18 @@ class NullInputBackend implements InputBackend {
   @override
   Future<void> proxyShow(String key, List<double> rect, String title) async {}
   @override
-  Future<void> proxyFrame(String key, Uint8List jpeg) async {}
+  Future<void> proxyFrame(
+    String key,
+    Uint8List jpeg, {
+    List<int>? patch,
+    List<int>? size,
+  }) async {}
+  @override
+  Future<void> captureControl(
+    String key, {
+    bool keyFrame = false,
+    double? quality,
+  }) async {}
   @override
   Future<void> proxyClose(String key) async {}
   @override

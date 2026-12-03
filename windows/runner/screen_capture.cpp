@@ -19,7 +19,7 @@ void SafeRelease(T*& p) {
 
 // Encodes top-down 32-bit BGRX pixels as JPEG with WIC.
 bool EncodeJpeg(IWICImagingFactory* factory, const uint8_t* bits, UINT w,
-                UINT h, std::vector<uint8_t>* out) {
+                UINT h, UINT stride, float quality, std::vector<uint8_t>* out) {
   IWICBitmap* bitmap = nullptr;
   IStream* stream = nullptr;
   IWICBitmapEncoder* encoder = nullptr;
@@ -28,7 +28,7 @@ bool EncodeJpeg(IWICImagingFactory* factory, const uint8_t* bits, UINT w,
   bool ok = false;
   do {
     if (FAILED(factory->CreateBitmapFromMemory(
-            w, h, GUID_WICPixelFormat32bppBGR, w * 4, w * h * 4,
+            w, h, GUID_WICPixelFormat32bppBGR, stride, stride * (h - 1) + w * 4,
             const_cast<BYTE*>(bits), &bitmap))) {
       break;
     }
@@ -44,7 +44,7 @@ bool EncodeJpeg(IWICImagingFactory* factory, const uint8_t* bits, UINT w,
     VARIANT value;
     VariantInit(&value);
     value.vt = VT_R4;
-    value.fltVal = 0.6f;
+    value.fltVal = quality;
     props->Write(1, &option, &value);
     if (FAILED(frame->Initialize(props))) break;
     if (FAILED(frame->SetSize(w, h))) break;
@@ -102,6 +102,7 @@ void ScreenCapture::Run(int max_width, int fps) {
   void* bits = nullptr;
   int dib_w = 0, dib_h = 0;
   std::vector<uint8_t> previous;
+  auto last_key = std::chrono::steady_clock::now();
   std::vector<uint8_t> jpeg;
 
   while (running_ && factory) {
@@ -153,15 +154,59 @@ void ScreenCapture::Run(int max_width, int fps) {
       }
       GdiFlush();
 
-      const size_t bytes = static_cast<size_t>(w) * h * 4;
+      const size_t row = static_cast<size_t>(w) * 4;
+      const size_t bytes = row * h;
       const auto* px = static_cast<const uint8_t*>(bits);
-      const bool changed =
-          previous.size() != bytes || std::memcmp(previous.data(), px, bytes) != 0;
+      // Only the changed part is sent (moving the mouse or typing changes
+      // a few kB, not the whole screen), unless a whole picture is due.
+      const auto now = std::chrono::steady_clock::now();
+      bool key = key_.exchange(false) || previous.size() != bytes ||
+                 now - last_key > std::chrono::seconds(10);
+      int x0 = w, y0 = h, x1 = 0, y1 = 0;
+      if (!key) {
+        const auto* a = reinterpret_cast<const uint32_t*>(px);
+        const auto* b = reinterpret_cast<const uint32_t*>(previous.data());
+        for (int y = 0; y < h; y++) {
+          if (std::memcmp(px + y * row, previous.data() + y * row, row) == 0) {
+            continue;
+          }
+          if (y < y0) y0 = y;
+          y1 = y + 1;
+          const uint32_t* ra = a + static_cast<size_t>(y) * w;
+          const uint32_t* rb = b + static_cast<size_t>(y) * w;
+          int l = 0;
+          while (l < x0 && ra[l] == rb[l]) l++;
+          int r = w;
+          while (r > x1 && ra[r - 1] == rb[r - 1]) r--;
+          if (l < x0) x0 = l;
+          if (r > x1) x1 = r;
+        }
+      }
+      const bool changed = key || y1 > y0;
       if (changed) {
+        if (!key) {
+          // JPEG works in 16-pixel blocks: align so patches fit seamlessly.
+          x0 = (x0 / 16) * 16;
+          y0 = (y0 / 16) * 16;
+          x1 = std::min(w, ((x1 + 15) / 16) * 16);
+          y1 = std::min(h, ((y1 + 15) / 16) * 16);
+          if (static_cast<long long>(x1 - x0) * (y1 - y0) * 10 >
+              static_cast<long long>(w) * h * 6) {
+            key = true;  // most of it changed anyway
+          }
+        }
+        if (key) {
+          x0 = 0;
+          y0 = 0;
+          x1 = w;
+          y1 = h;
+          last_key = now;
+        }
         previous.assign(px, px + bytes);
-        if (EncodeJpeg(factory, px, static_cast<UINT>(w), static_cast<UINT>(h),
-                       &jpeg)) {
-          on_frame_(jpeg, u);
+        if (EncodeJpeg(factory, px + y0 * row + x0 * 4,
+                       static_cast<UINT>(x1 - x0), static_cast<UINT>(y1 - y0),
+                       static_cast<UINT>(row), quality_, &jpeg)) {
+          on_frame_(jpeg, u, RECT{x0, y0, x1, y1}, w, h);
         }
       }
     }

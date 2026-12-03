@@ -48,3 +48,4 @@ app.*.map.json
 .widget_preview/
 tool/dev_probe.dart
 tool/dev_pcview.dart
+tool/dev_msg.dart

@@ -181,9 +181,18 @@ Windows-version provstartas automatiskt innan den släpps.
 
 ## Kända begränsningar
 
-- Filöverföringen (port 47821) är ännu inte krypterad. Skicka inget känsligt på öppna wifi-nät.
-- På iOS och Android pausas överföringar när appen läggs i bakgrunden.
+- Filöverföringen (port 47821) är ännu inte krypterad. Skicka inget känsligt på öppna
+  wifi-nät. Meddelanden, mus, tangentbord, skärmar och fönster mellan ihopkopplade
+  enheter är alltid krypterade.
+- På iOS och Android pausas överföringar när appen läggs i bakgrunden, och en telefon
+  är bara extra skärm medan OmniDrop är öppet på den.
 - Mus- och tangentbordsdelning: iOS går inte att styra utifrån, och Linux stöds inte än.
+  Linux, Android och iOS kan visa och styra andra datorer och vara extra skärm, men inte
+  dela sin egen skärm.
+- En PC kan ha lika många extra skärmar som den virtuella drivrutinen har skärmar (en
+  som standard). En Mac kan ha en per ihopkopplad enhet.
+- Ett fönster som dragits till en annan dator visas där som en bild som uppdateras; det
+  körs fortfarande på sin egen dator.
 - Windows: fönster som körs som administratör och inloggningsskärmen kan inte styras.
   Det är en spärr i Windows.
 

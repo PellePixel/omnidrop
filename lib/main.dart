@@ -684,10 +684,12 @@ class _HomePageState extends State<HomePage> {
                   padding: const EdgeInsets.symmetric(vertical: 16),
                   child: Row(
                     children: [
-                      const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
+                      // Not a spinner: it would spin for hours when nobody
+                      // is around, costing ~15 % CPU (and battery).
+                      Icon(
+                        Icons.wifi_find,
+                        size: 20,
+                        color: cs.onSurfaceVariant,
                       ),
                       const SizedBox(width: 12),
                       Expanded(

@@ -63,7 +63,24 @@ class Discovery {
 
   bool _stopped = false;
 
-  Future<void> _bind() async {
+  Future<void>? _binding;
+
+  /// One bind at a time (the heartbeat and a rebind after an error could
+  /// otherwise both open a socket and leave one behind).
+  Future<void> _bind() => _binding ??= _doBind().whenComplete(() {
+    _binding = null;
+  });
+
+  /// The network changed (e.g. Android now routes over another Wi-Fi):
+  /// a fresh socket uses the new route.
+  Future<void> rebind() async {
+    final old = _sock;
+    _sock = null;
+    old?.close();
+    await _bind();
+  }
+
+  Future<void> _doBind() async {
     final s = await RawDatagramSocket.bind(
       InternetAddress.anyIPv4,
       udpPort,
@@ -116,30 +133,41 @@ class Discovery {
   }
 
   void _onDatagram(Datagram dg) {
-    Map<String, dynamic> m;
+    final Map<String, dynamic> m;
     try {
       m = jsonDecode(utf8.decode(dg.data)) as Map<String, dynamic>;
     } on Object {
       return;
     }
-    if (m['app'] != 'omnidrop' || m['id'] == id) return;
-    final pid = m['id'] as String;
+    // Anything on the network can send us anything: check every field.
+    final pid = m['id'], name = m['name'], os = m['os'], port = m['port'];
+    if (m['app'] != 'omnidrop' || pid is! String || pid.isEmpty || pid == id) {
+      return;
+    }
+    if (pid.length > 64 || (name is String && name.length > 64)) return;
     final p = peers[pid];
+    final now = DateTime.now();
     if (p == null) {
       peers[pid] = Peer(
         id: pid,
-        name: m['name'] as String? ?? 'Okänd',
-        os: m['os'] as String? ?? '',
+        name: name is String ? name : 'Okänd',
+        os: os is String ? os : '',
         address: dg.address,
-        port: m['port'] as int? ?? kTcpPort,
+        port: port is int ? port : kTcpPort,
       );
     } else {
+      // Reachable over two ways (cable and Wi-Fi): keep the one in use
+      // unless it went quiet, instead of flipping with every packet.
+      final same = p.address == dg.address;
+      if (same || now.difference(p.lastSeen).inSeconds >= 6) {
+        p
+          ..address = dg.address
+          ..port = port is int ? port : p.port
+          ..lastSeen = now;
+      }
       p
-        ..name = m['name'] as String? ?? p.name
-        ..os = m['os'] as String? ?? p.os
-        ..address = dg.address
-        ..port = m['port'] as int? ?? p.port
-        ..lastSeen = DateTime.now();
+        ..name = name is String ? name : p.name
+        ..os = os is String ? os : p.os;
     }
     if (m['t'] == 'probe') _send(_me('here'), dg.address, dg.port);
     _changes.add(null);
@@ -203,13 +231,21 @@ class Discovery {
   }
 }
 
+/// Interfaces never swept: mobile data, VPN tunnels and virtual bridges
+/// (probing 254 addresses there looks like a port scan and costs data).
+final _skipInterface = RegExp(
+  r'^(rmnet|ccmni|pdp|tun|utun|ppp|wg|ipsec|vEthernet|docker|br-|veth|virbr|vmnet|vboxnet|llw|awdl|anpi)',
+  caseSensitive: false,
+);
+
 Future<List<InternetAddress>> localIPv4({bool linkLocal = false}) async {
   try {
     final ifs = await NetworkInterface.list(type: InternetAddressType.IPv4);
     return [
       for (final i in ifs)
-        for (final a in i.addresses)
-          if (!a.isLoopback && (linkLocal || !a.isLinkLocal)) a,
+        if (!_skipInterface.hasMatch(i.name))
+          for (final a in i.addresses)
+            if (!a.isLoopback && (linkLocal || !a.isLinkLocal)) a,
     ];
   } on Object {
     return [];

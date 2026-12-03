@@ -17,12 +17,15 @@ import 'core/secure_link.dart';
 import 'core/transfer.dart';
 import 'core/wire.dart';
 import 'input_backend.dart';
+import 'offline_network.dart';
 import 'update_service.dart';
 
 /// Wires settings, discovery and the transfer node together for the UI.
 class AppState {
   late final Messenger messenger;
-  double _idleSeconds = 0;
+
+  /// Seconds without mouse/keyboard input, -1 where unknown.
+  double _idleSeconds = -1;
   late String id;
   late String name;
   late String downloadDir;
@@ -81,7 +84,13 @@ class AppState {
     name = s['name'] as String? ?? _defaultName(id);
     autoAccept = s['autoAccept'] as bool? ?? false;
     downloadDir = s['downloadDir'] as String? ?? await _defaultDownloadDir();
-    await Directory(downloadDir).create(recursive: true);
+    try {
+      await Directory(downloadDir).create(recursive: true);
+    } on Object {
+      // The saved folder is gone (USB stick, network share…): use the default.
+      downloadDir = await _defaultDownloadDir();
+      await Directory(downloadDir).create(recursive: true);
+    }
     await save();
 
     node = Node(
@@ -108,7 +117,12 @@ class AppState {
     await messenger.load();
     node.onMessage = messenger.receive;
     discovery = Discovery(id: id, name: name, tcpPort: node.port);
-    await discovery.start();
+    OfflineNetwork.instance.onNetworkChanged = () => discovery.rebind();
+    try {
+      await discovery.start();
+    } on Object catch (e, st) {
+      Health.instance.error('upptäckt: $e', st); // retries on its own
+    }
     addresses = await localAddresses();
     Timer.periodic(const Duration(seconds: 10), (_) async {
       addresses = await localAddresses();
@@ -121,7 +135,9 @@ class AppState {
     final k = kvm;
     if (k != null) {
       k.onMessage = messenger.receive;
-      messenger.secureSend = k.sendSecure;
+      messenger
+        ..secureSend = k.sendSecure
+        ..isPaired = k.isPaired;
     }
 
     // Never restart for an update in the middle of something.
@@ -137,17 +153,19 @@ class AppState {
                   kvm!.watchers.isNotEmpty ||
                   kvm!.shared.isNotEmpty ||
                   kvm!.peersShowingWindows)) ||
-          // Never restart under the user's eyes: only while the window is
-          // in the background or nobody has used the computer for a while.
-          (WidgetsBinding.instance.lifecycleState ==
-                  AppLifecycleState.resumed &&
-              _idleSeconds < 300),
+          // Never restart while someone is using the computer (in any app):
+          // only after 5 minutes without mouse or keyboard. Where that
+          // can't be measured, only while our window is in the background.
+          (_idleSeconds >= 0
+              ? _idleSeconds < 300
+              : WidgetsBinding.instance.lifecycleState ==
+                    AppLifecycleState.resumed),
     );
     await updates.start();
     k?.onUpdateRequest = () => unawaited(updates.checkNow());
     // How long since anyone used this computer (for updates).
     Timer.periodic(const Duration(seconds: 30), (_) async {
-      _idleSeconds = await input?.idleSeconds() ?? 0;
+      _idleSeconds = await input?.idleSeconds() ?? -1;
     });
   }
 

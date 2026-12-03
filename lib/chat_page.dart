@@ -33,7 +33,7 @@ class _ChatPageState extends State<ChatPage> {
   void initState() {
     super.initState();
     m
-      ..open = widget.peerId
+      ..opened(widget.peerId)
       ..markRead(widget.peerId);
     _sub = m.changes.listen((_) {
       if (mounted) setState(() {});
@@ -42,7 +42,7 @@ class _ChatPageState extends State<ChatPage> {
 
   @override
   void dispose() {
-    if (m.open == widget.peerId) m.open = null;
+    m.closed(widget.peerId);
     unawaited(_sub?.cancel());
     _text.dispose();
     _focus.dispose();
@@ -219,6 +219,98 @@ class _ChatPageState extends State<ChatPage> {
           ],
         ),
       ),
+    );
+  }
+}
+
+/// Every conversation, also with devices that aren't nearby right now.
+class ConversationsPage extends StatefulWidget {
+  const ConversationsPage({super.key, required this.app});
+  final AppState app;
+
+  @override
+  State<ConversationsPage> createState() => _ConversationsPageState();
+}
+
+class _ConversationsPageState extends State<ConversationsPage> {
+  StreamSubscription<void>? _sub;
+
+  @override
+  void initState() {
+    super.initState();
+    _sub = widget.app.messenger.changes.listen((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    unawaited(_sub?.cancel());
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final m = widget.app.messenger;
+    final cs = Theme.of(context).colorScheme;
+    // Newest message per device, newest conversation first.
+    final last = <String, Message>{};
+    for (final msg in m.messages) {
+      last[msg.peer] = msg;
+    }
+    final list = last.values.toList()..sort((a, b) => b.time.compareTo(a.time));
+    return Scaffold(
+      appBar: AppBar(title: const Text('Meddelanden')),
+      body: list.isEmpty
+          ? Center(
+              child: Text(
+                'Inga meddelanden än. Tryck på pratbubblan vid en enhet på '
+                'startsidan.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: cs.onSurfaceVariant),
+              ),
+            )
+          : ListView(
+              children: [
+                for (final msg in list)
+                  ListTile(
+                    leading: Badge(
+                      isLabelVisible: (m.unread[msg.peer] ?? 0) > 0,
+                      label: Text('${m.unread[msg.peer] ?? 0}'),
+                      child: const CircleAvatar(
+                        child: Icon(Icons.chat_bubble_outline),
+                      ),
+                    ),
+                    title: Text(
+                      msg.peerName.isEmpty ? 'Okänd enhet' : msg.peerName,
+                    ),
+                    subtitle: Text(
+                      '${msg.mine ? 'Du: ' : ''}${msg.text}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    trailing: Text(
+                      _ChatPageState._time(msg.time),
+                      style: TextStyle(
+                        color: cs.onSurfaceVariant,
+                        fontSize: 12,
+                      ),
+                    ),
+                    onTap: () => Navigator.push(
+                      context,
+                      MaterialPageRoute<void>(
+                        builder: (_) => ChatPage(
+                          app: widget.app,
+                          peerId: msg.peer,
+                          name: msg.peerName.isEmpty
+                              ? 'Okänd enhet'
+                              : msg.peerName,
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
     );
   }
 }

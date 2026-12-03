@@ -1216,15 +1216,32 @@ class KvmService {
   Future<void> askAllToUpdate() => _broadcast({'t': 'update?'});
 
   /// A text message arrived over a link (set by the app).
-  void Function(Map<String, dynamic>)? onMessage;
+  bool Function(Map<String, dynamic>)? onMessage;
 
-  /// Sends [msg] over the encrypted link to [peerId], if connected.
+  final _msgAcks = <String, Completer<bool>>{};
+
+  /// Sends [msg] over the encrypted link to [peerId] and waits for its
+  /// receipt. False if not connected or no receipt came.
   Future<bool> sendSecure(String peerId, Map<String, dynamic> msg) async {
     final link = peer(peerId).link;
     if (link == null) return false;
-    await link.send(msg);
-    return true;
+    final id = '${msg['id']}';
+    final ack = _msgAcks[id] = Completer<bool>();
+    try {
+      await link.send(msg);
+      return await ack.future.timeout(
+        const Duration(seconds: 8),
+        onTimeout: () => false,
+      );
+    } on Object {
+      return false;
+    } finally {
+      _msgAcks.remove(id);
+    }
   }
+
+  /// Whether [peerId] is paired (its messages must come encrypted).
+  bool isPaired(String peerId) => pairs.containsKey(peerId);
 
   /// Version, why it last stopped, recent errors (set by the app).
   Map<String, dynamic> Function() appInfo = () => {};
@@ -2269,7 +2286,17 @@ class KvmService {
   };
 
   Future<void> _onRemote(String from, Map<String, dynamic> m) async {
-    if (m['t'] == 'msg') return onMessage?.call(m);
+    if (m['t'] == 'msg') {
+      // The sender is who the encrypted link says, not what the message
+      // claims. A receipt tells the sender it really arrived.
+      onMessage?.call({...m, 'from': from, 'secure': true});
+      await _linkOf(from)?.send({'t': 'msgok', 'id': m['id']});
+      return;
+    }
+    if (m['t'] == 'msgok') {
+      _msgAcks.remove(m['id'])?.complete(true);
+      return;
+    }
     // A paired device asks us to fetch and install the latest version.
     if (m['t'] == 'update?') return onUpdateRequest?.call();
     if (_viewTypes.contains(m['t'])) return _onViewMessage(from, m);

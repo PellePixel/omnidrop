@@ -61,6 +61,49 @@ Future<void> main(List<String> args) async {
   await b2.load();
   check(b2.withPeer('aaa').length == 1, 'historiken sparas');
 
+  // Someone on the network pretending to be a paired device: refused.
+  b.isPaired = (id) => id == 'ccc';
+  final before = b.messages.length;
+  final spoof = await a.send(
+    peer: 'bbb',
+    peerName: 'PC',
+    address: InternetAddress.loopbackIPv4,
+    port: node.port,
+    text: 'jag är ccc',
+  );
+  check(spoof.delivered, 'vanligt meddelande går fram');
+  b.receive({'id': 'x', 'from': 'ccc', 'name': 'Falsk', 'text': 'hej'});
+  check(
+    b.messages.length == before + 1 && b.withPeer('ccc').isEmpty,
+    'okrypterat meddelande i en ihopkopplad enhets namn avvisas',
+  );
+  b.receive({
+    'id': 'y',
+    'from': 'ccc',
+    'name': 'Äkta',
+    'text': 'hej',
+    'secure': true,
+  });
+  check(
+    b.withPeer('ccc').length == 1,
+    'samma enhet över krypterad länk går fram',
+  );
+  // Paired devices never get plain TCP, even if the link is down.
+  a.isPaired = (id) => id == 'bbb';
+  final noPlain = await a.send(
+    peer: 'bbb',
+    peerName: 'PC',
+    address: InternetAddress.loopbackIPv4,
+    port: node.port,
+    text: 'hemligt',
+  );
+  check(noPlain.failed, 'till ihopkopplad enhet utan länk: aldrig okrypterat');
+  a.isPaired = (_) => false;
+  check(
+    !b.receive({'id': 'z', 'from': 'q', 'text': 'x' * (Messenger.maxText + 1)}),
+    'jättelånga meddelanden avvisas',
+  );
+
   // Nobody there: reported as not delivered.
   final dead = await a.send(
     peer: 'zzz',

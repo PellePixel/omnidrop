@@ -17,15 +17,20 @@ class Message {
     this.delivered = false,
   });
 
-  factory Message.fromJson(Map<String, dynamic> j) => Message(
-    id: j['id'] as String,
-    peer: j['peer'] as String,
-    peerName: j['peerName'] as String? ?? '',
-    text: j['text'] as String,
-    mine: j['mine'] == true,
-    time: DateTime.fromMillisecondsSinceEpoch(j['time'] as int),
-    delivered: j['delivered'] != false,
-  );
+  factory Message.fromJson(Map<String, dynamic> j) {
+    final m = Message(
+      id: j['id'] as String,
+      peer: j['peer'] as String,
+      peerName: j['peerName'] as String? ?? '',
+      text: j['text'] as String,
+      mine: j['mine'] == true,
+      time: DateTime.fromMillisecondsSinceEpoch(j['time'] as int),
+      delivered: j['delivered'] != false,
+    );
+    // Not delivered before the app closed: offer to try again.
+    if (m.mine && !m.delivered) m.failed = true;
+    return m;
+  }
 
   final String id;
   final String peer; // the other device's id
@@ -62,9 +67,13 @@ class Messenger {
   String Function() myName;
   final File file;
 
-  /// Sends over the encrypted link to [peer] if there is one; returns
-  /// false when there isn't.
+  /// Sends over the encrypted link to [peer] if there is one and waits for
+  /// the receipt; false when there is no link or no receipt.
   Future<bool> Function(String peer, Map<String, dynamic> msg)? secureSend;
+
+  /// Whether [peer] is paired: then only the encrypted link may be used,
+  /// never plain TCP (and plain messages claiming to be it are refused).
+  bool Function(String peer) isPaired = (_) => false;
 
   final messages = <Message>[];
   final unread = <String, int>{};
@@ -75,34 +84,70 @@ class Messenger {
   final _received = StreamController<Message>.broadcast();
   Stream<Message> get received => _received.stream;
 
-  /// The conversation open on screen right now (not counted as unread).
-  String? open;
+  /// Conversations open on screen right now (not counted as unread).
+  final _open = <String, int>{};
+  bool isOpen(String peer) => (_open[peer] ?? 0) > 0;
+  void opened(String peer) => _open[peer] = (_open[peer] ?? 0) + 1;
+  void closed(String peer) {
+    final n = (_open[peer] ?? 1) - 1;
+    n <= 0 ? _open.remove(peer) : _open[peer] = n;
+  }
+
+  /// Longest text accepted (a message is not a file).
+  static const maxText = 64 * 1024;
 
   static const _keep = 1000;
   final _rnd = Random();
 
   Future<void> load() async {
+    if (!await file.exists()) return;
+    List l;
     try {
-      final l = jsonDecode(await file.readAsString()) as List;
-      messages.addAll([
-        for (final m in l) Message.fromJson((m as Map).cast<String, dynamic>()),
-      ]);
+      l = jsonDecode(await file.readAsString()) as List;
     } on Object {
-      // none yet
+      // Unreadable: keep it aside instead of overwriting the history.
+      try {
+        await file.rename('${file.path}.bad');
+      } on Object {
+        // leave it
+      }
+      return;
+    }
+    for (final m in l) {
+      try {
+        messages.add(Message.fromJson((m as Map).cast<String, dynamic>()));
+      } on Object {
+        // one broken entry doesn't cost the rest
+      }
+    }
+    _trim();
+  }
+
+  void _trim() {
+    if (messages.length > _keep) {
+      messages.removeRange(0, messages.length - _keep);
     }
   }
 
-  Future<void> _save() async {
-    try {
-      final keep = messages.length > _keep
-          ? messages.sublist(messages.length - _keep)
-          : messages;
-      final tmp = File('${file.path}.tmp');
-      await tmp.writeAsString(jsonEncode([for (final m in keep) m.toJson()]));
-      await tmp.rename(file.path);
-    } on Object {
-      // best effort
-    }
+  // Saves run one after another, never two writing the same file.
+  Future<void> _saving = Future.value();
+  bool _saveQueued = false;
+
+  Future<void> _save() {
+    if (_saveQueued) return _saving; // the queued one includes this change
+    _saveQueued = true;
+    return _saving = _saving.then((_) async {
+      _saveQueued = false;
+      try {
+        final tmp = File('${file.path}.tmp');
+        await tmp.writeAsString(
+          jsonEncode([for (final m in messages) m.toJson()]),
+        );
+        await tmp.rename(file.path);
+      } on Object {
+        // best effort
+      }
+    });
   }
 
   List<Message> withPeer(String peer) => [
@@ -133,6 +178,7 @@ class Messenger {
       time: DateTime.now(),
     );
     messages.add(m);
+    _trim();
     _changes.add(null);
     await _deliver(m, address, port);
     return m;
@@ -156,9 +202,16 @@ class Messenger {
     var ok = false;
     try {
       ok = await secureSend?.call(m.peer, {'t': 'msg', ...wire}) ?? false;
-      if (!ok && address != null) ok = await _sendTcp(address, port, wire);
     } on Object {
       ok = false;
+    }
+    // Paired devices only ever over the encrypted link.
+    if (!ok && address != null && !isPaired(m.peer)) {
+      try {
+        ok = await _sendTcp(address, port, wire);
+      } on Object {
+        ok = false;
+      }
     }
     m
       ..delivered = ok
@@ -189,13 +242,17 @@ class Messenger {
     }
   }
 
-  /// A message arrived ({id, from, name, text, time}).
-  void receive(Map<String, dynamic> w) {
+  /// A message arrived ({id, from, name, text, time, secure}). Returns
+  /// false if refused.
+  bool receive(Map<String, dynamic> w) {
     final id = w['id'] as String? ?? '';
     final from = w['from'] as String? ?? '';
     final text = w['text'] as String? ?? '';
-    if (from.isEmpty || text.isEmpty) return;
-    if (messages.any((m) => m.id == id && m.peer == from)) return; // twice
+    if (from.isEmpty || text.isEmpty || text.length > maxText) return false;
+    // Someone on the network claiming to be a paired device: those only
+    // write over their encrypted link.
+    if (w['secure'] != true && isPaired(from)) return false;
+    if (messages.any((m) => m.id == id && m.peer == from)) return true; // twice
     final m = Message(
       id: id,
       peer: from,
@@ -205,13 +262,18 @@ class Messenger {
       time: DateTime.now(),
       delivered: true,
     );
-    for (final o in messages) {
-      if (o.peer == from) o.peerName = m.peerName;
+    // Names only from devices that proved who they are.
+    if (w['secure'] == true) {
+      for (final o in messages) {
+        if (o.peer == from) o.peerName = m.peerName;
+      }
     }
     messages.add(m);
-    if (open != from) unread[from] = (unread[from] ?? 0) + 1;
+    _trim();
+    if (!isOpen(from)) unread[from] = (unread[from] ?? 0) + 1;
     _changes.add(null);
     _received.add(m);
     unawaited(_save());
+    return true;
   }
 }

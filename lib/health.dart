@@ -53,7 +53,11 @@ class Health {
     } on Object {
       // none
     }
-    await _running?.writeAsString(DateTime.now().toIso8601String());
+    try {
+      await _running?.writeAsString(DateTime.now().toIso8601String());
+    } on Object {
+      // support folder not writable: diagnostics only
+    }
     // Keep the crash in the error log, so it's reported once.
     if (crash != null) {
       error('förra körningen: $crash', null);
@@ -76,6 +80,7 @@ class Health {
   void exiting(String why) {
     try {
       _exit?.writeAsStringSync('$why (${DateTime.now().toIso8601String()})');
+      _running?.deleteSync();
     } on Object {
       // best effort
     }

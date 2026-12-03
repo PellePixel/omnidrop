@@ -19,6 +19,25 @@ jobs:
           channel: stable
           cache: true
       - run: flutter build windows --release --build-name=1.0.${{ github.run_number }} --build-number=${{ github.run_number }} --dart-define=APP_BUILD=${{ github.run_number }}
+      - name: PowerShell-skripten (syntax, och att de går att köra)
+        shell: powershell
+        run: |
+          dart run tool/ps_scripts.dart ps-scripts
+          foreach ($f in Get-ChildItem ps-scripts\*.ps1) {
+            $errs = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errs) | Out-Null
+            if ($errs) { $errs | ForEach-Object { Write-Error "$($f.Name): $_" }; exit 1 }
+            Write-Host "$($f.Name): syntax ok"
+          }
+          $out = powershell -NoProfile -ExecutionPolicy Bypass -File ps-scripts\firewall-check.ps1
+          Write-Host "brandväggskontroll: $out"
+          if ("$out" -ne 'ok' -and "$out" -ne 'no') { exit 1 }
+          $env:OD_SSID = 'OmniDrop-TEST'; $env:OD_PASS = 'test12345678'
+          $out = 'stop' | powershell -NoProfile -ExecutionPolicy Bypass -File ps-scripts\hotspot.ps1
+          Write-Host "eget wifi: $out"
+          if ("$out" -match 'Unable to find type|Cannot find type|ParserError|is not recognized') { exit 1 }
+          if ("$out" -notmatch '^(OK|ERR)') { exit 1 }
+          exit 0
       - name: Provstart (släpper aldrig en version som inte startar)
         shell: pwsh
         run: |

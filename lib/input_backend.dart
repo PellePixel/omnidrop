@@ -241,9 +241,9 @@ class ChannelInputBackend implements InputBackend {
   /// Seconds since the last mouse or keyboard input on this computer.
   Future<double> idleSeconds() async {
     try {
-      return (await _ch.invokeMethod<num>('idleSeconds'))?.toDouble() ?? 0;
+      return (await _ch.invokeMethod<num>('idleSeconds'))?.toDouble() ?? -1;
     } on Object {
-      return 0;
+      return -1; // unknown (older native part)
     }
   }
 

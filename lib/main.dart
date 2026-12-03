@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:ui' show PlatformDispatcher;
+import 'dart:ui' show AppExitResponse, PlatformDispatcher;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
@@ -24,7 +24,18 @@ final app = AppState();
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await Health.instance.init();
+  try {
+    await Health.instance.init();
+  } on Object {
+    // diagnostics only
+  }
+  // A normal close is recorded, so the next start can tell it from a crash.
+  AppLifecycleListener(
+    onExitRequested: () async {
+      Health.instance.exiting('stängd');
+      return AppExitResponse.exit;
+    },
+  );
   FlutterError.onError = (d) {
     Health.instance.error(d.exception, d.stack);
     FlutterError.presentError(d);
@@ -33,7 +44,13 @@ Future<void> main() async {
     Health.instance.error(e, st);
     return true; // logged; keep running
   };
-  await app.init();
+  try {
+    await app.init();
+  } on Object catch (e, st) {
+    // Never a running app without a window: show it, even if part of the
+    // start failed (that part is in the diagnostics).
+    Health.instance.error('start: $e', st);
+  }
   runApp(const OmniDropApp());
 }
 
@@ -88,7 +105,7 @@ class _HomePageState extends State<HomePage> {
       // A message from someone whose conversation isn't open: show it.
       ..add(
         app.messenger.received.listen((msg) {
-          if (!mounted || app.messenger.open == msg.peer) return;
+          if (!mounted || app.messenger.isOpen(msg.peer)) return;
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
               content: Text(
@@ -524,6 +541,20 @@ class _HomePageState extends State<HomePage> {
                 MaterialPageRoute<void>(builder: (_) => KvmPage(app: app)),
               ),
             ),
+          IconButton(
+            tooltip: 'Meddelanden',
+            icon: Badge(
+              isLabelVisible: app.messenger.totalUnread > 0,
+              label: Text('${app.messenger.totalUnread}'),
+              child: const Icon(Icons.forum_outlined),
+            ),
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute<void>(
+                builder: (_) => ConversationsPage(app: app),
+              ),
+            ),
+          ),
           IconButton(
             tooltip: 'Utan router',
             icon: const Icon(Icons.wifi_tethering),

@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'app_state.dart';
 import 'core/discovery.dart';
 import 'core/kvm.dart';
+import 'health.dart';
 import 'input_backend.dart';
 import 'screen_view_page.dart';
 
@@ -169,6 +170,7 @@ class _KvmPageState extends State<KvmPage> {
       'sh',
       app,
     ], mode: ProcessStartMode.detached);
+    Health.instance.exiting('startar om för Hjälpmedel');
     exit(0);
   }
 

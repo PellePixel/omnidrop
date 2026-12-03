@@ -180,6 +180,11 @@ class MainActivity : FlutterActivity() {
             wifi.startLocalOnlyHotspot(object : WifiManager.LocalOnlyHotspotCallback() {
                 override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation) {
                     hotspot = reservation
+                    if (boundWifi != null) {
+                        getSystemService(ConnectivityManager::class.java)?.bindProcessToNetwork(null)
+                        boundWifi = null
+                        netChannel?.invokeMethod("networkChanged", null)
+                    }
                     finishHotspot(info = hotspotInfo(reservation))
                 }
 
@@ -235,36 +240,72 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         stopHotspot()
+        val cm = getSystemService(ConnectivityManager::class.java)
+        wifiCallback?.let { cb ->
+            try {
+                cm?.unregisterNetworkCallback(cb)
+            } catch (_: Exception) {
+            }
+        }
+        wifiCallback = null
+        if (boundWifi != null) cm?.bindProcessToNetwork(null)
+        boundWifi = null
         super.onDestroy()
     }
 
     /** On a Wi-Fi without internet (another device's own network) Android
      *  sends traffic over mobile data instead, so the other devices can't be
      *  reached. Bind the app to such a Wi-Fi while connected to it. */
+    private var wifiCallback: ConnectivityManager.NetworkCallback? = null
+    private val unvalidatedSince = HashMap<Network, Long>()
+
     private fun preferLocalWifi() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
         val req = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .build()
-        cm.registerNetworkCallback(req, object : ConnectivityManager.NetworkCallback() {
+        val main = Handler(Looper.getMainLooper())
+        fun bind(n: Network?) {
+            if (boundWifi == n) return
+            if (cm.bindProcessToNetwork(n)) {
+                boundWifi = n
+                // Sockets made before keep the old route: Dart makes new ones.
+                main.post { netChannel?.invokeMethod("networkChanged", null) }
+            }
+        }
+        val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onCapabilitiesChanged(n: Network, caps: NetworkCapabilities) {
                 val online = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-                if (!online && boundWifi != n) {
-                    if (cm.bindProcessToNetwork(n)) boundWifi = n
-                } else if (online && boundWifi == n) {
-                    cm.bindProcessToNetwork(null)
-                    boundWifi = null
+                if (online) {
+                    unvalidatedSince.remove(n)
+                    if (boundWifi == n) bind(null)
+                    return
                 }
+                // Only a Wi-Fi that stays without internet (another device's
+                // own network), not every Wi-Fi in its first seconds; never
+                // while we host our own network (its clients are reached
+                // through another route); and only if Android sends traffic
+                // elsewhere (mobile data) instead.
+                val since = unvalidatedSince.getOrPut(n) { System.currentTimeMillis() }
+                main.postDelayed({
+                    val still = cm.getNetworkCapabilities(n)
+                        ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == false
+                    if (still && hotspot == null && cm.activeNetwork != n &&
+                        System.currentTimeMillis() - since >= 8000) {
+                        bind(n)
+                    }
+                }, 8500)
             }
 
             override fun onLost(n: Network) {
-                if (boundWifi == n) {
-                    cm.bindProcessToNetwork(null)
-                    boundWifi = null
-                }
+                unvalidatedSince.remove(n)
+                if (boundWifi == n) bind(null)
             }
-        })
+        }
+        cm.registerNetworkCallback(req, cb)
+        wifiCallback = cb
     }
 
     companion object {

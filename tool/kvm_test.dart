@@ -443,6 +443,25 @@ Future<void> main() async {
     () => ma.calls.contains('stopCapture'),
     'skärmfångsten stoppas när ingen tittar',
   );
+  // 9a2. Messages over the encrypted link: the real sender, and a receipt.
+  Map<String, dynamic>? gotMsg;
+  a.onMessage = (m) {
+    gotMsg = m;
+    return true;
+  };
+  final delivered = await b.sendSecure('aaa', {
+    't': 'msg',
+    'id': 'm1',
+    'from': 'zzz', // claims to be someone else
+    'name': 'PC',
+    'text': 'hej',
+  });
+  check(delivered, 'meddelandet kvitteras över länken');
+  check(
+    gotMsg?['from'] == 'bbb',
+    'avsändaren är den länken säger, inte texten',
+  );
+
   // 9b2. Only the changed part of the screen is sent.
   ma.calls.clear();
   await b.watch('aaa', true);

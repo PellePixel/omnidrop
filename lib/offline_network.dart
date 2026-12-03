@@ -7,6 +7,8 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'core/win_scripts.dart';
+
 enum OfflineState { off, starting, on, failed }
 
 /// An own Wi-Fi network made by this device, so devices can send directly
@@ -21,6 +23,7 @@ class OfflineNetwork extends ChangeNotifier {
     if (Platform.isAndroid) {
       _ch.setMethodCallHandler((call) async {
         if (call.method == 'hotspotStopped') _set(OfflineState.off);
+        if (call.method == 'networkChanged') onNetworkChanged?.call();
       });
     }
   }
@@ -30,6 +33,9 @@ class OfflineNetwork extends ChangeNotifier {
   static const firewallRule = 'OmniDrop (all networks)';
 
   static bool get canHost => Platform.isAndroid || Platform.isWindows;
+
+  /// Android moved the app to another network: sockets must be made anew.
+  void Function()? onNetworkChanged;
 
   OfflineState state = OfflineState.off;
   String? ssid;
@@ -61,7 +67,17 @@ class OfflineNetwork extends ChangeNotifier {
     _set(OfflineState.starting);
     try {
       if (Platform.isAndroid) {
-        final m = await _ch.invokeMapMethod<String, Object?>('startHotspot');
+        // The permission dialog can be lost (app restarted meanwhile):
+        // never leave the switch spinning forever.
+        final m = await _ch
+            .invokeMapMethod<String, Object?>('startHotspot')
+            .timeout(
+              const Duration(seconds: 60),
+              onTimeout: () => throw PlatformException(
+                code: 'timeout',
+                message: 'Svarade inte. Försök igen.',
+              ),
+            );
         ssid = (m?['ssid'] as String?)?.replaceAll('"', '');
         password = m?['password'] as String?;
         wpa3Only = m?['wpa3Only'] == true;
@@ -130,43 +146,10 @@ class OfflineNetwork extends ChangeNotifier {
     await f.writeAsString(jsonEncode({'ssid': ssid, 'password': password}));
   }
 
-  static const _psScript = r'''
-$ErrorActionPreference = 'Stop'
-try {
-  $null = [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher, Windows.Devices.WiFiDirect, ContentType = WindowsRuntime]
-  $null = [Windows.Security.Credentials.PasswordCredential, Windows.Security.Credentials, ContentType = WindowsRuntime]
-  $p = New-Object Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher
-  $p.Advertisement.IsAutonomousGroupOwnerEnabled = $true
-  $p.Advertisement.LegacySettings.IsEnabled = $true
-  $p.Advertisement.LegacySettings.Ssid = $env:OD_SSID
-  $c = New-Object Windows.Security.Credentials.PasswordCredential
-  $c.Password = $env:OD_PASS
-  $p.Advertisement.LegacySettings.Passphrase = $c
-  $p.Start()
-  for ($i = 0; $i -lt 50 -and "$($p.Status)" -ne 'Started' -and "$($p.Status)" -ne 'Aborted'; $i++) {
-    Start-Sleep -Milliseconds 100
-  }
-  if ("$($p.Status)" -ne 'Started') {
-    [Console]::Out.WriteLine("ERR $($p.Status)")
-    exit 1
-  }
-  [Console]::Out.WriteLine('OK')
-  while ($true) {
-    $l = [Console]::In.ReadLine()
-    if ($null -eq $l -or $l -eq 'stop') { break }
-  }
-  $p.Stop()
-} catch {
-  [Console]::Out.WriteLine('ERR ' + $_.Exception.Message)
-  exit 1
-}
-''';
-
   Future<void> _startWindows() async {
     await _loadWindowsCredentials();
-    unawaited(ensureFirewall());
     final encoded = base64.encode([
-      for (final u in _psScript.codeUnits) ...[u & 0xFF, u >> 8],
+      for (final u in WinScripts.hotspot.codeUnits) ...[u & 0xFF, u >> 8],
     ]);
     final ps = await Process.start(
       'powershell.exe',
@@ -181,20 +164,30 @@ try {
       environment: {'OD_SSID': ssid!, 'OD_PASS': password!},
     );
     _ps = ps;
+    // Writing to a process that already ended fails here: not an error.
+    ps.stdin.done.catchError((Object _) {}).ignore();
     final first = Completer<String>();
-    ps.stdout
-        .transform(const SystemEncoding().decoder)
-        .transform(const LineSplitter())
-        .listen((l) {
-          if (!first.isCompleted && (l == 'OK' || l.startsWith('ERR'))) {
-            first.complete(l);
-          }
-        });
+    String? died;
+    ps.stdout.transform(utf8.decoder).transform(const LineSplitter()).listen((
+      l,
+    ) {
+      if (!first.isCompleted && (l == 'OK' || l.startsWith('ERR'))) {
+        first.complete(l);
+      } else if (l.startsWith('ERR')) {
+        died = l.substring(3).trim();
+      }
+    });
     ps.stderr.drain<void>().ignore();
     unawaited(
       ps.exitCode.then((_) {
         if (!first.isCompleted) first.complete('ERR');
-        if (_ps == ps && state == OfflineState.on) _set(OfflineState.off);
+        if (_ps == ps && state == OfflineState.on) {
+          _set(
+            OfflineState.failed,
+            err:
+                'Nätverket stängdes av Windows (${died ?? 'okänt'}). Slå på wifi och försök igen.',
+          );
+        }
       }),
     );
     final res = await first.future.timeout(
@@ -205,6 +198,7 @@ try {
       _set(OfflineState.on);
     } else {
       ps.kill();
+      _ps = null;
       _set(
         OfflineState.failed,
         err:
@@ -215,39 +209,57 @@ try {
   }
 
   /// Windows treats a new network (own network, direct cable) as public, and
-  /// the firewall then blocks other devices. Adds a rule for OmniDrop on all
-  /// networks; Windows asks for admin approval once.
+  /// the firewall then blocks other devices. OmniDrop needs an allow rule for
+  /// all networks for this very exe, and no block rule (Windows makes one
+  /// when only "private" was ticked at the first question; block wins).
   static Future<bool> firewallOk() async {
     if (!Platform.isWindows) return true;
+    final check = WinScripts.firewallCheck(
+      Platform.resolvedExecutable,
+      firewallRule,
+    );
     try {
-      final r = await Process.run('netsh', [
-        'advfirewall',
-        'firewall',
-        'show',
-        'rule',
-        'name=$firewallRule',
+      final r = await Process.run('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-EncodedCommand',
+        _encode(check),
       ]);
-      return r.exitCode == 0;
+      return '${r.stdout}'.trim() == 'ok';
     } on Object {
-      return true;
+      return true; // can't tell: don't nag
     }
   }
 
-  static Future<bool> ensureFirewall() async {
+  static Future<bool>? _fixing;
+
+  /// Fixes the firewall (one Windows admin prompt). Only from the button.
+  static Future<bool> ensureFirewall() =>
+      _fixing ??= _ensureFirewall().whenComplete(() => _fixing = null);
+
+  static Future<bool> _ensureFirewall() async {
     if (await firewallOk()) return true;
-    final exe = Platform.resolvedExecutable.replaceAll("'", "''");
-    final args =
-        'advfirewall firewall add rule name="$firewallRule" dir=in action=allow '
-        'program="$exe" enable=yes profile=any';
+    final fix = WinScripts.firewallFix(
+      Platform.resolvedExecutable,
+      firewallRule,
+    );
     try {
+      // Elevated: Windows asks once. The script travels encoded, so no
+      // quoting of paths can break it.
       await Process.run('powershell.exe', [
         '-NoProfile',
         '-Command',
-        "Start-Process netsh -Verb RunAs -Wait -WindowStyle Hidden -ArgumentList '$args'",
+        "Start-Process powershell.exe -Verb RunAs -Wait -WindowStyle Hidden "
+            "-ArgumentList '-NoProfile','-EncodedCommand','${_encode(fix)}'",
       ]);
     } on Object {
       // declined
     }
     return firewallOk();
   }
+
+  /// PowerShell's -EncodedCommand: UTF-16LE in base64.
+  static String _encode(String script) => base64.encode([
+    for (final u in script.codeUnits) ...[u & 0xFF, u >> 8],
+  ]);
 }

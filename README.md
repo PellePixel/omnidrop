@@ -10,6 +10,7 @@ konto, ingen molntjänst. Enheterna pratar direkt med varandra på ditt nätverk
 |---|:-:|:-:|:-:|:-:|:-:|
 | Skicka filer och mappar i valfri storlek | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Klistra in kopierade filer (Ctrl/⌘+V) | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Skicka meddelanden | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Dela mus och tangentbord (upp till 5 datorer) | ✅ | ✅ | – | – | – |
 | Se och styra en annan dators skärm (bild-i-bild) | ✅ | ✅ | ✅ ³ | ✅ ³ | ✅ ³ |
 | Den andra datorn som extra skärm i systeminställningarna | ✅ | ✅ | – | – | – |
@@ -32,6 +33,8 @@ konto, ingen molntjänst. Enheterna pratar direkt med varandra på ditt nätverk
    - **Linux:** `OmniDrop-Linux.tar.gz`. Packa upp och kör `./omnidrop`.
 2. Starta OmniDrop på enheterna. På samma nätverk hittar de varandra automatiskt.
 3. Klicka på en enhet för att skicka filer, eller tryck **Via IP** om den inte syns.
+   Pratbubblan vid enheten skickar meddelanden, direkt mellan enheterna
+   (krypterat till ihopkopplade enheter).
 
 ### Se och styra en annan dators skärm
 
@@ -158,6 +161,7 @@ skärmdrivrutinen inlagd (verifierad med SHA-256).
 ```bash
 dart run tool/bench.dart 2048   # filöverföring: 2 GB med avbrott, återupptagning och byte-för-byte-kontroll
 dart run tool/kvm_test.dart     # musdelning: parkoppling, kryptering, placering och flera datorer i rad
+dart run tool/messages_test.dart # meddelanden mellan enheter
 dart run tool/update_test.dart  # uppdatering mot riktiga releaser, inklusive en manipulerad fil
 ```
 

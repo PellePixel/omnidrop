@@ -12,6 +12,7 @@ import 'package:path_provider/path_provider.dart';
 import 'health.dart';
 import 'core/discovery.dart';
 import 'core/kvm.dart';
+import 'core/messages.dart';
 import 'core/secure_link.dart';
 import 'core/transfer.dart';
 import 'core/wire.dart';
@@ -20,6 +21,7 @@ import 'update_service.dart';
 
 /// Wires settings, discovery and the transfer node together for the UI.
 class AppState {
+  late final Messenger messenger;
   late String id;
   late String name;
   late String downloadDir;
@@ -97,6 +99,13 @@ class AppState {
       node.port = 0;
       await node.start();
     }
+    messenger = Messenger(
+      myId: id,
+      myName: () => name,
+      file: File('${support.path}/messages.json'),
+    );
+    await messenger.load();
+    node.onMessage = messenger.receive;
     discovery = Discovery(id: id, name: name, tcpPort: node.port);
     await discovery.start();
     addresses = await localAddresses();
@@ -108,6 +117,11 @@ class AppState {
     // and Windows can also share their own mouse, keyboard and screen.
     _kvmFile = File('${support.path}/kvm.json');
     await _startKvm();
+    final k = kvm;
+    if (k != null) {
+      k.onMessage = messenger.receive;
+      messenger.secureSend = k.sendSecure;
+    }
 
     // Never restart for an update in the middle of something.
     updates = UpdateService(

@@ -111,6 +111,9 @@ class Node {
   OfferHandler onOffer;
   int port;
 
+  /// A text message arrived ({id, from, name, text, time}).
+  void Function(Map<String, dynamic>)? onMessage;
+
   final transfers = <Transfer>[];
   final _changes = StreamController<void>.broadcast();
   Stream<void> get changes => _changes.stream;
@@ -164,6 +167,11 @@ class Node {
     switch (first['type']) {
       case 'offer':
         await _handleOffer(s, r, first);
+      case 'msg':
+        onMessage?.call(first);
+        writeFrame(s, {'type': 'msgok'});
+        await s.flush();
+        s.destroy();
       case 'data':
         final inc = _incoming[first['tid']];
         if (inc == null) {

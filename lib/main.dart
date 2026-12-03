@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'app_state.dart';
+import 'chat_page.dart';
 import 'health.dart';
 import 'core/discovery.dart';
 import 'core/secure_link.dart';
@@ -82,6 +83,28 @@ class _HomePageState extends State<HomePage> {
         // A computer wants this device as its extra screen: show it.
         ..add(kvm.extendRequests.listen(_openExtend));
     }
+    _subs
+      ..add(app.messenger.changes.listen((_) => _refresh()))
+      // A message from someone whose conversation isn't open: show it.
+      ..add(
+        app.messenger.received.listen((msg) {
+          if (!mounted || app.messenger.open == msg.peer) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                '${msg.peerName}: ${msg.text}',
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+              ),
+              duration: const Duration(seconds: 6),
+              action: SnackBarAction(
+                label: 'Svara',
+                onPressed: () => _openChat(msg.peer, msg.peerName),
+              ),
+            ),
+          );
+        }),
+      );
     app.askUser = _askAccept;
     app.askPairing = _askPairing;
   }
@@ -649,6 +672,26 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  Widget _chatButton(String id, String name) {
+    final n = app.messenger.unread[id] ?? 0;
+    return IconButton(
+      tooltip: 'Meddelanden',
+      icon: Badge(
+        isLabelVisible: n > 0,
+        label: Text('$n'),
+        child: const Icon(Icons.chat_bubble_outline),
+      ),
+      onPressed: () => _openChat(id, name),
+    );
+  }
+
+  Future<void> _openChat(String id, String name) => Navigator.push(
+    context,
+    MaterialPageRoute<void>(
+      builder: (_) => ChatPage(app: app, peerId: id, name: name),
+    ),
+  );
+
   Widget _peerTile(Peer p) {
     final paired = app.kvm?.pairs.containsKey(p.id) ?? false;
     final canShow = paired && (p.os == 'macos' || p.os == 'windows');
@@ -671,7 +714,7 @@ class _HomePageState extends State<HomePage> {
                   ),
                 ),
               ),
-
+            _chatButton(p.id, p.name),
             const Icon(Icons.send),
           ],
         ),

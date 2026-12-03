@@ -1039,6 +1039,17 @@ class KvmService {
   }
 
   /// Everything needed to see why the mouse does or doesn't cross.
+  /// A text message arrived over a link (set by the app).
+  void Function(Map<String, dynamic>)? onMessage;
+
+  /// Sends [msg] over the encrypted link to [peerId], if connected.
+  Future<bool> sendSecure(String peerId, Map<String, dynamic> msg) async {
+    final link = peer(peerId).link;
+    if (link == null) return false;
+    await link.send(msg);
+    return true;
+  }
+
   /// Version, why it last stopped, recent errors (set by the app).
   Map<String, dynamic> Function() appInfo = () => {};
 
@@ -2006,6 +2017,7 @@ class KvmService {
   };
 
   Future<void> _onRemote(String from, Map<String, dynamic> m) async {
+    if (m['t'] == 'msg') return onMessage?.call(m);
     if (_viewTypes.contains(m['t'])) return _onViewMessage(from, m);
     if (_windowTypes.contains(m['t'])) return _onWindowMessage(from, m);
     final pair = pairs[from];

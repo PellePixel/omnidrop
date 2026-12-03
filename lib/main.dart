@@ -130,22 +130,50 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _openExtend(String peerId) async {
     // Already some computer's screen: one at a time.
-    if (_extendOpen != null || !mounted) return;
+    if (_extendOpen != null || !mounted || ScreenViewPage.isOpen(peerId)) {
+      return;
+    }
     _extendOpen = peerId;
     await Navigator.push(
       context,
       MaterialPageRoute<void>(
+        fullscreenDialog: true,
         builder: (_) => ScreenViewPage(app: app, peerId: peerId, extend: true),
       ),
     );
     _extendOpen = null;
   }
 
+  /// One question at a time (two pairings or offers at once would stack
+  /// dialogs), and it closes by itself after [limit] (the other side gave up
+  /// or vanished).
+  Future<void> _dialogs = Future.value();
+
+  Future<bool?> _ask(Duration limit, WidgetBuilder builder) {
+    final done = Completer<bool?>();
+    _dialogs = _dialogs.then((_) async {
+      if (!mounted) return done.complete(null);
+      var open = true;
+      final t = Timer(limit, () {
+        if (open && mounted) Navigator.of(context, rootNavigator: true).pop();
+      });
+      final r = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: builder,
+      );
+      open = false;
+      t.cancel();
+      done.complete(r);
+    });
+    return done.future;
+  }
+
   Future<bool> _askPairing(PairingOffer o) async {
-    final res = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (c) => AlertDialog(
+    final res = await _ask(
+      const Duration(minutes: 3),
+      (c) => AlertDialog(
+        scrollable: true,
         icon: const Icon(Icons.mouse_outlined),
         title: Text('Dela mus och tangentbord med ${o.peerName}?'),
         content: Column(
@@ -195,10 +223,10 @@ class _HomePageState extends State<HomePage> {
 
   Future<bool> _askAccept(IncomingOffer o) async {
     final t = o.transfer;
-    final res = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (c) => AlertDialog(
+    final res = await _ask(
+      const Duration(minutes: 2),
+      (c) => AlertDialog(
+        scrollable: true,
         title: Text('${t.peerName} vill skicka'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -364,7 +392,7 @@ class _HomePageState extends State<HomePage> {
     if (!mounted) return;
     final total = entries.fold<int>(0, (a, f) => a + f.size);
     final what = paths.length == 1
-        ? paths.first.split('/').last
+        ? paths.first.split(RegExp(r'[/\\]')).last
         : '${paths.length} objekt';
     final peers = app.discovery.peers.values.toList()
       ..sort((a, b) => a.name.compareTo(b.name));
@@ -823,7 +851,10 @@ class _TransferCard extends StatelessWidget {
                     style: Theme.of(context).textTheme.titleSmall,
                   ),
                 ),
-                if (running)
+                // An incoming offer is answered in its dialog, not here.
+                if (running &&
+                    !(t.direction == Direction.receive &&
+                        t.status == TransferStatus.waiting))
                   IconButton(
                     tooltip: 'Avbryt',
                     onPressed: t.cancel,

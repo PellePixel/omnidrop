@@ -27,6 +27,9 @@ class ScreenViewPage extends StatefulWidget {
   final String peerId;
   final bool extend;
 
+  /// A view of [peerId]'s screen is open right now.
+  static bool isOpen(String peerId) => _ScreenViewPageState.isOpenFor(peerId);
+
   @override
   State<ScreenViewPage> createState() => _ScreenViewPageState();
 }
@@ -76,6 +79,14 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
 
   static bool get _phone => Platform.isAndroid || Platform.isIOS;
 
+  /// Open viewers per computer: watching only stops when the last closes.
+  static final _open = <String, int>{};
+  static bool isOpenFor(String peerId) => (_open[peerId] ?? 0) > 0;
+
+  /// We switched the computer on to watch it: switch it off again after.
+  bool _enabledByUs = false;
+  String? _startError;
+
   // Two-finger scrolling on touch screens.
   final _touches = <int, Offset>{};
   bool _scrolling = false;
@@ -83,10 +94,23 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
   @override
   void initState() {
     super.initState();
+    _open[widget.peerId] = (_open[widget.peerId] ?? 0) + 1;
     // Watching needs a live link: switch the computer on if it was off.
     if (!kvm.enabled.contains(widget.peerId)) {
-      kvm.setEnabled(widget.peerId, true);
+      if (kvm.enabled.length >= kMaxPeers) {
+        _startError =
+            'Max antal enheter är påslagna. Stäng av en under musikonen '
+            'först.';
+      } else {
+        kvm.setEnabled(widget.peerId, true);
+        _enabledByUs = true;
+      }
     }
+    // Leaving the view (another app, ⌘/Alt+Tab): nothing may stay held
+    // down on the other computer.
+    _focus.addListener(() {
+      if (!_focus.hasFocus) _releaseAll();
+    });
     if (widget.extend) {
       unawaited(_startExtend());
     } else {
@@ -118,6 +142,17 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
       _fps = _frames;
       _frames = 0;
     });
+  }
+
+  void _releaseAll() {
+    for (final b in _down) {
+      unawaited(kvm.viewButton(widget.peerId, b, false));
+    }
+    for (final k in _keys) {
+      unawaited(kvm.viewKey(widget.peerId, k, false));
+    }
+    _down.clear();
+    _keys.clear();
   }
 
   static Future<void> _keepScreenOn(bool on) async {
@@ -241,13 +276,15 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
       unawaited(s.cancel());
     }
     _fpsTimer?.cancel();
-    for (final b in _down) {
-      unawaited(kvm.viewButton(widget.peerId, b, false));
+    _releaseAll();
+    final left = (_open[widget.peerId] ?? 1) - 1;
+    if (left <= 0) {
+      _open.remove(widget.peerId);
+      unawaited(kvm.watch(widget.peerId, false));
+      if (_enabledByUs) kvm.setEnabled(widget.peerId, false);
+    } else {
+      _open[widget.peerId] = left;
     }
-    for (final k in _keys) {
-      unawaited(kvm.viewKey(widget.peerId, k, false));
-    }
-    unawaited(kvm.watch(widget.peerId, false));
     if (_pip) unawaited(ViewerWindow.pip(false));
     if (_full) unawaited(ViewerWindow.fullscreen(false));
     _focus.dispose();
@@ -257,22 +294,28 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
   Future<void> _setPip(bool on) async {
     if (on && _full) await _setFull(false);
     await ViewerWindow.pip(on);
-    setState(() => _pip = on);
+    if (mounted) setState(() => _pip = on);
   }
 
   Future<void> _setFull(bool on) async {
     if (on && _pip) await _setPip(false);
     await ViewerWindow.fullscreen(on);
-    setState(() => _full = on);
+    if (mounted) setState(() => _full = on);
   }
 
   // ------------------------------------------------------------- input
 
   /// Local position in the picture → point on the other computer's desktop.
-  (double, double)? _remote(Offset local, Rect shown, List<double> rect) {
-    if (!shown.contains(local)) return null;
-    final fx = (local.dx - shown.left) / shown.width;
-    final fy = (local.dy - shown.top) / shown.height;
+  (double, double)? _remote(
+    Offset local,
+    Rect shown,
+    List<double> rect, {
+    bool clamp = false,
+  }) {
+    if (!clamp && !shown.contains(local)) return null;
+    // While dragging past the edge of the picture: stay on its edge.
+    final fx = ((local.dx - shown.left) / shown.width).clamp(0.0, 1.0);
+    final fy = ((local.dy - shown.top) / shown.height).clamp(0.0, 1.0);
     return (rect[0] + fx * rect[2], rect[1] + fy * rect[3]);
   }
 
@@ -282,7 +325,7 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
     List<double> rect, {
     bool force = false,
   }) {
-    final at = _remote(local, shown, rect);
+    final at = _remote(local, shown, rect, clamp: _down.isNotEmpty);
     if (at == null || !_control) return;
     // Pointer moves are sent at most ~120 times a second.
     final now = DateTime.now();
@@ -358,8 +401,20 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
             _pointer(e.localPosition, shown, rect);
           },
           onPointerCancel: (e) {
+            // A system gesture or call took the touch: let go everywhere.
             _touches.remove(e.pointer);
             if (_touches.isEmpty) _scrolling = false;
+            for (final b in _down.toList()) {
+              unawaited(kvm.viewButton(widget.peerId, b, false));
+            }
+            _down.clear();
+          },
+          // Trackpads scroll with pan gestures, not wheel events.
+          onPointerPanZoomUpdate: (e) {
+            if (!_control) return;
+            unawaited(
+              kvm.viewWheel(widget.peerId, e.panDelta.dx, e.panDelta.dy),
+            );
           },
           onPointerDown: (e) {
             _focus.requestFocus();
@@ -388,6 +443,10 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
           onPointerUp: (e) {
             _touches.remove(e.pointer);
             if (_touches.isEmpty) _scrolling = false;
+            // Exactly where it was let go (moves are thinned out).
+            if (_down.isNotEmpty) {
+              _pointer(e.localPosition, shown, rect, force: true);
+            }
             for (final b in _down.toList()) {
               unawaited(kvm.viewButton(widget.peerId, b, false));
             }
@@ -423,7 +482,7 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
   }
 
   Widget _waiting(ColorScheme cs) {
-    final err = peer.viewError;
+    final err = _startError ?? peer.viewError;
     final connected = peer.connected;
     return Center(
       child: Padding(
@@ -513,7 +572,10 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
       autofocus: true,
       onKeyEvent: _onKey,
       child: MouseRegion(
-        onEnter: (_) => setState(() => _hover = true),
+        onHover: (e) {
+          final near = e.localPosition.dy < 60;
+          if (near != _hover) setState(() => _hover = near);
+        },
         onExit: (_) => setState(() => _hover = false),
         child: Stack(
           children: [
@@ -522,14 +584,31 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
                   ? _waiting(cs)
                   : _picture(img, rect),
             ),
-            // Controls: always in the normal view, on hover in PiP/full screen.
-            if (!bare || _hover)
+            // Controls: in the app bar normally; in PiP/full screen only
+            // while the mouse is near the top, so they cover nothing.
+            if (bare && _hover && !(widget.extend && _phone))
               Positioned(top: 8, right: 8, child: _toolbar()),
-            // Touch screens have no hover: a faint close button instead.
+            if (img != null && !peer.connected)
+              Positioned(
+                left: 0,
+                right: 0,
+                top: 0,
+                child: Container(
+                  color: Colors.black87,
+                  padding: const EdgeInsets.all(8),
+                  child: Text(
+                    'Anslutningen till $name bröts – ansluter igen…',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: Colors.white),
+                  ),
+                ),
+              ),
+            // Touch screens have no hover: a faint close button instead,
+            // bottom right (top left is where a Mac's menu is).
             if (widget.extend && _phone)
               Positioned(
-                top: 4,
-                left: 4,
+                bottom: 4,
+                right: 4,
                 child: Opacity(
                   opacity: 0.35,
                   child: IconButton(
@@ -561,8 +640,11 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
               title: Text(widget.extend ? 'Skärm till $name' : '$name – skärm'),
               backgroundColor: Colors.black,
               foregroundColor: Colors.white,
+              actions: [_toolbar(), const SizedBox(width: 8)],
             ),
-      body: SafeArea(child: body),
+      // An extra screen uses all of the phone's screen (it was made that
+      // size); a normal view stays clear of notches.
+      body: widget.extend ? body : SafeArea(child: body),
     );
   }
 }

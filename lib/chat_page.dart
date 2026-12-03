@@ -180,7 +180,11 @@ class _ChatPageState extends State<ChatPage> {
                       onKeyEvent: (node, e) {
                         if (desktop &&
                             e is KeyDownEvent &&
-                            e.logicalKey == LogicalKeyboardKey.enter &&
+                            (e.logicalKey == LogicalKeyboardKey.enter ||
+                                e.logicalKey ==
+                                    LogicalKeyboardKey.numpadEnter) &&
+                            // Not while composing (accents, IME).
+                            !_text.value.composing.isValid &&
                             !HardwareKeyboard.instance.isShiftPressed) {
                           unawaited(_send());
                           return KeyEventResult.handled;

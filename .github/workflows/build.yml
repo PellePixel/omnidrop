@@ -122,7 +122,10 @@ jobs:
           else
             echo "Ingen signeringsnyckel – Android-uppdateringar kan då inte installeras över äldre versioner."
           fi
-      - run: flutter build apk --release --build-name=1.0.${{ github.run_number }} --build-number=${{ github.run_number }} --dart-define=APP_BUILD=${{ github.run_number }}
+      - name: Bygg APK (försöker igen vid tillfälliga nätverksfel)
+        run: |
+          args="--release --build-name=1.0.${{ github.run_number }} --build-number=${{ github.run_number }} --dart-define=APP_BUILD=${{ github.run_number }}"
+          flutter build apk $args || { echo "Försöker igen om 30 s"; sleep 30; flutter build apk $args; }
       - uses: actions/upload-artifact@v5
         with:
           name: OmniDrop-Android

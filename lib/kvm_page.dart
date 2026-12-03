@@ -259,7 +259,29 @@ class _KvmPageState extends State<KvmPage> {
                   ),
                 ],
                 PopupMenuButton<String>(
-                  onSelected: (_) => kvm.forget(p.id),
+                  onSelected: (_) async {
+                    final ok = await showDialog<bool>(
+                      context: context,
+                      builder: (c) => AlertDialog(
+                        title: Text('Glömma ${p.name}?'),
+                        content: const Text(
+                          'Ihopkopplingen tas bort. För att använda den igen '
+                          'kopplar ni ihop och jämför koden en gång till.',
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(c, false),
+                            child: const Text('Avbryt'),
+                          ),
+                          FilledButton(
+                            onPressed: () => Navigator.pop(c, true),
+                            child: const Text('Glöm'),
+                          ),
+                        ],
+                      ),
+                    );
+                    if (ok == true) kvm.forget(p.id);
+                  },
                   itemBuilder: (_) => const [
                     PopupMenuItem(value: 'forget', child: Text('Glöm datorn')),
                   ],
@@ -271,9 +293,12 @@ class _KvmPageState extends State<KvmPage> {
       for (final p in fresh)
         Card(
           child: ListTile(
-            leading: Icon(
-              p.os == 'macos' ? Icons.laptop_mac : Icons.laptop_windows,
-            ),
+            leading: Icon(switch (p.os) {
+              'macos' => Icons.laptop_mac,
+              'windows' => Icons.laptop_windows,
+              'android' || 'ios' => Icons.smartphone,
+              _ => Icons.computer,
+            }),
             title: Text(p.name),
             subtitle: Text(p.address.address),
             trailing: _busy
@@ -638,6 +663,7 @@ class _ArrangementState extends State<_Arrangement> {
                     label(at, v.label, text),
                     Positioned.fromRect(
                       rect: toView(at),
+                      key: ValueKey(v.id),
                       child: MouseRegion(
                         cursor: _dragId == v.id
                             ? SystemMouseCursors.grabbing
@@ -653,7 +679,15 @@ class _ArrangementState extends State<_Arrangement> {
                               d.delta / scale,
                             );
                           }),
+                          // A cancelled drag (pointer lost, computer gone)
+                          // must not leave the view frozen.
+                          onPanCancel: () => setState(() {
+                            _drag = null;
+                            _dragId = null;
+                            _frozen = null;
+                          }),
                           onPanEnd: (_) {
+                            if (_dragId != v.id) return;
                             final snapped = _snap(
                               v,
                               _drag ?? _r(v.rect),
@@ -731,7 +765,7 @@ class _VirtualCardState extends State<_VirtualCard> {
     setState(() => _installing = 'Godkänn i Windows-rutorna som dyker upp…');
     try {
       if (!await input.vddInstall(w.round(), h.round())) {
-        setState(() => _installing = null);
+        if (mounted) setState(() => _installing = null);
         return; // UAC declined
       }
       final code = await input.vddWait();
@@ -747,7 +781,9 @@ class _VirtualCardState extends State<_VirtualCard> {
         }
         _snack('Installationen misslyckades$detail');
       } else {
-        setState(() => _installing = 'Startar den virtuella skärmen…');
+        if (mounted) {
+          setState(() => _installing = 'Startar den virtuella skärmen…');
+        }
         String? mon;
         for (var i = 0; i < 20 && mon == null; i++) {
           await Future<void>.delayed(const Duration(milliseconds: 500));
@@ -848,6 +884,8 @@ class _VirtualCardState extends State<_VirtualCard> {
             if (!mac) ...[
               if (enabled.length > 1)
                 DropdownButtonFormField<String>(
+                  // Rebuilt when the value changes elsewhere (else stale).
+                  key: ValueKey('peer:${kvm.virtualPeer}'),
                   initialValue: kvm.virtualPeer,
                   decoration: const InputDecoration(
                     labelText: 'Vilken dator ska den virtuella skärmen vara?',
@@ -860,6 +898,7 @@ class _VirtualCardState extends State<_VirtualCard> {
                 ),
               if (_monitors.length > 1)
                 DropdownButtonFormField<String>(
+                  key: ValueKey('mon:${kvm.virtualMonitor}'),
                   initialValue:
                       _monitors.any((m) => m['device'] == kvm.virtualMonitor)
                       ? kvm.virtualMonitor

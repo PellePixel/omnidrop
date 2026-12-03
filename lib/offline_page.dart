@@ -158,9 +158,11 @@ class _OfflinePageState extends State<OfflinePage> {
               children: [
                 Icon(Icons.wifi, color: cs.primary),
                 const SizedBox(width: 12),
-                Text(
-                  'Anslut till ett eget nätverk',
-                  style: Theme.of(context).textTheme.titleMedium,
+                Expanded(
+                  child: Text(
+                    'Anslut till ett eget nätverk',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
                 ),
               ],
             ),
@@ -190,9 +192,11 @@ class _OfflinePageState extends State<OfflinePage> {
               children: [
                 Icon(Icons.cable, color: cs.primary),
                 const SizedBox(width: 12),
-                Text(
-                  'Med kabel',
-                  style: Theme.of(context).textTheme.titleMedium,
+                Expanded(
+                  child: Text(
+                    'Med kabel',
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
                 ),
               ],
             ),

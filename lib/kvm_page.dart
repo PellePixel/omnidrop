@@ -131,23 +131,46 @@ class _KvmPageState extends State<KvmPage> {
             Platform.isMacOS
                 ? 'Slå på OmniDrop under Systeminställningar → Integritet '
                       'och säkerhet → Hjälpmedel. Det krävs för att läsa och '
-                      'styra musen och tangentbordet.\n\nHar du nyss '
-                      'uppdaterat appen? Ta då bort OmniDrop ur listan med "–" '
-                      'och lägg till den igen.'
+                      'styra musen och tangentbordet.\n\nRedan påslagen? '
+                      'Tryck Starta om. Hjälper inte det: ta bort OmniDrop ur '
+                      'listan med "–" och lägg till den igen.'
                 : 'Kunde inte starta mus- och tangentbordsdelning.',
             style: TextStyle(color: cs.onErrorContainer),
           ),
           if (Platform.isMacOS) ...[
             const SizedBox(height: 12),
-            FilledButton(
-              onPressed: () => widget.app.input?.requestPermission(),
-              child: const Text('Öppna inställningar'),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton(
+                  onPressed: () => widget.app.input?.requestPermission(),
+                  child: const Text('Öppna inställningar'),
+                ),
+                // macOS often only notices the permission in a new process.
+                OutlinedButton(
+                  onPressed: _relaunch,
+                  child: const Text('Starta om'),
+                ),
+              ],
             ),
           ],
         ],
       ),
     ),
   );
+
+  Future<void> _relaunch() async {
+    final exe = Platform.resolvedExecutable; // …/OmniDrop.app/Contents/MacOS/x
+    final app = File(exe).parent.parent.parent.path;
+    await Process.start('/bin/sh', [
+      '-c',
+      'sleep 1; open "\$1"',
+      'sh',
+      app,
+    ], mode: ProcessStartMode.detached);
+    exit(0);
+  }
 
   /// Every computer we could share with: paired ones (switch on/off) and
   /// new ones nearby (pair).
@@ -195,10 +218,12 @@ class _KvmPageState extends State<KvmPage> {
       for (final p in paired)
         Card(
           child: ListTile(
-            leading: Icon(
-              p.os == 'macos' ? Icons.laptop_mac : Icons.laptop_windows,
-              color: kvm.peer(p.id).connected ? Colors.green : null,
-            ),
+            leading: Icon(switch (p.os) {
+              'macos' => Icons.laptop_mac,
+              'windows' => Icons.laptop_windows,
+              'android' || 'ios' => Icons.smartphone,
+              _ => Icons.computer,
+            }, color: kvm.peer(p.id).connected ? Colors.green : null),
             title: Text(p.name),
             subtitle: Text(sub(p)),
             trailing: Row(
@@ -210,31 +235,33 @@ class _KvmPageState extends State<KvmPage> {
                       ? null
                       : (v) => kvm.setEnabled(p.id, v),
                 ),
-                IconButton(
-                  tooltip: 'Visa och styr skärmen',
-                  icon: const Icon(Icons.screen_share_outlined),
-                  onPressed: () => Navigator.push(
-                    context,
-                    MaterialPageRoute<void>(
-                      builder: (_) =>
-                          ScreenViewPage(app: widget.app, peerId: p.id),
-                    ),
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Använd den här enheten som extra skärm',
-                  icon: const Icon(Icons.add_to_queue),
-                  onPressed: () => Navigator.push(
-                    context,
-                    MaterialPageRoute<void>(
-                      builder: (_) => ScreenViewPage(
-                        app: widget.app,
-                        peerId: p.id,
-                        extend: true,
+                if (p.os == 'macos' || p.os == 'windows') ...[
+                  IconButton(
+                    tooltip: 'Visa och styr skärmen',
+                    icon: const Icon(Icons.screen_share_outlined),
+                    onPressed: () => Navigator.push(
+                      context,
+                      MaterialPageRoute<void>(
+                        builder: (_) =>
+                            ScreenViewPage(app: widget.app, peerId: p.id),
                       ),
                     ),
                   ),
-                ),
+                  IconButton(
+                    tooltip: 'Använd den här enheten som extra skärm',
+                    icon: const Icon(Icons.add_to_queue),
+                    onPressed: () => Navigator.push(
+                      context,
+                      MaterialPageRoute<void>(
+                        builder: (_) => ScreenViewPage(
+                          app: widget.app,
+                          peerId: p.id,
+                          extend: true,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
                 PopupMenuButton<String>(
                   onSelected: (_) => kvm.forget(p.id),
                   itemBuilder: (_) => const [
@@ -296,9 +323,13 @@ class _KvmPageState extends State<KvmPage> {
         Colors.green,
       ),
     };
+    // Phones and Linux never take the mouse: they only view and control.
+    bool computer(String id) =>
+        const {'macos', 'windows'}.contains(kvm.pairs[id]?.os);
     final notReady = [
       for (final id in on)
-        if (kvm.peer(id).connected && !kvm.peer(id).ready) kvm.pairs[id]!,
+        if (computer(id) && kvm.peer(id).connected && !kvm.peer(id).ready)
+          kvm.pairs[id]!,
     ];
     final views = [
       for (final id in on)
@@ -337,20 +368,28 @@ class _KvmPageState extends State<KvmPage> {
         ],
       ),
       const SizedBox(height: 16),
-      Text(
-        'Dra datorerna dit de står. Musen går över där skärmarna möts'
-        '${kvm.virtualMode ? ' – samma placering syns i systemets skärminställningar' : ''}:',
-        style: TextStyle(color: cs.onSurfaceVariant),
-      ),
-      const SizedBox(height: 8),
-      _Arrangement(
-        mine: kvm.myScreens,
-        peers: views,
-        myLabel: widget.app.name,
-        onRect: kvm.setRect,
-      ),
-      const SizedBox(height: 16),
-      _VirtualCard(kvm: kvm, input: widget.app.input),
+      if (!on.any(computer))
+        Text(
+          'Bara telefoner (eller Linux) är påslagna. De kan se och styra en '
+          'dators skärm och vara extra skärm, men musen går inte över till dem.',
+          style: TextStyle(color: cs.onSurfaceVariant),
+        ),
+      if (on.any(computer)) ...[
+        Text(
+          'Dra datorerna dit de står. Musen går över där skärmarna möts'
+          '${kvm.virtualMode ? ' – samma placering syns i systemets skärminställningar' : ''}:',
+          style: TextStyle(color: cs.onSurfaceVariant),
+        ),
+        const SizedBox(height: 8),
+        _Arrangement(
+          mine: kvm.myScreens,
+          peers: views,
+          myLabel: widget.app.name,
+          onRect: kvm.setRect,
+        ),
+        const SizedBox(height: 16),
+        _VirtualCard(kvm: kvm, input: widget.app.input),
+      ],
       const SizedBox(height: 16),
       OutlinedButton.icon(
         onPressed: kvm.disableAll,

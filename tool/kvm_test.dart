@@ -478,6 +478,11 @@ Future<void> main() async {
   // A viewer that misses a part needs a whole picture next.
   final flow = FrameFlow();
   var keyAsks = 0;
+  check(!flow.take(false, () => keyAsks++), 'ny tittare: väntar på hel bild');
+  check(keyAsks == 1, 'och ber om en');
+  check(flow.take(true, () => keyAsks++), 'hel bild går iväg');
+  flow.ack();
+  keyAsks = 0;
   for (var i = 0; i < FrameFlow.maxInFlight; i++) {
     check(flow.take(false, () => keyAsks++), 'del ${i + 1} skickas');
   }

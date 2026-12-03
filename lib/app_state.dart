@@ -22,6 +22,7 @@ import 'update_service.dart';
 /// Wires settings, discovery and the transfer node together for the UI.
 class AppState {
   late final Messenger messenger;
+  double _idleSeconds = 0;
   late String id;
   late String name;
   late String downloadDir;
@@ -137,10 +138,17 @@ class AppState {
                   kvm!.shared.isNotEmpty ||
                   kvm!.peersShowingWindows)) ||
           // Never restart under the user's eyes: only while the window is
-          // in the background.
-          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed,
+          // in the background or nobody has used the computer for a while.
+          (WidgetsBinding.instance.lifecycleState ==
+                  AppLifecycleState.resumed &&
+              _idleSeconds < 300),
     );
     await updates.start();
+    k?.onUpdateRequest = () => unawaited(updates.checkNow());
+    // How long since anyone used this computer (for updates).
+    Timer.periodic(const Duration(seconds: 30), (_) async {
+      _idleSeconds = await input?.idleSeconds() ?? 0;
+    });
   }
 
   late final UpdateService updates;

@@ -435,6 +435,12 @@ void InputController::HandleCall(
     InjectPoint(GetDouble(a, "x", 0), GetDouble(a, "y", 0),
                 GetBool(a, "any", false));
     result->Success();
+  } else if (name == "idleSeconds") {
+    LASTINPUTINFO li{};
+    li.cbSize = sizeof(li);
+    double idle = 0;
+    if (GetLastInputInfo(&li)) idle = (GetTickCount() - li.dwTime) / 1000.0;
+    result->Success(EncodableValue(idle));
   } else if (name == "standInWindows") {
     result->Success(EncodableValue(StandInWindows()));
   } else if (name == "startWindowCapture") {

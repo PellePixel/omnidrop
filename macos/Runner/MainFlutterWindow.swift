@@ -231,6 +231,10 @@ final class InputController {
           CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0),
           anywhere: a["any"] as? Bool ?? false)
         result(nil)
+      case "idleSeconds":
+        // kCGAnyInputEventType
+        result(CGEventSource.secondsSinceLastEventType(
+          .hidSystemState, eventType: CGEventType(rawValue: ~0)!))
       case "standInWindows":
         result(self.standInWindows())
       case "startWindowCapture":
@@ -240,7 +244,7 @@ final class InputController {
         self.stopCapture(key: "w\(a["id"] as? Int ?? 0)")
         result(nil)
       case "proxyShow":
-        let r = (a["rect"] as? [Double]) ?? []
+        let r = ((a["rect"] as? [Any]) ?? []).compactMap { ($0 as? NSNumber)?.doubleValue }
         if r.count == 4 {
           self.proxyShow(
             key: a["key"] as? String ?? "", rect: CGRect(x: r[0], y: r[1], width: r[2], height: r[3]),
@@ -957,7 +961,17 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
           return
         }
         self.bounds = win.frame
-        let scale = NSScreen.screens.map { $0.backingScaleFactor }.max() ?? 2
+        // The window is drawn at the pixel density of the display it is
+        // on (stand-in displays are 1x): capture at exactly that.
+        var scale = 1.0
+        var did: CGDirectDisplayID = 0
+        var count: UInt32 = 0
+        if CGGetDisplaysWithPoint(
+          CGPoint(x: win.frame.midX, y: win.frame.midY), 1, &did, &count) == .success, count > 0,
+          let mode = CGDisplayCopyDisplayMode(did), mode.width > 0
+        {
+          scale = Double(mode.pixelWidth) / Double(mode.width)
+        }
         let k = min(Double(scale), Double(self.maxWidth) / Double(max(win.frame.width, 1)))
         let cfg = SCStreamConfiguration()
         cfg.width = max(2, Int(Double(win.frame.width) * k) & ~1)
@@ -1228,3 +1242,4 @@ final class ProxyView: NSView {
     return true
   }
 }
+

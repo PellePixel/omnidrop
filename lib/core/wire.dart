@@ -32,6 +32,10 @@ void writeFrame(Socket s, Map<String, dynamic> msg) {
 /// without ever buffering more than a few MB in memory.
 class SocketReader {
   SocketReader(this.socket) {
+    // A peer that goes away mid-write fails the socket's done future
+    // ("broken pipe", "reset by peer"). The reader already reports the end;
+    // don't let it surface as an unhandled error as well.
+    unawaited(socket.done.then<void>((_) {}, onError: (Object _) {}));
     _sub = socket.listen(
       (d) {
         _chunks.add(d);

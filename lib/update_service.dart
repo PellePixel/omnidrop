@@ -49,10 +49,11 @@ class UpdateService {
       assetName: asset,
       downloadDir: '${tmp.path}${Platform.pathSeparator}omnidrop-update',
     );
-    // First look shortly after start, then every 6 hours.
+    // First look shortly after start, then every 30 minutes (a request
+    // to GitHub of a few hundred bytes).
     _timer = Timer(const Duration(seconds: 20), () {
       unawaited(checkNow());
-      _timer = Timer.periodic(const Duration(hours: 6), (_) => checkNow());
+      _timer = Timer.periodic(const Duration(minutes: 30), (_) => checkNow());
     });
   }
 

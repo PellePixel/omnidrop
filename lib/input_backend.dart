@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 
 import 'core/kvm.dart';
+import 'health.dart';
 
 /// Talks to the native input controller (macOS: MainFlutterWindow.swift,
 /// Windows: windows/runner/input_controller.cpp).
@@ -235,12 +236,22 @@ class ChannelInputBackend implements InputBackend {
   Future<void> pointTo(double x, double y, {bool anywhere = false}) =>
       _ch.invokeMethod('pointTo', {'x': x, 'y': y, 'any': anywhere});
 
+  /// Seconds since the last mouse or keyboard input on this computer.
+  Future<double> idleSeconds() async {
+    try {
+      return (await _ch.invokeMethod<num>('idleSeconds'))?.toDouble() ?? 0;
+    } on Object {
+      return 0;
+    }
+  }
+
   @override
   Future<List<Map<String, dynamic>>> standInWindows() async {
     try {
       final r = await _ch.invokeListMethod<Object?>('standInWindows') ?? [];
       return [for (final m in r) Map<String, dynamic>.from(m! as Map)];
-    } on Object {
+    } on Object catch (e, st) {
+      Health.instance.error('standInWindows: $e', st);
       return [];
     }
   }
@@ -263,8 +274,8 @@ class ChannelInputBackend implements InputBackend {
   Future<void> stopWindowCapture(int id) async {
     try {
       await _ch.invokeMethod('stopWindowCapture', {'id': id});
-    } on Object {
-      // gone
+    } on Object catch (e, st) {
+      Health.instance.error('stopWindowCapture: $e', st);
     }
   }
 
@@ -276,8 +287,8 @@ class ChannelInputBackend implements InputBackend {
         'rect': rect,
         'title': title,
       });
-    } on Object {
-      // not supported
+    } on Object catch (e, st) {
+      Health.instance.error('proxyShow: $e', st);
     }
   }
 
@@ -295,8 +306,8 @@ class ChannelInputBackend implements InputBackend {
         'patch': ?patch,
         'size': ?size,
       });
-    } on Object {
-      // not supported
+    } on Object catch (e, st) {
+      Health.instance.error('proxyFrame: $e', st);
     }
   }
 
@@ -312,8 +323,8 @@ class ChannelInputBackend implements InputBackend {
         'keyFrame': keyFrame,
         'quality': ?quality,
       });
-    } on Object {
-      // not supported
+    } on Object catch (e, st) {
+      Health.instance.error('captureControl: $e', st);
     }
   }
 
@@ -321,8 +332,8 @@ class ChannelInputBackend implements InputBackend {
   Future<void> proxyClose(String key) async {
     try {
       await _ch.invokeMethod('proxyClose', {'key': key});
-    } on Object {
-      // not supported
+    } on Object catch (e, st) {
+      Health.instance.error('proxyClose: $e', st);
     }
   }
 

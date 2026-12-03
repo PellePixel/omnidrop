@@ -294,7 +294,9 @@ class ScreenFrame {
 /// may be underway at once; the time to the receipt sets the JPEG quality.
 class FrameFlow {
   int inFlight = 0;
-  bool needKey = false;
+  // A new viewer has no picture yet: the first one it gets must be whole.
+  bool needKey = true;
+  bool _asked = false;
   final _sent = <int>[];
   double rtt = 30; // ms, smoothed
   double quality = 0.6;
@@ -305,11 +307,21 @@ class FrameFlow {
   /// Whether to send this picture now; [askKey] is called when the viewer
   /// missed a part and needs a whole picture.
   bool take(bool whole, void Function() askKey) {
-    if (whole) needKey = false;
-    if (needKey) return false;
+    if (whole) {
+      needKey = false;
+      _asked = false;
+    }
+    if (needKey) {
+      if (!_asked) {
+        _asked = true;
+        askKey();
+      }
+      return false;
+    }
     if (inFlight >= maxInFlight) {
       if (!whole) {
         needKey = true;
+        _asked = true;
         askKey();
       }
       return false;
@@ -338,7 +350,8 @@ class FrameFlow {
 
   void reset() {
     inFlight = 0;
-    needKey = false;
+    needKey = true;
+    _asked = false;
     _sent.clear();
   }
 }
@@ -459,7 +472,7 @@ class KvmService {
   void _log(String m) {
     final t = DateTime.now().toIso8601String().substring(11, 19);
     log.add('$t $m');
-    if (log.length > 40) log.removeAt(0);
+    if (log.length > 120) log.removeAt(0);
   }
 
   final _changes = StreamController<void>.broadcast();
@@ -747,7 +760,9 @@ class KvmService {
     switch (m['t']) {
       // Shown here:
       case 'win':
-        _proxies.add(key);
+        if (_proxies.add(key)) {
+          _log('visar fönstret "${m['title']}" från ${_name(from)}');
+        }
         await backend.proxyShow(key, [
           for (final v in m['rect'] as List) (v as num).toDouble(),
         ], m['title'] as String? ?? '');
@@ -1039,6 +1054,12 @@ class KvmService {
   }
 
   /// Everything needed to see why the mouse does or doesn't cross.
+  /// A paired device asked us to update now (set by the app).
+  void Function()? onUpdateRequest;
+
+  /// Asks every connected device to update itself now.
+  Future<void> askAllToUpdate() => _broadcast({'t': 'update?'});
+
   /// A text message arrived over a link (set by the app).
   void Function(Map<String, dynamic>)? onMessage;
 
@@ -1786,6 +1807,17 @@ class KvmService {
       ..ready = false
       ..layoutSentOnConnect = false;
     if (target == id || controller == id) await _dropRole();
+    // A new link to the same device (it reconnected): what it showed of
+    // ours and we of its is gone there. Start over: our windows are sent
+    // again on the next scan, and it sends its own again.
+    for (final e in shared.entries.toList()) {
+      if (e.value.peer == id) {
+        shared.remove(e.key);
+        await backend.stopWindowCapture(e.key);
+      }
+    }
+    await _closeProxiesOf(id);
+    p.flow.reset();
     _log('ansluten till ${link.peerName}');
     _notify();
     unawaited(_readLoop(link));
@@ -1907,6 +1939,8 @@ class KvmService {
 
   // ------------------------------------------------- events from this machine
 
+  DateTime _lastEdgeLog = DateTime.fromMillisecondsSinceEpoch(0);
+
   Future<void> _onLocalEvent(Map<String, dynamic> e) async {
     if (e['t'] == 'frame') {
       final id = e['id'] as String? ?? '';
@@ -1949,10 +1983,17 @@ class KvmService {
         }
         // Local cursor left our screens (native already captures input).
         final to = _peerAt(x, y);
-        _log(
-          'pekaren lämnar skärmen vid ${x.round()},${y.round()} → '
-          '${to == null ? 'ingen' : _name(to)} (roll=${role.name})',
-        );
+        // Being controlled, every injected move at the edge lands here:
+        // log at most once a second so the log keeps what matters.
+        final now = DateTime.now();
+        if (role != KvmRole.controlled ||
+            now.difference(_lastEdgeLog).inMilliseconds > 1000) {
+          _lastEdgeLog = now;
+          _log(
+            'pekaren lämnar skärmen vid ${x.round()},${y.round()} → '
+            '${to == null ? 'ingen' : _name(to)} (roll=${role.name})',
+          );
+        }
         if (to == null || role == KvmRole.controlled) {
           await backend.stopRemote(x, y);
           return;
@@ -2018,6 +2059,8 @@ class KvmService {
 
   Future<void> _onRemote(String from, Map<String, dynamic> m) async {
     if (m['t'] == 'msg') return onMessage?.call(m);
+    // A paired device asks us to fetch and install the latest version.
+    if (m['t'] == 'update?') return onUpdateRequest?.call();
     if (_viewTypes.contains(m['t'])) return _onViewMessage(from, m);
     if (_windowTypes.contains(m['t'])) return _onWindowMessage(from, m);
     final pair = pairs[from];

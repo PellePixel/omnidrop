@@ -10,12 +10,31 @@ enum TransferStatus { waiting, running, done, failed, declined, cancelled }
 enum Direction { send, receive }
 
 class FileEntry {
-  FileEntry({required this.relPath, required this.size, this.localPath});
+  FileEntry({
+    required this.relPath,
+    required this.size,
+    this.localPath,
+    this.modified,
+  });
   final String relPath;
   final int size;
   final String? localPath; // sender side only
 
-  Map<String, dynamic> toJson() => {'path': relPath, 'size': size};
+  /// When the file was last changed (ms). Part of the resume key: a file
+  /// edited without changing size must not be finished with old pieces.
+  int? modified;
+
+  Map<String, dynamic> toJson() {
+    var m = modified;
+    if (m == null && localPath != null) {
+      try {
+        m = File(localPath!).lastModifiedSync().millisecondsSinceEpoch;
+      } on Object {
+        m = null;
+      }
+    }
+    return {'path': relPath, 'size': size, 'mtime': ?m};
+  }
 }
 
 /// Observable state of one transfer (either direction).
@@ -176,7 +195,11 @@ class Node {
     final r = SocketReader(s);
     Map<String, dynamic>? first;
     try {
-      first = await r.readFrame().timeout(const Duration(seconds: 15));
+      // Anyone can connect: the first request may be big (an offer of a
+      // large folder) but not unlimited.
+      first = await r
+          .readFrame(maxLen: 16 << 20)
+          .timeout(const Duration(seconds: 15));
     } on Object {
       s.destroy();
       return;
@@ -257,7 +280,10 @@ class Node {
         rel = '$dir$stem ($n)$ext';
       }
       used.add(rel.toLowerCase());
-      files.add(FileEntry(relPath: rel, size: size));
+      final mt = f['mtime'];
+      files.add(
+        FileEntry(relPath: rel, size: size, modified: mt is int ? mt : null),
+      );
     }
     final t = Transfer(
       id: m['tid'] as String,
@@ -559,7 +585,12 @@ class _Incoming {
 
   /// The partial-file key of each file.
   late final keys = [
-    for (final f in t.files) fnv64('$senderId|${f.relPath}|${f.size}'),
+    for (final f in t.files)
+      fnv64(
+        f.modified == null
+            ? '$senderId|${f.relPath}|${f.size}'
+            : '$senderId|${f.relPath}|${f.size}|${f.modified}',
+      ),
   ];
   final _dataSockets = <Socket>{};
   int _activeData = 0;

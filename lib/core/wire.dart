@@ -135,7 +135,7 @@ class SocketReader {
   }
 
   /// Reads the next JSON frame, or null when the peer closed cleanly.
-  Future<Map<String, dynamic>?> readFrame() async {
+  Future<Map<String, dynamic>?> readFrame({int maxLen = 64 << 20}) async {
     try {
       await _need(1);
     } on Object {
@@ -144,7 +144,7 @@ class SocketReader {
     }
     final head = await takeExact(4);
     final len = ByteData.sublistView(head).getUint32(0);
-    if (len > 64 * 1024 * 1024) {
+    if (len > maxLen) {
       throw const FormatException('För stor ram');
     }
     final body = await takeExact(len);

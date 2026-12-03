@@ -3,6 +3,7 @@
 #include "vdd_installer.h"
 
 #include <flutter/standard_method_codec.h>
+#include <dwmapi.h>
 #include <shellscalingapi.h>
 
 #include <algorithm>
@@ -139,7 +140,8 @@ InputController::InputController(flutter::BinaryMessenger* messenger,
 }
 
 InputController::~InputController() {
-  capture_.reset();  // joins the capture thread before anything else goes
+  captures_.clear();  // joins the capture threads before anything else goes
+  proxies_.reset();
   if (hook_thread_.joinable()) {
     PostThreadMessageW(hook_thread_id_, WM_QUIT, 0, 0);
     hook_thread_.join();
@@ -351,47 +353,55 @@ void InputController::HandleCall(
                      static_cast<LONG>(GetDouble(a, "y", 0))});
     result->Success();
   } else if (name == "startCapture") {
-    if (!capture_) {
-      capture_ = std::make_unique<ScreenCapture>(
-          [this](std::vector<uint8_t> jpeg, RECT r) {
-            Emit(EncodableMap{
-                {EncodableValue("t"), EncodableValue("frame")},
-                {EncodableValue("data"), EncodableValue(std::move(jpeg))},
-                {EncodableValue("rect"),
-                 EncodableValue(EncodableList{
-                     EncodableValue(static_cast<double>(r.left)),
-                     EncodableValue(static_cast<double>(r.top)),
-                     EncodableValue(static_cast<double>(r.right - r.left)),
-                     EncodableValue(static_cast<double>(r.bottom - r.top))})}});
-          },
-          [this]() {
-            RECT e;
-            if (capture_ext_ && ExtRect(&e)) return e;
-            RECT u{0, 0, 0, 0};
-            bool first = true;
-            for (const RECT& r : Monitors()) {
-              if (first) {
-                u = r;
-                first = false;
-              } else {
-                UnionRect(&u, &u, &r);
-              }
-            }
-            return u;
-          });
-    }
-    const bool ext = GetBool(a, "ext", false);
+    const std::string ext = GetString(a, "ext", "");
+    const std::string key = ext.empty() ? std::string("desk") : ext;
     RECT e;
-    if (ext && !ExtRect(&e)) {
+    if (!ext.empty() && !ExtRect(ext, &e)) {
       result->Success(EncodableValue("noext"));
       return;
     }
-    capture_ext_ = ext;
-    capture_->Start(GetInt(a, "maxWidth", 1600), GetInt(a, "fps", 20));
+    captures_.erase(key);  // stops a previous one first
+    auto cap = std::make_unique<ScreenCapture>(
+        [this, key](std::vector<uint8_t> jpeg, RECT r) {
+          Emit(EncodableMap{
+              {EncodableValue("t"), EncodableValue("frame")},
+              {EncodableValue("id"), EncodableValue(key)},
+              {EncodableValue("data"), EncodableValue(std::move(jpeg))},
+              {EncodableValue("rect"),
+               EncodableValue(EncodableList{
+                   EncodableValue(static_cast<double>(r.left)),
+                   EncodableValue(static_cast<double>(r.top)),
+                   EncodableValue(static_cast<double>(r.right - r.left)),
+                   EncodableValue(static_cast<double>(r.bottom - r.top))})}});
+        },
+        [this, ext]() {
+          RECT u{0, 0, 0, 0};
+          if (!ext.empty()) {
+            ExtRect(ext, &u);
+            return u;
+          }
+          bool first = true;
+          for (const RECT& r : Monitors()) {
+            if (first) {
+              u = r;
+              first = false;
+            } else {
+              UnionRect(&u, &u, &r);
+            }
+          }
+          return u;
+        });
+    cap->Start(GetInt(a, "maxWidth", 1600), GetInt(a, "fps", 20));
+    captures_[key] = std::move(cap);
     result->Success();  // null = started
+  } else if (name == "stopCapture") {
+    const std::string ext = GetString(a, "ext", "");
+    captures_.erase(ext.empty() ? std::string("desk") : ext);
+    result->Success();
   } else if (name == "extendStart") {
-    const std::string err = ExtendStart(GetInt(a, "w", 0), GetInt(a, "h", 0),
-                                        GetDouble(a, "dpr", 1.0));
+    const std::string err =
+        ExtendStart(GetString(a, "id", ""), GetInt(a, "w", 0),
+                    GetInt(a, "h", 0), GetDouble(a, "dpr", 1.0));
     if (err.empty()) {
       result->Success();
     } else {
@@ -399,14 +409,104 @@ void InputController::HandleCall(
     }
     OnDisplayChange();
   } else if (name == "extendStop") {
-    ExtendStop();
+    ExtendStop(GetString(a, "id", ""));
     result->Success();
     OnDisplayChange();
-  } else if (name == "stopCapture") {
-    if (capture_) capture_->Stop();
-    result->Success();
   } else if (name == "pointTo") {
-    InjectPoint(GetDouble(a, "x", 0), GetDouble(a, "y", 0));
+    InjectPoint(GetDouble(a, "x", 0), GetDouble(a, "y", 0),
+                GetBool(a, "any", false));
+    result->Success();
+  } else if (name == "standInWindows") {
+    result->Success(EncodableValue(StandInWindows()));
+  } else if (name == "startWindowCapture") {
+    const auto id = static_cast<int64_t>(GetDouble(a, "id", 0));
+    const HWND hwnd = reinterpret_cast<HWND>(static_cast<intptr_t>(id));
+    if (!IsWindow(hwnd)) {
+      result->Success(EncodableValue("gone"));
+      return;
+    }
+    const std::string key = "w" + std::to_string(id);
+    captures_.erase(key);
+    auto cap = std::make_unique<ScreenCapture>(
+        [this, key](std::vector<uint8_t> jpeg, RECT r) {
+          Emit(EncodableMap{
+              {EncodableValue("t"), EncodableValue("frame")},
+              {EncodableValue("id"), EncodableValue(key)},
+              {EncodableValue("data"), EncodableValue(std::move(jpeg))},
+              {EncodableValue("rect"),
+               EncodableValue(EncodableList{
+                   EncodableValue(static_cast<double>(r.left)),
+                   EncodableValue(static_cast<double>(r.top)),
+                   EncodableValue(static_cast<double>(r.right - r.left)),
+                   EncodableValue(static_cast<double>(r.bottom - r.top))})}});
+        },
+        [hwnd]() {
+          RECT r{0, 0, 0, 0};
+          if (!IsWindow(hwnd) ||
+              FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
+                                           &r, sizeof(r)))) {
+            GetWindowRect(hwnd, &r);
+          }
+          return r;
+        });
+    cap->Start(GetInt(a, "maxWidth", 2560), 30);
+    captures_[key] = std::move(cap);
+    result->Success();
+  } else if (name == "stopWindowCapture") {
+    captures_.erase("w" + std::to_string(static_cast<int64_t>(GetDouble(a, "id", 0))));
+    result->Success();
+  } else if (name == "proxyShow" || name == "proxyFrame" ||
+             name == "proxyClose") {
+    if (!proxies_) {
+      proxies_ = std::make_unique<ProxyWindows>(
+          [this](EncodableMap e) { Emit(std::move(e)); });
+    }
+    const std::string key = GetString(a, "key", "");
+    if (name == "proxyClose") {
+      proxies_->Close(key);
+    } else if (name == "proxyFrame") {
+      if (a) {
+        auto it = a->find(EncodableValue("data"));
+        if (it != a->end()) {
+          if (auto d = std::get_if<std::vector<uint8_t>>(&it->second)) {
+            proxies_->Frame(key, *d);
+          }
+        }
+      }
+    } else {
+      RECT r{0, 0, 0, 0};
+      const EncodableList* l = nullptr;
+      if (a) {
+        auto it = a->find(EncodableValue("rect"));
+        if (it != a->end()) l = std::get_if<EncodableList>(&it->second);
+      }
+      {
+        if (l) {
+          if (l->size() == 4) {
+            double v[4];
+            for (int k = 0; k < 4; k++) {
+              const auto& x = (*l)[k];
+              if (auto d = std::get_if<double>(&x)) {
+                v[k] = *d;
+              } else if (auto n = std::get_if<int32_t>(&x)) {
+                v[k] = *n;
+              } else {
+                v[k] = 0;
+              }
+            }
+            r = RECT{static_cast<LONG>(std::lround(v[0])),
+                     static_cast<LONG>(std::lround(v[1])),
+                     static_cast<LONG>(std::lround(v[0] + v[2])),
+                     static_cast<LONG>(std::lround(v[1] + v[3]))};
+          }
+        }
+      }
+      const std::string title = GetString(a, "title", "");
+      const int n = MultiByteToWideChar(CP_UTF8, 0, title.c_str(), -1, nullptr, 0);
+      std::wstring wt(n > 0 ? n - 1 : 0, L'\0');
+      if (n > 1) MultiByteToWideChar(CP_UTF8, 0, title.c_str(), -1, wt.data(), n);
+      proxies_->Show(key, r, wt);
+    }
     result->Success();
   } else if (name == "warpTo") {
     POINT p = Inside(POINT{static_cast<LONG>(GetDouble(a, "x", 0)),
@@ -521,6 +621,9 @@ void InputController::OnRawInput(LPARAM lparam) {
   GetCursorPos(&p);
   POINT q;
   if (EdgePush(p, dx, dy, &q)) {
+    RECT vr;
+    // Dragging onto the stand-in monitor: the mouse hook lets it through.
+    if (lbutton_ && VirtualRect(&vr) && PtInRect(&vr, q)) return;
     EnterRemote(p);
     Emit(EncodableMap{{EncodableValue("t"), EncodableValue("edge")},
                       {EncodableValue("x"), EncodableValue(double(q.x))},
@@ -537,10 +640,37 @@ LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,
                                             LPARAM lparam) {
   // The cursor never stays on the stand-in monitor: entering it means
   // crossing to the other computer, otherwise it is held back.
+  if (code == HC_ACTION && g_instance && !g_instance->remote_) {
+    const auto* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lparam);
+    const bool local = !(m->flags & LLMHF_INJECTED);
+    if (local && wparam == WM_LBUTTONDOWN) g_instance->lbutton_ = true;
+    if (local && wparam == WM_LBUTTONUP) {
+      g_instance->lbutton_ = false;
+      RECT vr;
+      // Dropped a dragged window on the other computer: follow it there.
+      if (g_instance->dragged_over_.exchange(false) && g_instance->armed_ &&
+          g_instance->VirtualRect(&vr) && PtInRect(&vr, m->pt)) {
+        POINT cur = m->pt;
+        g_instance->EnterRemote(cur);
+        g_instance->Emit(
+            EncodableMap{{EncodableValue("t"), EncodableValue("edge")},
+                         {EncodableValue("x"), EncodableValue(double(m->pt.x))},
+                         {EncodableValue("y"), EncodableValue(double(m->pt.y))},
+                         {EncodableValue("src"), EncodableValue("local")}});
+      }
+    }
+  }
   if (code == HC_ACTION && g_instance && !g_instance->remote_ &&
       wparam == WM_MOUSEMOVE) {
     const auto* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lparam);
     RECT vr;
+    if (!(m->flags & LLMHF_INJECTED) && g_instance->lbutton_ &&
+        g_instance->armed_ && g_instance->VirtualRect(&vr) &&
+        PtInRect(&vr, m->pt)) {
+      // Dragging (a window) onto the stand-in monitor: let it go there.
+      g_instance->dragged_over_ = true;
+      return CallNextHookEx(nullptr, code, wparam, lparam);
+    }
     if (!(m->flags & LLMHF_INJECTED) && g_instance->VirtualRect(&vr) &&
         PtInRect(&vr, m->pt)) {
       if (g_instance->armed_) {
@@ -876,22 +1006,36 @@ bool InputController::SizeVirtual(DWORD w, DWORD h) {
 
 // ------------------------------------------------------------ extended screen
 
-std::string InputController::ExtendStart(int w, int h, double dpr) {
+std::string InputController::ExtendStart(const std::string& id, int w,
+                                         int h, double dpr) {
   if (w < 200 || h < 200) return "badsize";
+  ExtendStop(id);
+  // A driver monitor that is neither the mouse-sharing stand-in nor
+  // another device's extended screen.
+  std::set<std::string> taken;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    taken.insert(virtual_device_);
+    for (const auto& kv : ext_devices_) taken.insert(kv.second);
+  }
   std::wstring dev;
+  bool any = false;
   for (const auto& m : AllMonitors()) {
-    if (AdapterOf(m.device).find("Virtual Display") != std::string::npos) {
+    if (AdapterOf(m.device).find("Virtual Display") == std::string::npos) {
+      continue;
+    }
+    any = true;
+    if (taken.count(Utf8(m.device.c_str())) == 0) {
       dev = m.device;
       break;
     }
   }
+  if (!any) return "novdd";
   if (dev.empty()) {
-    return "novdd";
+    // Only taken by mouse sharing: say so, it can be switched off there.
+    return taken.size() == 1 && !VirtualDevice().empty() ? "inuse" : "nofree";
   }
   const std::string dev8 = Utf8(dev.c_str());
-  if (dev8 == VirtualDevice()) {
-    return "inuse";
-  }
   // Windows draws the driver's monitor at 100 %: aim for a size where
   // text is readable on the other device, then take the closest mode.
   const double k = std::clamp(dpr, 1.0, 1.5);
@@ -919,22 +1063,23 @@ std::string InputController::ExtendStart(int w, int h, double dpr) {
   }
   {
     std::lock_guard<std::mutex> lock(mu_);
-    ext_device_ = dev8;
+    ext_devices_[id] = dev8;
   }
   return std::string();
 }
 
-void InputController::ExtendStop() {
-  capture_ext_ = false;
+void InputController::ExtendStop(const std::string& id) {
+  captures_.erase(id);
   std::lock_guard<std::mutex> lock(mu_);
-  ext_device_.clear();
+  ext_devices_.erase(id);
 }
 
-bool InputController::ExtRect(RECT* out) const {
+bool InputController::ExtRect(const std::string& id, RECT* out) const {
   std::string dev;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    dev = ext_device_;
+    auto it = ext_devices_.find(id);
+    if (it != ext_devices_.end()) dev = it->second;
   }
   if (dev.empty()) return false;
   for (const auto& m : AllMonitors()) {
@@ -1019,9 +1164,64 @@ void InputController::InjectMove(double dx, double dy) {
   SendInput(1, &in, sizeof(INPUT));
 }
 
-void InputController::InjectPoint(double x, double y) {
-  const POINT p = ClampToMonitors(
-      POINT{static_cast<LONG>(std::lround(x)), static_cast<LONG>(std::lround(y))});
+namespace {
+
+struct WindowScan {
+  RECT stand;
+  DWORD me;
+  EncodableList out;
+};
+
+BOOL CALLBACK ScanWindow(HWND hwnd, LPARAM data) {
+  auto* s = reinterpret_cast<WindowScan*>(data);
+  if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+  if (GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;
+  if (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(hwnd, &pid);
+  if (pid == s->me) return TRUE;
+  BOOL cloaked = FALSE;
+  DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+  if (cloaked) return TRUE;
+  RECT r;
+  if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &r,
+                                   sizeof(r)))) {
+    GetWindowRect(hwnd, &r);
+  }
+  if (r.right - r.left < 40 || r.bottom - r.top < 40) return TRUE;
+  const POINT mid{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
+  if (!PtInRect(&s->stand, mid)) return TRUE;
+  wchar_t title[256] = {0};
+  GetWindowTextW(hwnd, title, 256);
+  s->out.push_back(EncodableValue(EncodableMap{
+      {EncodableValue("id"),
+       EncodableValue(static_cast<int64_t>(reinterpret_cast<intptr_t>(hwnd)))},
+      {EncodableValue("rect"),
+       EncodableValue(EncodableList{
+           EncodableValue(static_cast<double>(r.left)),
+           EncodableValue(static_cast<double>(r.top)),
+           EncodableValue(static_cast<double>(r.right - r.left)),
+           EncodableValue(static_cast<double>(r.bottom - r.top))})},
+      {EncodableValue("title"), EncodableValue(Utf8(title))}}));
+  return TRUE;
+}
+
+}  // namespace
+
+// Normal windows whose middle lies on the stand-in monitor, i.e. that were
+// dragged over to the other computer.
+EncodableList InputController::StandInWindows() const {
+  WindowScan s{};
+  if (!VirtualRect(&s.stand)) return EncodableList();
+  s.me = GetCurrentProcessId();
+  EnumWindows(ScanWindow, reinterpret_cast<LPARAM>(&s));
+  return s.out;
+}
+
+void InputController::InjectPoint(double x, double y, bool anywhere) {
+  const POINT want{static_cast<LONG>(std::lround(x)),
+                   static_cast<LONG>(std::lround(y))};
+  const POINT p = anywhere ? want : ClampToMonitors(want);
   RECT u;
   u.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
   u.top = GetSystemMetrics(SM_YVIRTUALSCREEN);

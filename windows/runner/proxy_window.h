@@ -1,0 +1,48 @@
+#ifndef RUNNER_PROXY_WINDOW_H_
+#define RUNNER_PROXY_WINDOW_H_
+
+#include <flutter/encodable_value.h>
+#include <wincodec.h>
+#include <windows.h>
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+// Another computer's windows shown on this PC as windows of their own. The
+// picture comes from there; mouse, wheel and keys are handed back through
+// [emit] as {t: wev, key, k: ptr|btn|wheel|key, ...}. Platform thread only.
+class ProxyWindows {
+ public:
+  using EmitFn = std::function<void(flutter::EncodableMap)>;
+  explicit ProxyWindows(EmitFn emit);
+  ~ProxyWindows();
+
+  void Show(const std::string& key, RECT r, const std::wstring& title);
+  void Frame(const std::string& key, const std::vector<uint8_t>& jpeg);
+  void Close(const std::string& key);
+
+ private:
+  struct Proxy {
+    ProxyWindows* owner = nullptr;
+    std::string key;
+    HWND hwnd = nullptr;
+    std::vector<uint8_t> bgra;
+    int w = 0;
+    int h = 0;
+  };
+
+  static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+  LRESULT Handle(Proxy* p, UINT msg, WPARAM wp, LPARAM lp);
+  void Pointer(Proxy* p, LPARAM lp);
+  void Button(Proxy* p, LPARAM lp, int b, bool down);
+
+  EmitFn emit_;
+  IWICImagingFactory* wic_ = nullptr;
+  std::map<std::string, std::unique_ptr<Proxy>> proxies_;
+};
+
+#endif  // RUNNER_PROXY_WINDOW_H_

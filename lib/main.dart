@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show PlatformDispatcher;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
@@ -7,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'app_state.dart';
+import 'health.dart';
 import 'core/discovery.dart';
 import 'core/secure_link.dart';
 import 'core/transfer.dart';
@@ -21,6 +23,15 @@ final app = AppState();
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await Health.instance.init();
+  FlutterError.onError = (d) {
+    Health.instance.error(d.exception, d.stack);
+    FlutterError.presentError(d);
+  };
+  PlatformDispatcher.instance.onError = (e, st) {
+    Health.instance.error(e, st);
+    return true; // logged; keep running
+  };
   await app.init();
   runApp(const OmniDropApp());
 }
@@ -65,9 +76,29 @@ class _HomePageState extends State<HomePage> {
       ..add(app.node.changes.listen((_) => _refresh()))
       ..add(app.discovery.changes.listen((_) => _refresh()));
     final kvm = app.kvm;
-    if (kvm != null) _subs.add(kvm.changes.listen((_) => _refresh()));
+    if (kvm != null) {
+      _subs
+        ..add(kvm.changes.listen((_) => _refresh()))
+        // A computer wants this device as its extra screen: show it.
+        ..add(kvm.extendRequests.listen(_openExtend));
+    }
     app.askUser = _askAccept;
     app.askPairing = _askPairing;
+  }
+
+  String? _extendOpen;
+
+  Future<void> _openExtend(String peerId) async {
+    // Already some computer's screen: one at a time.
+    if (_extendOpen != null || !mounted) return;
+    _extendOpen = peerId;
+    await Navigator.push(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => ScreenViewPage(app: app, peerId: peerId, extend: true),
+      ),
+    );
+    _extendOpen = null;
   }
 
   Future<bool> _askPairing(PairingOffer o) async {
@@ -640,18 +671,7 @@ class _HomePageState extends State<HomePage> {
                   ),
                 ),
               ),
-            if (canShow)
-              IconButton(
-                tooltip: 'Använd den här enheten som extra skärm',
-                icon: const Icon(Icons.add_to_queue),
-                onPressed: () => Navigator.push(
-                  context,
-                  MaterialPageRoute<void>(
-                    builder: (_) =>
-                        ScreenViewPage(app: app, peerId: p.id, extend: true),
-                  ),
-                ),
-              ),
+
             const Icon(Icons.send),
           ],
         ),

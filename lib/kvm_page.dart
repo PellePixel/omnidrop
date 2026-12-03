@@ -177,7 +177,9 @@ class _KvmPageState extends State<KvmPage> {
   List<Widget> _computers(ColorScheme cs) {
     final nearby = {
       for (final p in widget.app.discovery.peers.values)
-        if (p.os == 'macos' || p.os == 'windows') p.id: p,
+        // Phones too: linked to a Mac/PC they become extra screens.
+        if (ChannelInputBackend.supported || KvmService.isComputer(p.os))
+          p.id: p,
     };
     final paired = kvm.pairs.values.toList()
       ..sort((a, b) => a.name.compareTo(b.name));
@@ -192,6 +194,11 @@ class _KvmPageState extends State<KvmPage> {
       }
       if (kvm.target == p.id) return 'Du styr den';
       if (kvm.controller == p.id) return 'Styr den här datorn';
+      if (st.connected && !KvmService.isComputer(p.os)) {
+        return kvm.extendedBy.contains(p.id)
+            ? 'Extra skärm – placera den i systemets skärminställningar'
+            : 'Ansluten';
+      }
       if (st.connected) {
         return st.ready ? 'Ansluten' : 'Ansluten, saknar behörighet';
       }
@@ -204,13 +211,14 @@ class _KvmPageState extends State<KvmPage> {
       const SizedBox(height: 4),
       Text(
         ChannelInputBackend.supported
-            ? 'Slå på de datorer som ska dela mus och tangentbord (högst '
-                  '${kMaxPeers + 1} inklusive den här). Tryck på skärmikonen '
-                  'för att se och styra en dators skärm. Nya datorer kopplas '
-                  'ihop en gång: båda visar en kod – kontrollera att den är '
-                  'samma och godkänn på båda.'
-            : 'Koppla ihop med en dator, och tryck sedan på skärmikonen för att '
-                  'se och styra dess skärm. Båda visar en kod första gången – '
+            ? 'Slå på de enheter som ska höra ihop (högst ${kMaxPeers + 1} '
+                  'inklusive den här). Datorer delar mus och tangentbord. '
+                  'Telefoner blir extra skärmar till den här datorn, så du kan '
+                  'dra fönster dit. Nya enheter kopplas ihop en gång: båda visar '
+                  'en kod – kontrollera att den är samma och godkänn på båda.'
+            : 'Koppla ihop med en Mac eller PC, så blir telefonen en extra skärm '
+                  'till den medan appen är öppen. Skärmikonen visar och styr '
+                  'datorns vanliga skärm. Båda visar en kod första gången – '
                   'kontrollera att den är samma och godkänn på båda.',
         style: TextStyle(color: cs.onSurfaceVariant),
       ),
@@ -244,20 +252,6 @@ class _KvmPageState extends State<KvmPage> {
                       MaterialPageRoute<void>(
                         builder: (_) =>
                             ScreenViewPage(app: widget.app, peerId: p.id),
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: 'Använd den här enheten som extra skärm',
-                    icon: const Icon(Icons.add_to_queue),
-                    onPressed: () => Navigator.push(
-                      context,
-                      MaterialPageRoute<void>(
-                        builder: (_) => ScreenViewPage(
-                          app: widget.app,
-                          peerId: p.id,
-                          extend: true,
-                        ),
                       ),
                     ),
                   ),

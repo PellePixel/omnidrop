@@ -1,3 +1,5 @@
+import 'health.dart';
+
 import 'dart:async';
 import 'dart:io';
 
@@ -114,6 +116,7 @@ start "" "$exe"
       '/c',
       script.path,
     ], mode: ProcessStartMode.detached);
+    Health.instance.exiting('uppdaterar till ${updater?.latest?.tag ?? '?'}');
     exit(0);
   }
 
@@ -129,6 +132,7 @@ nohup "$exe" >/dev/null 2>&1 &
 ''');
     await Process.run('chmod', ['+x', script.path]);
     await Process.start('sh', [script.path], mode: ProcessStartMode.detached);
+    Health.instance.exiting('uppdaterar till ${updater?.latest?.tag ?? '?'}');
     exit(0);
   }
 

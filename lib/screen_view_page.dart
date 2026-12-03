@@ -97,17 +97,39 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
           if (mounted) setState(() {});
         }),
       )
-      ..add(kvm.changes.listen((_) => mounted ? setState(() {}) : null));
+      ..add(
+        kvm.changes.listen((_) {
+          if (!mounted) return;
+          // The computer stopped using us as its screen: close the view.
+          if (widget.extend && peer.viewEnded) {
+            peer.viewEnded = false;
+            Navigator.of(context).maybePop();
+            return;
+          }
+          setState(() {});
+        }),
+      );
     _fpsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       _fps = _frames;
       _frames = 0;
     });
   }
 
+  static Future<void> _keepScreenOn(bool on) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await const MethodChannel('omnidrop/net')
+          .invokeMethod<void>('keepScreenOn', {'on': on});
+    } on Object {
+      // older app shell
+    }
+  }
+
   /// Fills this device's screen first (landscape on phones), then asks for
   /// a display of exactly that size.
   Future<void> _startExtend() async {
     if (_phone) {
+      unawaited(_keepScreenOn(true));
       await SystemChrome.setPreferredOrientations([
         DeviceOrientation.landscapeLeft,
         DeviceOrientation.landscapeRight,
@@ -141,6 +163,7 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
   @override
   void dispose() {
     if (widget.extend && _phone) {
+      unawaited(_keepScreenOn(false));
       unawaited(
         SystemChrome.setPreferredOrientations(DeviceOrientation.values),
       );

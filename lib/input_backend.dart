@@ -1,3 +1,4 @@
+import 'dart:typed_data';
 import 'dart:async';
 import 'dart:io';
 
@@ -157,13 +158,13 @@ class ChannelInputBackend implements InputBackend {
   Future<String?> startCapture({
     int maxWidth = 1600,
     int fps = 20,
-    bool ext = false,
+    String? ext,
   }) async {
     try {
       final r = await _ch.invokeMethod<String>('startCapture', {
         'maxWidth': maxWidth,
         'fps': fps,
-        'ext': ext,
+        'ext': ?ext,
       });
       return _messages[r] ?? r;
     } on MissingPluginException {
@@ -174,9 +175,9 @@ class ChannelInputBackend implements InputBackend {
   }
 
   @override
-  Future<void> stopCapture() async {
+  Future<void> stopCapture({String? ext}) async {
     try {
-      await _ch.invokeMethod('stopCapture');
+      await _ch.invokeMethod('stopCapture', {'ext': ?ext});
     } on Object {
       // not supported
     }
@@ -192,12 +193,22 @@ class ChannelInputBackend implements InputBackend {
     'inuse':
         'PC:ns virtuella skärm används redan för musdelningen. Stäng av '
         '"virtuell skärm" på PC:n först.',
+    'nofree':
+        'PC:ns virtuella skärmar används redan av andra enheter. Stäng en av '
+        'dem först.',
   };
 
   @override
-  Future<String?> extendStart(int w, int h, double dpr, String name) async {
+  Future<String?> extendStart(
+    String id,
+    int w,
+    int h,
+    double dpr,
+    String name,
+  ) async {
     try {
       final r = await _ch.invokeMethod<String>('extendStart', {
+        'id': id,
         'w': w,
         'h': h,
         'dpr': dpr,
@@ -212,17 +223,81 @@ class ChannelInputBackend implements InputBackend {
   }
 
   @override
-  Future<void> extendStop() async {
+  Future<void> extendStop(String id) async {
     try {
-      await _ch.invokeMethod('extendStop');
+      await _ch.invokeMethod('extendStop', {'id': id});
     } on Object {
       // not supported
     }
   }
 
   @override
-  Future<void> pointTo(double x, double y) =>
-      _ch.invokeMethod('pointTo', {'x': x, 'y': y});
+  Future<void> pointTo(double x, double y, {bool anywhere = false}) =>
+      _ch.invokeMethod('pointTo', {'x': x, 'y': y, 'any': anywhere});
+
+  @override
+  Future<List<Map<String, dynamic>>> standInWindows() async {
+    try {
+      final r = await _ch.invokeListMethod<Object?>('standInWindows') ?? [];
+      return [for (final m in r) Map<String, dynamic>.from(m! as Map)];
+    } on Object {
+      return [];
+    }
+  }
+
+  @override
+  Future<String?> startWindowCapture(int id, {int maxWidth = 2560}) async {
+    try {
+      return await _ch.invokeMethod<String>('startWindowCapture', {
+        'id': id,
+        'maxWidth': maxWidth,
+      });
+    } on PlatformException catch (e) {
+      return e.message;
+    } on Object catch (e) {
+      return '$e';
+    }
+  }
+
+  @override
+  Future<void> stopWindowCapture(int id) async {
+    try {
+      await _ch.invokeMethod('stopWindowCapture', {'id': id});
+    } on Object {
+      // gone
+    }
+  }
+
+  @override
+  Future<void> proxyShow(String key, List<double> rect, String title) async {
+    try {
+      await _ch.invokeMethod('proxyShow', {
+        'key': key,
+        'rect': rect,
+        'title': title,
+      });
+    } on Object {
+      // not supported
+    }
+  }
+
+  @override
+  Future<void> proxyFrame(String key, Uint8List jpeg) async {
+    try {
+      await _ch.invokeMethod('proxyFrame', {'key': key, 'data': jpeg});
+    } on Object {
+      // not supported
+    }
+  }
+
+  @override
+  Future<void> proxyClose(String key) async {
+    try {
+      await _ch.invokeMethod('proxyClose', {'key': key});
+    } on Object {
+      // not supported
+    }
+  }
 
   @override
   Future<void> move(double dx, double dy) =>
@@ -277,17 +352,35 @@ class NullInputBackend implements InputBackend {
   Future<String?> startCapture({
     int maxWidth = 1600,
     int fps = 20,
-    bool ext = false,
+    String? ext,
   }) async => 'Skärmdelning stöds inte på den här enheten';
   @override
-  Future<void> stopCapture() async {}
+  Future<void> stopCapture({String? ext}) async {}
   @override
-  Future<String?> extendStart(int w, int h, double dpr, String name) async =>
-      'Bara Mac- och Windows-datorer kan ge en utökad skärm';
+  Future<String?> extendStart(
+    String id,
+    int w,
+    int h,
+    double dpr,
+    String name,
+  ) async => 'Bara Mac- och Windows-datorer kan ge en utökad skärm';
   @override
-  Future<void> extendStop() async {}
+  Future<void> extendStop(String id) async {}
   @override
-  Future<void> pointTo(double x, double y) async {}
+  Future<void> pointTo(double x, double y, {bool anywhere = false}) async {}
+  @override
+  Future<List<Map<String, dynamic>>> standInWindows() async => [];
+  @override
+  Future<String?> startWindowCapture(int id, {int maxWidth = 2560}) async =>
+      'stöds inte';
+  @override
+  Future<void> stopWindowCapture(int id) async {}
+  @override
+  Future<void> proxyShow(String key, List<double> rect, String title) async {}
+  @override
+  Future<void> proxyFrame(String key, Uint8List jpeg) async {}
+  @override
+  Future<void> proxyClose(String key) async {}
   @override
   Future<void> move(double dx, double dy) async {}
   @override

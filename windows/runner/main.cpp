@@ -6,11 +6,50 @@
 #include "utils.h"
 #include "vdd_installer.h"
 
+#include <cstdio>
+
+namespace {
+
+// A crash closes the app without a trace: write what and where to
+// %LOCALAPPDATA%\omnidrop-crash.log. The app shows it in its diagnostics
+// at the next start.
+LONG WINAPI OnCrash(EXCEPTION_POINTERS* info) {
+  wchar_t path[MAX_PATH];
+  DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", path, MAX_PATH);
+  if (n == 0 || n > MAX_PATH - 40) return EXCEPTION_CONTINUE_SEARCH;
+  wcscat_s(path, L"\\omnidrop-crash.log");
+  FILE* f = nullptr;
+  if (_wfopen_s(&f, path, L"w") != 0 || !f) return EXCEPTION_CONTINUE_SEARCH;
+  SYSTEMTIME t;
+  GetLocalTime(&t);
+  const void* addr = info->ExceptionRecord->ExceptionAddress;
+  HMODULE mod = nullptr;
+  char name[MAX_PATH] = "?";
+  if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         static_cast<LPCSTR>(addr), &mod)) {
+    GetModuleFileNameA(mod, name, MAX_PATH);
+  }
+  const char* base = strrchr(name, '\\');
+  fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d krasch 0x%08lX i %s+0x%llX\n",
+          t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
+          static_cast<unsigned long>(info->ExceptionRecord->ExceptionCode),
+          base ? base + 1 : name,
+          static_cast<unsigned long long>(
+              reinterpret_cast<const char*>(addr) -
+              reinterpret_cast<const char*>(mod)));
+  fclose(f);
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+
+}  // namespace
+
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
   // Elevated helper mode: install/remove the virtual display driver.
   const int vdd_result = vdd::HandleCommandLine(command_line);
   if (vdd_result >= 0) return vdd_result;
+  SetUnhandledExceptionFilter(OnCrash);
   // Attach to console when present (e.g., 'flutter run') or create a
   // new console when running with a debugger.
   if (!::AttachConsole(ATTACH_PARENT_PROCESS) && ::IsDebuggerPresent()) {

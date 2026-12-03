@@ -6,6 +6,7 @@
 #include <flutter/method_channel.h>
 #include <windows.h>
 
+#include "proxy_window.h"
 #include "screen_capture.h"
 
 #include <atomic>
@@ -70,12 +71,14 @@ class InputController {
   std::string VirtualDevice() const;
   // Extended screen: the virtual display driver's monitor, shown on another
   // device. Returns an error to show there, or empty on success.
-  std::string ExtendStart(int w, int h, double dpr);
-  void ExtendStop();
-  bool ExtRect(RECT* out) const;
+  std::string ExtendStart(const std::string& id, int w, int h, double dpr);
+  void ExtendStop(const std::string& id);
+  bool ExtRect(const std::string& id, RECT* out) const;
 
   void InjectMove(double dx, double dy);
-  void InjectPoint(double x, double y);  // absolute (screen viewer)
+  // Absolute (screen viewer). [anywhere]: also onto the stand-in monitor.
+  void InjectPoint(double x, double y, bool anywhere = false);
+  flutter::EncodableList StandInWindows() const;
   void InjectButton(int b, bool down);
   void InjectWheel(double dx, double dy);
   void InjectKey(int code, bool down);
@@ -107,8 +110,8 @@ class InputController {
   // Device name (\\.\DISPLAYn) of the monitor standing in for the other
   // computer, e.g. from a virtual display driver. Empty = none.
   std::string virtual_device_;
-  // Device name of the monitor used as extended screen. Empty = none.
-  std::string ext_device_;
+  // Extended screens: other device's id -> monitor device name.
+  std::map<std::string, std::string> ext_devices_;
   POINT park_{0, 0};
   double park_scale_ = 1.0;
   // Moves still computed from before the cursor was parked are dropped.
@@ -123,8 +126,14 @@ class InputController {
   HANDLE vdd_process_ = nullptr;  // elevated driver install in progress
 
   // Screen sharing (someone is watching this PC).
-  std::unique_ptr<ScreenCapture> capture_;
-  std::atomic<bool> capture_ext_{false};  // capture only the extended screen
+  // "desk" (whole desktop) and one per extended screen (device id).
+  std::map<std::string, std::unique_ptr<ScreenCapture>> captures_;
+  // Other computers' windows shown here.
+  std::unique_ptr<ProxyWindows> proxies_;
+  // Local left button held / a drag went onto the stand-in monitor (the
+  // window being dragged goes to the other computer).
+  std::atomic<bool> lbutton_{false};
+  std::atomic<bool> dragged_over_{false};
 
   // Platform thread only.
   double move_rest_x_ = 0, move_rest_y_ = 0;

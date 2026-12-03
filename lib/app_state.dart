@@ -1,11 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+
+import 'package:flutter/widgets.dart';
+
 import 'dart:math';
 
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'health.dart';
 import 'core/discovery.dart';
 import 'core/kvm.dart';
 import 'core/secure_link.dart';
@@ -113,7 +117,14 @@ class AppState {
                 t.status == TransferStatus.running ||
                 t.status == TransferStatus.waiting,
           ) ||
-          (kvm != null && kvm!.role != KvmRole.idle),
+          (kvm != null &&
+              (kvm!.role != KvmRole.idle ||
+                  kvm!.watchers.isNotEmpty ||
+                  kvm!.shared.isNotEmpty ||
+                  kvm!.peersShowingWindows)) ||
+          // Never restart under the user's eyes: only while the window is
+          // in the background.
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed,
     );
     await updates.start();
   }
@@ -153,6 +164,7 @@ class AppState {
       // first run
     }
     _kvm = k;
+    k.appInfo = () => Health.instance.info;
     try {
       await k.start();
       kvm = k;

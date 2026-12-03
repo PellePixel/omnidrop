@@ -70,23 +70,50 @@ abstract class InputBackend {
   /// Starts sending {t: frame, data: JPEG bytes, rect: [x, y, w, h]} events
   /// (rect = the desktop area the picture shows, in our coordinates).
   /// Returns null on success, else a reason to show the viewer.
-  /// With [ext], only the extended screen (see [extendStart]) is captured.
+  /// With [ext] (a device id), only that extended screen (see
+  /// [extendStart]) is captured; its frames carry {id: ext}, the whole
+  /// screen's {id: 'desk'}. Several captures can run at once.
   Future<String?> startCapture({
     int maxWidth = 1600,
     int fps = 20,
-    bool ext = false,
+    String? ext,
   }) async => 'Skärmdelning stöds inte på den här enheten';
-  Future<void> stopCapture() async {}
+  Future<void> stopCapture({String? ext}) async {}
 
   /// Extended screen: creates an extra display on this computer for another
   /// device that is [w]×[h] pixels with [dpr] pixels per point. Returns null
   /// on success, else a reason to show on that device.
-  Future<String?> extendStart(int w, int h, double dpr, String name) async =>
-      'Bara Mac- och Windows-datorer kan ge en utökad skärm';
-  Future<void> extendStop() async {}
+  Future<String?> extendStart(
+    String id,
+    int w,
+    int h,
+    double dpr,
+    String name,
+  ) async => 'Bara Mac- och Windows-datorer kan ge en utökad skärm';
+  Future<void> extendStop(String id) async {}
 
   /// Moves the cursor to an absolute desktop point (viewer clicks there).
-  Future<void> pointTo(double x, double y) async {}
+  /// With [anywhere], also onto the stand-in displays (a window there is
+  /// being used from the other computer).
+  Future<void> pointTo(double x, double y, {bool anywhere = false}) async {}
+
+  // ---- Windows on the other computer (default: not available) ----
+
+  /// Our windows that lie on a stand-in display, i.e. were dragged over to
+  /// the other computer: [{id, rect: [x, y, w, h], title}].
+  Future<List<Map<String, dynamic>>> standInWindows() async => [];
+
+  /// Captures one window; frames carry {id: 'w<id>'}.
+  Future<String?> startWindowCapture(int id, {int maxWidth = 2560}) async =>
+      'stöds inte';
+  Future<void> stopWindowCapture(int id) async {}
+
+  /// Shows another computer's window here as a window of its own ([rect]
+  /// in our coordinates). Input in it arrives as {t: wev, key, k: ptr|btn|
+  /// wheel|key, fx, fy, b, d, dx, dy, code}.
+  Future<void> proxyShow(String key, List<double> rect, String title) async {}
+  Future<void> proxyFrame(String key, Uint8List jpeg) async {}
+  Future<void> proxyClose(String key) async {}
 
   Future<void> move(double dx, double dy);
   Future<void> button(int b, bool down);
@@ -207,6 +234,9 @@ class PeerState {
   /// ask it for one.
   Map<String, dynamic>? extendsUs;
   Map<String, dynamic>? extendAsk;
+
+  /// The other computer ended our extended-screen session on purpose.
+  bool viewEnded = false;
   ScreenFrame? frame;
   String? viewError;
 
@@ -214,6 +244,16 @@ class PeerState {
 }
 
 enum KvmRole { idle, controlling, controlled }
+
+/// One of our windows shown on another computer.
+class SharedWindow {
+  SharedWindow(this.peer, this.local, this.remote, this.title);
+  String peer;
+  List<double> local; // on our stand-in display
+  List<double> remote; // where it shows on [peer]
+  String title;
+  bool inFlight = false;
+}
 
 /// One picture of another computer's screen.
 class ScreenFrame {
@@ -357,15 +397,54 @@ class KvmService {
       if (p.watchingUs && p.connected) p.id,
   ];
 
-  /// What we capture now: null, 'desk' (whole screen) or 'ext:<peer>'.
-  String? _captureMode;
+  /// Captures running now: 'desk' (whole screen) and one per device that
+  /// uses us as extended screen (its peer id).
+  final _captures = <String>{};
 
-  /// The device using us as an extended screen, if any.
-  String? get extendedBy {
-    for (final id in watchers) {
-      if (peer(id).extendsUs != null) return id;
+  /// Macs and PCs share the mouse; other devices only show screens.
+  static bool isComputer(String os) => os == 'macos' || os == 'windows';
+
+  /// Whether this computer can make extra displays for linked devices.
+  bool get canGiveScreens => isComputer(myOs) && nativeReady;
+
+  /// Devices using us as extended screen.
+  List<String> get extendedBy => [
+    for (final id in watchers)
+      if (peer(id).extendsUs != null) id,
+  ];
+
+  /// A computer asked us to become its extended screen (its peer id). The
+  /// UI opens the full-screen view.
+  final _extendRequests = StreamController<String>.broadcast();
+  Stream<String> get extendRequests => _extendRequests.stream;
+
+  /// Asks [peerId] to become our extended screen (it opens a full-screen
+  /// view and asks us for a display of its size).
+  Future<void> askExtend(String peerId) async {
+    if (!enabled.contains(peerId)) setEnabled(peerId, true);
+    final p = peer(peerId);
+    for (var i = 0; i < 50 && p.link == null; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
     }
-    return null;
+    final link = p.link;
+    if (link == null) throw StateError('${_name(peerId)} är inte ansluten');
+    await link.send({'t': 'extend?'});
+  }
+
+  /// Stops [peerId] being our extended screen.
+  Future<void> endExtend(String peerId) async {
+    final p = peer(peerId);
+    if (p.extendsUs == null) return;
+    p
+      ..watchingUs = false
+      ..extendsUs = null;
+    await p.link?.send({
+      't': 'viewerr',
+      'ended': true,
+      'error': '$myName använder inte längre den här skärmen',
+    });
+    await _updateCapture();
+    _notify();
   }
 
   /// Stops everyone watching our screen.
@@ -393,6 +472,7 @@ class KvmService {
     p
       ..watched = on
       ..extendAsk = on ? extend : null
+      ..viewEnded = false
       ..viewError = null;
     if (!on) p.frame = null;
     await p.link?.send({'t': 'view', 'on': on, 'ext': ?p.extendAsk});
@@ -412,6 +492,198 @@ class KvmService {
   Future<void> viewKey(String peerId, int hid, bool down) =>
       peer(peerId).link?.send({'t': 'vkey', 'hid': hid, 'd': down}) ??
       Future.value();
+
+  // ------------------------------------------- windows on the other computer
+  //
+  // Dragging a window onto the stand-in display of another computer puts
+  // it there: it keeps running here, and the other computer shows it as a
+  // window of its own (picture + clicks and keys sent back).
+
+  /// Our windows shown on other computers (our window id).
+  final shared = <int, SharedWindow>{};
+
+  /// Other computers' windows shown here ('peer|id').
+  final _proxies = <String>{};
+  bool get peersShowingWindows => _proxies.isNotEmpty;
+  bool _scanBusy = false;
+
+  /// [peerId]'s point for a point of ours inside its placed rectangle.
+  List<double> _toPeerRect(String peerId, List<double> r) {
+    final place = pairs[peerId]?.rect;
+    final tu = unionOf(peer(peerId).screens);
+    if (place == null || tu == null) return r;
+    final k = place[2] / tu[2];
+    return [
+      tu[0] + (r[0] - place[0]) / k,
+      tu[1] + (r[1] - place[1]) / k,
+      r[2] / k,
+      r[3] / k,
+    ];
+  }
+
+  Future<void> _scanWindows() async {
+    if (_scanBusy) return;
+    _scanBusy = true;
+    try {
+      final found = nativeReady && virtualScreens.isNotEmpty
+          ? await backend.standInWindows()
+          : const <Map<String, dynamic>>[];
+      final seen = <int>{};
+      for (final w in found) {
+        final id = (w['id'] as num).toInt();
+        final local = [
+          for (final v in w['rect'] as List) (v as num).toDouble(),
+        ];
+        final to = _peerAt(local[0] + local[2] / 2, local[1] + local[3] / 2);
+        if (to == null || !peer(to).connected) continue;
+        seen.add(id);
+        final remote = _toPeerRect(to, local);
+        final title = w['title'] as String? ?? '';
+        final old = shared[id];
+        if (old != null && old.peer != to) await _unshare(id);
+        final cur = shared[id];
+        if (cur == null) {
+          shared[id] = SharedWindow(to, local, remote, title);
+          await peer(to).link
+              ?.send({'t': 'win', 'id': id, 'rect': remote, 'title': title});
+          final err = await backend.startWindowCapture(id);
+          _log(
+            err == null
+                ? 'fönstret "$title" visas på ${_name(to)}'
+                : 'fönstret "$title": $err',
+          );
+        } else if (!_sameRect(cur.remote, remote) || cur.title != title) {
+          final resized =
+              (cur.local[2] - local[2]).abs() > 1 ||
+              (cur.local[3] - local[3]).abs() > 1;
+          cur
+            ..local = local
+            ..remote = remote
+            ..title = title;
+          await peer(to).link
+              ?.send({'t': 'win', 'id': id, 'rect': remote, 'title': title});
+          // A new size needs a capture of the new size.
+          if (resized) {
+            await backend.stopWindowCapture(id);
+            await backend.startWindowCapture(id);
+          }
+        }
+      }
+      for (final id in shared.keys.toList()) {
+        if (!seen.contains(id)) await _unshare(id);
+      }
+    } on Object catch (e) {
+      _log('fönsterlistan: $e');
+    } finally {
+      _scanBusy = false;
+    }
+  }
+
+  Future<void> _unshare(int id) async {
+    final w = shared.remove(id);
+    if (w == null) return;
+    await backend.stopWindowCapture(id);
+    await peer(w.peer).link?.send({'t': 'wclose', 'id': id});
+  }
+
+  Future<void> _sendWindowFrame(int id, Uint8List data) async {
+    final w = shared[id];
+    if (w == null || w.inFlight) return;
+    final link = peer(w.peer).link;
+    if (link == null) return;
+    w.inFlight = true;
+    unawaited(
+      link
+          .send({'t': 'wframe', 'id': id, 'jpg': base64Encode(data)})
+          .catchError((Object _) => w.inFlight = false),
+    );
+  }
+
+  /// Input in a window of another computer shown here → that computer.
+  Future<void> _onProxyInput(Map<String, dynamic> e) async {
+    final key = e['key'] as String? ?? '';
+    final bar = key.lastIndexOf('|');
+    if (bar < 0) return;
+    final from = key.substring(0, bar);
+    final id = int.tryParse(key.substring(bar + 1));
+    final link = peer(from).link;
+    if (id == null || link == null) return;
+    switch (e['k']) {
+      case 'ptr':
+        await link.send({'t': 'wptr', 'id': id, 'fx': e['fx'], 'fy': e['fy']});
+      case 'btn':
+        await link.send({'t': 'wbtn', 'id': id, 'b': e['b'], 'd': e['d']});
+      case 'wheel':
+        await link.send({
+          't': 'wwheel',
+          'id': id,
+          'dx': e['dx'],
+          'dy': e['dy'],
+        });
+      case 'key':
+        final hid = toHid(myOs, e['code'] as int);
+        if (hid != null) {
+          await link.send({'t': 'wkey', 'id': id, 'hid': hid, 'd': e['d']});
+        }
+    }
+  }
+
+  Future<void> _closeProxiesOf(String from) async {
+    for (final k in _proxies.where((k) => k.startsWith('$from|')).toList()) {
+      _proxies.remove(k);
+      await backend.proxyClose(k);
+    }
+  }
+
+  Future<void> _onWindowMessage(String from, Map<String, dynamic> m) async {
+    final id = (m['id'] as num?)?.toInt() ?? -1;
+    final key = '$from|$id';
+    switch (m['t']) {
+      // Shown here:
+      case 'win':
+        _proxies.add(key);
+        await backend.proxyShow(key, [
+          for (final v in m['rect'] as List) (v as num).toDouble(),
+        ], m['title'] as String? ?? '');
+      case 'wframe':
+        if (_proxies.contains(key)) {
+          await backend.proxyFrame(key, base64Decode(m['jpg'] as String));
+        }
+        await peer(from).link?.send({'t': 'wack', 'id': id});
+      case 'wclose':
+        _proxies.remove(key);
+        await backend.proxyClose(key);
+      // Ours, used from there:
+      case 'wack':
+        shared[id]?.inFlight = false;
+      case 'wptr':
+        final w = shared[id];
+        if (w == null || w.peer != from) return;
+        await backend.pointTo(
+          w.local[0] + (m['fx'] as num).toDouble() * w.local[2],
+          w.local[1] + (m['fy'] as num).toDouble() * w.local[3],
+          anywhere: true,
+        );
+      case 'wbtn':
+        if (shared[id]?.peer == from) {
+          await backend.button(m['b'] as int, m['d'] as bool);
+        }
+      case 'wwheel':
+        if (shared[id]?.peer == from) {
+          await backend.wheel(
+            (m['dx'] as num).toDouble(),
+            (m['dy'] as num).toDouble(),
+          );
+        }
+      case 'wkey':
+        if (shared[id]?.peer == from) {
+          final os = pairs[from]?.os ?? '';
+          final hid = remapModifiers(m['hid'] as int, fromOs: os, toOs: myOs);
+          final code = fromHid(myOs, hid);
+          if (code != null) await backend.key(code, m['d'] as bool);
+        }
+    }
+  }
 
   bool _captureBusy = false;
   bool _captureAgain = false;
@@ -445,59 +717,57 @@ class KvmService {
   }
 
   Future<void> _applyCapture() async {
-    // Only one device at a time can be our extended screen.
-    final ext = extendedBy;
-    for (final id in watchers) {
-      if (id != ext && peer(id).extendsUs != null) {
-        await _fail([id], '$myName används redan som skärm av ${_name(ext!)}');
+    final want = <String>{
+      if (watchers.any((id) => peer(id).extendsUs == null)) 'desk',
+      ...extendedBy,
+    };
+    for (final key in _captures.difference(want).toList()) {
+      await backend.stopCapture(ext: key == 'desk' ? null : key);
+      if (key != 'desk') {
+        await backend.extendStop(key);
+        _log('${_name(key)} är inte längre utökad skärm');
       }
+      _captures.remove(key);
     }
-    final want = watchers.isEmpty
-        ? null
-        : ext != null
-        ? 'ext:$ext'
-        : 'desk';
-    if (want == _captureMode) return;
-    final was = _captureMode;
-    if (was != null) await backend.stopCapture();
-    if (was != null && was.startsWith('ext:')) await backend.extendStop();
-    _captureMode = null;
-    if (want == null) {
-      _log('slutar dela skärmen');
-      _notify();
-      return;
-    }
-    if (ext != null) {
-      final e = peer(ext).extendsUs!;
-      final w = (e['w'] as num?)?.toInt() ?? 0;
-      final h = (e['h'] as num?)?.toInt() ?? 0;
-      final dpr = (e['dpr'] as num?)?.toDouble() ?? 1;
-      final err = w < 200 || h < 200
-          ? 'Ogiltig skärmstorlek'
-          : await backend.extendStart(w, h, dpr, 'OmniDrop – ${_name(ext)}');
-      if (err != null) {
-        await _fail([ext], err);
-        _captureAgain = true; // the rest may still want the whole screen
-        _notify();
-        return;
+    for (final key in want.difference(_captures)) {
+      if (key == 'desk') {
+        final err = await backend.startCapture();
+        if (err != null) {
+          await _fail([
+            for (final id in watchers)
+              if (peer(id).extendsUs == null) id,
+          ], err);
+          continue;
+        }
+        _log('delar skärmen');
+      } else {
+        final e = peer(key).extendsUs!;
+        final w = (e['w'] as num?)?.toInt() ?? 0;
+        final h = (e['h'] as num?)?.toInt() ?? 0;
+        final dpr = (e['dpr'] as num?)?.toDouble() ?? 1;
+        var err = w < 200 || h < 200
+            ? 'Ogiltig skärmstorlek'
+            : await backend.extendStart(
+                key,
+                w,
+                h,
+                dpr,
+                'OmniDrop – ${_name(key)}',
+              );
+        err ??= await backend.startCapture(
+          maxWidth: min(2560, w),
+          fps: 30,
+          ext: key,
+        );
+        if (err != null) {
+          await backend.extendStop(key);
+          await _fail([key], err);
+          continue;
+        }
+        _log('${_name(key)} är utökad skärm (${w}x$h)');
       }
-      _log('${_name(ext)} är utökad skärm (${w}x$h)');
+      _captures.add(key);
     }
-    final err = await backend.startCapture(
-      maxWidth: ext != null
-          ? min(2560, (peer(ext).extendsUs!['w'] as num).toInt())
-          : 1600,
-      fps: ext != null ? 30 : 20,
-      ext: ext != null,
-    );
-    if (err != null) {
-      if (ext != null) await backend.extendStop();
-      await _fail(watchers, err);
-      _notify();
-      return;
-    }
-    _captureMode = want;
-    _log('delar skärmen med ${watchers.map(_name).join(', ')}');
     _notify();
   }
 
@@ -507,8 +777,12 @@ class KvmService {
     final data = e['data'];
     if (data is! Uint8List) return;
     final rect = [for (final v in e['rect'] as List) (v as num).toDouble()];
+    // Each picture goes to the viewers of that capture: 'desk' (or no id)
+    // to plain viewers, an extended screen's to its device only.
+    final key = e['id'] as String? ?? 'desk';
     for (final id in watchers) {
       final p = peer(id);
+      if ((p.extendsUs != null ? id : 'desk') != key) continue;
       if (p.frameInFlight) continue;
       p.frameInFlight = true;
       unawaited(
@@ -538,11 +812,14 @@ class KvmService {
         ]);
         await p.link?.send({'t': 'vack'});
         _frames.add(from);
+      case 'extend?':
+        _extendRequests.add(from);
       case 'vack':
         p.frameInFlight = false;
       case 'viewerr':
         p
           ..viewError = m['error'] as String?
+          ..viewEnded = m['ended'] == true
           ..watched = false;
         _notify();
       case 'vptr':
@@ -623,6 +900,9 @@ class KvmService {
   }
 
   /// Everything needed to see why the mouse does or doesn't cross.
+  /// Version, why it last stopped, recent errors (set by the app).
+  Map<String, dynamic> Function() appInfo = () => {};
+
   Future<Map<String, dynamic>> diagnostics({bool includePeer = true}) async {
     Map<String, dynamic> native = {};
     try {
@@ -632,6 +912,7 @@ class KvmService {
     }
     return {
       'time': DateTime.now().toIso8601String(),
+      'app': appInfo(),
       'os': myOs,
       'nativeReady': nativeReady,
       'role': role.name,
@@ -674,10 +955,17 @@ class KvmService {
     _evSub = backend.events.listen(_onLocalEvent);
     await _ensureNative();
     _timer = Timer.periodic(const Duration(seconds: 2), (_) => _tick());
+    _winTimer = Timer.periodic(
+      const Duration(milliseconds: 250),
+      (_) => _scanWindows(),
+    );
   }
+
+  Timer? _winTimer;
 
   Future<void> stop() async {
     _timer?.cancel();
+    _winTimer?.cancel();
     await _evSub?.cancel();
     for (final p in _peers.values) {
       p.link?.close();
@@ -1359,6 +1647,11 @@ class KvmService {
     if (p.watched) {
       await link.send({'t': 'view', 'on': true, 'ext': ?p.extendAsk});
     }
+    // A phone (or Linux) linked to this Mac/PC can't take the mouse, so it
+    // becomes one of its screens instead: an extra display shown there.
+    if (canGiveScreens && !isComputer(link.peerOs)) {
+      await link.send({'t': 'extend?'});
+    }
     await _arm();
   }
 
@@ -1392,6 +1685,13 @@ class KvmService {
         ..frameInFlight = false
         ..watched = false;
       _log('anslutningen till ${link.peerName} bröts');
+      await _closeProxiesOf(link.peerId);
+      for (final e in shared.entries.toList()) {
+        if (e.value.peer == link.peerId) {
+          shared.remove(e.key);
+          await backend.stopWindowCapture(e.key);
+        }
+      }
       await _updateCapture();
       if (target == link.peerId || controller == link.peerId) {
         await _dropRole();
@@ -1458,7 +1758,15 @@ class KvmService {
   // ------------------------------------------------- events from this machine
 
   Future<void> _onLocalEvent(Map<String, dynamic> e) async {
-    if (e['t'] == 'frame') return _sendFrame(e);
+    if (e['t'] == 'frame') {
+      final id = e['id'] as String? ?? '';
+      if (id.startsWith('w') && e['data'] is Uint8List) {
+        final n = int.tryParse(id.substring(1));
+        if (n != null) return _sendWindowFrame(n, e['data'] as Uint8List);
+      }
+      return _sendFrame(e);
+    }
+    if (e['t'] == 'wev') return _onProxyInput(e);
     final link = _linkOf(target);
     switch (e['t']) {
       case 'edge':
@@ -1543,12 +1851,24 @@ class KvmService {
 
   // ------------------------------------------------- messages from peers
 
+  static const _windowTypes = {
+    'win', 'wframe', 'wclose', 'wack', 'wptr', 'wbtn', 'wwheel', 'wkey', //
+  };
   static const _viewTypes = {
-    'view', 'frame', 'vack', 'viewerr', 'vptr', 'vbtn', 'vwheel', 'vkey', //
+    'view',
+    'frame',
+    'vack',
+    'extend?',
+    'viewerr',
+    'vptr',
+    'vbtn',
+    'vwheel',
+    'vkey', //
   };
 
   Future<void> _onRemote(String from, Map<String, dynamic> m) async {
     if (_viewTypes.contains(m['t'])) return _onViewMessage(from, m);
+    if (_windowTypes.contains(m['t'])) return _onWindowMessage(from, m);
     final pair = pairs[from];
     final p = peer(from);
     final fromLink = p.link;

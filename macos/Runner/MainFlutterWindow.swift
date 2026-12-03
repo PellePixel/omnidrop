@@ -100,9 +100,10 @@ final class InputController {
   // Stand-in display for the other computer (System Settings → Displays).
   private var virtualDisplays: [CGVirtualDisplay] = []
   private var virtualIDs: [CGDirectDisplayID] = []
-  /// Extended screen: a real extra display shown on another device.
-  private var extDisplay: CGVirtualDisplay?
-  private var extID: CGDirectDisplayID = 0
+  /// Extended screens: real extra displays, each shown on another device
+  /// (keyed by that device's id).
+  private var extDisplays: [String: CGVirtualDisplay] = [:]
+  private var extSerial: UInt32 = 0
   private var remote = false
   private var cursorHidden = false
   private var escTimes: [TimeInterval] = []
@@ -120,6 +121,10 @@ final class InputController {
   /// Where our injected moves put the cursor. CGEvent(source:nil).location
   /// lags behind posted events, so reading it per move loses motion.
   private var injPos: CGPoint?
+  /// A drag went onto a stand-in display (see handle).
+  private var draggedOver = false
+  /// Other computers' windows shown here.
+  fileprivate var proxies: [String: ProxyWindow] = [:]
   private var injTime: TimeInterval = 0
   private var modFlags: CGEventFlags = []
   private var lastDown: (button: Int, time: TimeInterval, count: Int64, loc: CGPoint)?
@@ -203,20 +208,46 @@ final class InputController {
       case "startCapture":
         self.startCapture(
           maxWidth: a["maxWidth"] as? Int ?? 1600, fps: a["fps"] as? Int ?? 20,
-          ext: a["ext"] as? Bool ?? false, result: result)
+          ext: a["ext"] as? String, result: result)
       case "extendStart":
         result(
           self.extendStart(
-            w: a["w"] as? Int ?? 0, h: a["h"] as? Int ?? 0, dpr: a["dpr"] as? Double ?? 1,
-            name: a["name"] as? String ?? "OmniDrop"))
+            id: a["id"] as? String ?? "", w: a["w"] as? Int ?? 0, h: a["h"] as? Int ?? 0,
+            dpr: a["dpr"] as? Double ?? 1, name: a["name"] as? String ?? "OmniDrop"))
       case "extendStop":
-        self.extendStop()
+        self.extendStop(id: a["id"] as? String ?? "")
         result(nil)
       case "stopCapture":
-        self.stopCapture()
+        self.stopCapture(key: a["ext"] as? String ?? "desk")
         result(nil)
       case "pointTo":
-        self.injectPoint(CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0))
+        self.injectPoint(
+          CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0),
+          anywhere: a["any"] as? Bool ?? false)
+        result(nil)
+      case "standInWindows":
+        result(self.standInWindows())
+      case "startWindowCapture":
+        self.startWindowCapture(
+          id: a["id"] as? Int ?? 0, maxWidth: a["maxWidth"] as? Int ?? 2560, result: result)
+      case "stopWindowCapture":
+        self.stopCapture(key: "w\(a["id"] as? Int ?? 0)")
+        result(nil)
+      case "proxyShow":
+        let r = (a["rect"] as? [Double]) ?? []
+        if r.count == 4 {
+          self.proxyShow(
+            key: a["key"] as? String ?? "", rect: CGRect(x: r[0], y: r[1], width: r[2], height: r[3]),
+            title: a["title"] as? String ?? "")
+        }
+        result(nil)
+      case "proxyFrame":
+        if let d = a["data"] as? FlutterStandardTypedData {
+          self.proxies[a["key"] as? String ?? ""]?.show(jpeg: d.data)
+        }
+        result(nil)
+      case "proxyClose":
+        self.proxies.removeValue(forKey: a["key"] as? String ?? "")?.close()
         result(nil)
       case "warpTo":
         let p = self.inside(CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0))
@@ -304,7 +335,30 @@ final class InputController {
       if isMove { injPos = nil }
       // The cursor never stays on the stand-in display: entering it means
       // crossing to the other computer, otherwise it is pushed back.
-      if isMove, virtualIDs.contains(where: { CGDisplayBounds($0).contains(event.location) }) {
+      // Dragging (a window) onto the other computer's stand-in display:
+      // let it go there – the window then shows on that computer. When
+      // the button is released the cursor follows it over.
+      let onStandIn = virtualIDs.contains(where: { CGDisplayBounds($0).contains(event.location) })
+      if type == .leftMouseDragged, !peerRects.isEmpty {
+        let ahead = CGPoint(x: event.location.x + dx, y: event.location.y + dy)
+        if onStandIn || virtualIDs.contains(where: { CGDisplayBounds($0).contains(ahead) }) {
+          draggedOver = true
+          return Unmanaged.passUnretained(event)
+        }
+      }
+      if type == .leftMouseUp, draggedOver {
+        draggedOver = false
+        if onStandIn {
+          let at = event.location
+          DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self = self, !self.remote else { return }
+            self.enterRemote()
+            self.emit(["t": "edge", "x": at.x, "y": at.y, "src": "local"])
+          }
+        }
+        return Unmanaged.passUnretained(event)
+      }
+      if isMove, onStandIn {
         let at = event.location
         if !peerRects.isEmpty {
           enterRemote()
@@ -443,7 +497,7 @@ final class InputController {
   /// menu bar end up on an invisible screen. Shift everything so a real
   /// screen is at (0,0) again.
   private func ensureRealMain() {
-    let standIns = virtualIDs + (extID != 0 ? [extID] : [])
+    let standIns = virtualIDs + extDisplays.values.map { $0.displayID }
     guard standIns.contains(CGMainDisplayID()) else { return }
     var ids = [CGDirectDisplayID](repeating: 0, count: 16)
     var n: UInt32 = 0
@@ -496,8 +550,8 @@ final class InputController {
 
   /// Extended screen: an extra display the size of the other device's
   /// screen ([w]×[h] pixels). Sharp (HiDPI) on phones and retina screens.
-  private func extendStart(w: Int, h: Int, dpr: Double, name: String) -> String? {
-    extendStop()
+  private func extendStart(id: String, w: Int, h: Int, dpr: Double, name: String) -> String? {
+    extendStop(id: id)
     guard w >= 200, h >= 200 else { return "Ogiltig skärmstorlek" }
     let hiDPI = dpr >= 1.5
     let pw = w & ~1, ph = h & ~1
@@ -510,7 +564,8 @@ final class InputController {
     desc.sizeInMillimeters = CGSize(width: Double(lw) * 0.2646, height: Double(lh) * 0.2646)
     desc.vendorID = 0x4F44
     desc.productID = 0x4D45
-    desc.serialNum = 1
+    extSerial += 1
+    desc.serialNum = extSerial
     desc.terminationHandler = { _, _ in }
     let settings = CGVirtualDisplaySettings()
     settings.hiDPI = hiDPI ? 1 : 0
@@ -520,8 +575,8 @@ final class InputController {
     guard let d = CGVirtualDisplay(descriptor: desc), d.apply(settings) else {
       return "macOS kunde inte skapa en extra skärm"
     }
-    extDisplay = d
-    extID = d.displayID
+    extDisplays[id] = d
+    let extID = d.displayID
     // Pick the sharp mode: all the pixels, drawn at half size.
     let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
     if let modes = CGDisplayCopyAllDisplayModes(extID, opts) as? [CGDisplayMode] {
@@ -534,10 +589,9 @@ final class InputController {
     return nil
   }
 
-  private func extendStop() {
-    guard extDisplay != nil else { return }
-    extDisplay = nil  // releasing it removes the display
-    extID = 0
+  private func extendStop(id: String) {
+    stopCapture(key: id)
+    guard extDisplays.removeValue(forKey: id) != nil else { return }  // releasing removes it
     emit(["t": "screens"])
   }
 
@@ -642,8 +696,8 @@ final class InputController {
   }
 
   /// Viewer clicked/moved at an absolute point of our desktop.
-  private func injectPoint(_ want: CGPoint) {
-    let p = clampToScreens(want)
+  private func injectPoint(_ want: CGPoint, anywhere: Bool = false) {
+    let p = anywhere ? want : clampToScreens(want)
     let type: CGEventType
     let btn: CGMouseButton
     if heldButtons.contains(0) {
@@ -660,11 +714,76 @@ final class InputController {
     post(mouseEvent(type: type, at: p, button: btn))
   }
 
+  // MARK: - Windows on the other computer
+
+  /// Normal app windows whose middle lies on a stand-in display.
+  private func standInWindows() -> [[String: Any]] {
+    let stands = virtualIDs.map { CGDisplayBounds($0) }
+    if stands.isEmpty { return [] }
+    guard
+      let list = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+    else { return [] }
+    let me = ProcessInfo.processInfo.processIdentifier
+    var out: [[String: Any]] = []
+    for w in list {
+      guard (w[kCGWindowLayer as String] as? Int) == 0,
+        let pid = w[kCGWindowOwnerPID as String] as? Int32, pid != me,
+        let num = w[kCGWindowNumber as String] as? Int,
+        let bd = w[kCGWindowBounds as String] as? NSDictionary,
+        let r = CGRect(dictionaryRepresentation: bd as CFDictionary),
+        r.width > 40, r.height > 40
+      else { continue }
+      let mid = CGPoint(x: r.midX, y: r.midY)
+      guard stands.contains(where: { $0.contains(mid) }) else { continue }
+      let title = (w[kCGWindowName as String] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        ?? (w[kCGWindowOwnerName as String] as? String) ?? ""
+      out.append(["id": num, "rect": [r.minX, r.minY, r.width, r.height], "title": title])
+    }
+    return out
+  }
+
+  private func startWindowCapture(id: Int, maxWidth: Int, result: @escaping FlutterResult) {
+    guard #available(macOS 12.3, *) else {
+      result("kräver macOS 12.3")
+      return
+    }
+    let key = "w\(id)"
+    stopCapture(key: key)
+    let s = ScreenStreamer(
+      displayID: 0, windowID: CGWindowID(id), maxWidth: maxWidth, fps: 30
+    ) { [weak self] jpg, rect in
+      self?.emit([
+        "t": "frame", "id": key,
+        "data": FlutterStandardTypedData(bytes: jpg),
+        "rect": [rect.minX, rect.minY, rect.width, rect.height],
+      ])
+    }
+    streamers[key] = s
+    s.start { err in result(err) }
+  }
+
+  /// Shows another computer's window here, at [rect] (top-left origin).
+  private func proxyShow(key: String, rect: CGRect, title: String) {
+    let h = NSScreen.screens.first?.frame.height ?? 0
+    let frame = NSRect(x: rect.minX, y: h - rect.maxY, width: rect.width, height: rect.height)
+    if let p = proxies[key] {
+      if p.frame != frame { p.setFrame(frame, display: true) }
+      p.title = title
+      return
+    }
+    let p = ProxyWindow(frame: frame, key: key) { [weak self] e in self?.emit(e) }
+    p.title = title
+    proxies[key] = p
+    p.orderFront(nil)
+  }
+
   // MARK: - Screen sharing
 
-  private var streamer: AnyObject?
+  /// Running captures: "desk" (main display) and one per extended screen.
+  private var streamers: [String: AnyObject] = [:]
 
-  private func startCapture(maxWidth: Int, fps: Int, ext: Bool, result: @escaping FlutterResult) {
+  private func startCapture(maxWidth: Int, fps: Int, ext: String?, result: @escaping FlutterResult) {
     guard #available(macOS 12.3, *) else {
       result("Skärmdelning kräver macOS 12.3 eller senare")
       return
@@ -676,26 +795,31 @@ final class InputController {
           + "säkerhet → Skärm- och systemljudinspelning → slå på OmniDrop, och starta om OmniDrop.")
       return
     }
-    stopCapture()
-    if ext && extID == 0 {
-      result("Den extra skärmen finns inte längre")
-      return
+    let key = ext ?? "desk"
+    stopCapture(key: key)
+    var target = CGMainDisplayID()
+    if let ext = ext {
+      guard let d = extDisplays[ext] else {
+        result("Den extra skärmen finns inte längre")
+        return
+      }
+      target = d.displayID
     }
-    let target = ext ? extID : CGMainDisplayID()
     let s = ScreenStreamer(displayID: target, maxWidth: maxWidth, fps: fps) { [weak self] jpg, rect in
       self?.emit([
         "t": "frame",
+        "id": key,
         "data": FlutterStandardTypedData(bytes: jpg),
         "rect": [rect.minX, rect.minY, rect.width, rect.height],
       ])
     }
-    streamer = s
+    streamers[key] = s
     s.start { err in result(err) }
   }
 
-  private func stopCapture() {
-    if #available(macOS 12.3, *), let s = streamer as? ScreenStreamer { s.stop() }
-    streamer = nil
+  private func stopCapture(key: String) {
+    if #available(macOS 12.3, *), let s = streamers[key] as? ScreenStreamer { s.stop() }
+    streamers[key] = nil
   }
 
   private func injectButton(_ b: Int, down: Bool) {
@@ -772,14 +896,19 @@ final class InputController {
 /// Captures one display with ScreenCaptureKit and hands out JPEGs.
 @available(macOS 12.3, *)
 final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
-  init(displayID: CGDirectDisplayID, maxWidth: Int, fps: Int, onFrame: @escaping (Data, CGRect) -> Void) {
+  init(
+    displayID: CGDirectDisplayID, windowID: CGWindowID = 0, maxWidth: Int, fps: Int,
+    onFrame: @escaping (Data, CGRect) -> Void
+  ) {
     self.displayID = displayID
+    self.windowID = windowID
     self.maxWidth = maxWidth
     self.fps = max(1, fps)
     self.onFrame = onFrame
   }
 
   private let displayID: CGDirectDisplayID
+  private let windowID: CGWindowID  // nonzero: capture just this window
   private let maxWidth: Int
   private let fps: Int
   private let onFrame: (Data, CGRect) -> Void
@@ -792,6 +921,24 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) {
       [weak self] content, error in
       guard let self = self else { return }
+      if self.windowID != 0 {
+        guard let win = content?.windows.first(where: { $0.windowID == self.windowID }) else {
+          DispatchQueue.main.async { done("Fönstret finns inte längre") }
+          return
+        }
+        self.bounds = win.frame
+        let scale = NSScreen.screens.map { $0.backingScaleFactor }.max() ?? 2
+        let k = min(Double(scale), Double(self.maxWidth) / Double(max(win.frame.width, 1)))
+        let cfg = SCStreamConfiguration()
+        cfg.width = max(2, Int(Double(win.frame.width) * k) & ~1)
+        cfg.height = max(2, Int(Double(win.frame.height) * k) & ~1)
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(self.fps))
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA
+        cfg.showsCursor = false
+        cfg.queueDepth = 3
+        self.begin(SCContentFilter(desktopIndependentWindow: win), cfg, done)
+        return
+      }
       guard
         let content = content,
         let display = content.displays.first(where: { $0.displayID == self.displayID })
@@ -818,9 +965,13 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
       cfg.pixelFormat = kCVPixelFormatType_32BGRA
       cfg.showsCursor = true
       cfg.queueDepth = 3
-      let s = SCStream(
-        filter: SCContentFilter(display: display, excludingWindows: []),
-        configuration: cfg, delegate: self)
+      self.begin(SCContentFilter(display: display, excludingWindows: []), cfg, done)
+    }
+  }
+
+  private func begin(_ filter: SCContentFilter, _ cfg: SCStreamConfiguration, _ done: @escaping (String?) -> Void) {
+    do {
+      let s = SCStream(filter: filter, configuration: cfg, delegate: self)
       do {
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.queue)
       } catch {
@@ -865,5 +1016,117 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
 
   func stream(_ stream: SCStream, didStopWithError error: Error) {
     self.stream = nil
+  }
+}
+
+/// Another computer's window shown here as a window of its own. The
+/// picture comes from there; mouse, wheel and keys go back there.
+final class ProxyWindow: NSWindow {
+  init(frame: NSRect, key: String, emit: @escaping ([String: Any]) -> Void) {
+    let view = ProxyView(key: key, emit: emit)
+    super.init(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+    isReleasedWhenClosed = false
+    hasShadow = true
+    acceptsMouseMovedEvents = true
+    backgroundColor = .black
+    collectionBehavior = [.managed, .participatesInCycle]
+    contentView = view
+  }
+
+  override var canBecomeKey: Bool { true }
+  override var canBecomeMain: Bool { true }
+
+  func show(jpeg: Data) {
+    guard let img = NSImage(data: jpeg) else { return }
+    (contentView as? ProxyView)?.layer?.contents = img
+  }
+}
+
+final class ProxyView: NSView {
+  init(key: String, emit: @escaping ([String: Any]) -> Void) {
+    self.key = key
+    self.emit = emit
+    super.init(frame: .zero)
+    wantsLayer = true
+    layer?.contentsGravity = .resize
+    layer?.backgroundColor = NSColor.black.cgColor
+  }
+
+  required init?(coder: NSCoder) { nil }
+
+  private let key: String
+  private let emit: ([String: Any]) -> Void
+  private var tracking: NSTrackingArea?
+
+  override var acceptsFirstResponder: Bool { true }
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+  override func updateTrackingAreas() {
+    super.updateTrackingAreas()
+    if let t = tracking { removeTrackingArea(t) }
+    let t = NSTrackingArea(
+      rect: bounds, options: [.mouseMoved, .activeAlways, .inVisibleRect], owner: self)
+    addTrackingArea(t)
+    tracking = t
+  }
+
+  private func pointer(_ e: NSEvent) {
+    let p = convert(e.locationInWindow, from: nil)
+    guard bounds.width > 0, bounds.height > 0 else { return }
+    emit([
+      "t": "wev", "key": key, "k": "ptr",
+      "fx": min(max(p.x / bounds.width, 0), 1),
+      "fy": min(max(1 - p.y / bounds.height, 0), 1),
+    ])
+  }
+
+  private func button(_ e: NSEvent, _ b: Int, _ down: Bool) {
+    pointer(e)
+    emit(["t": "wev", "key": key, "k": "btn", "b": b, "d": down])
+  }
+
+  override func mouseMoved(with e: NSEvent) { pointer(e) }
+  override func mouseDragged(with e: NSEvent) { pointer(e) }
+  override func rightMouseDragged(with e: NSEvent) { pointer(e) }
+  override func otherMouseDragged(with e: NSEvent) { pointer(e) }
+  override func mouseDown(with e: NSEvent) {
+    window?.makeKeyAndOrderFront(nil)
+    window?.makeFirstResponder(self)
+    button(e, 0, true)
+  }
+  override func mouseUp(with e: NSEvent) { button(e, 0, false) }
+  override func rightMouseDown(with e: NSEvent) { button(e, 1, true) }
+  override func rightMouseUp(with e: NSEvent) { button(e, 1, false) }
+  override func otherMouseDown(with e: NSEvent) { button(e, e.buttonNumber, true) }
+  override func otherMouseUp(with e: NSEvent) { button(e, e.buttonNumber, false) }
+
+  override func scrollWheel(with e: NSEvent) {
+    pointer(e)
+    emit(["t": "wev", "key": key, "k": "wheel", "dx": e.scrollingDeltaX, "dy": e.scrollingDeltaY])
+  }
+
+  override func keyDown(with e: NSEvent) {
+    emit(["t": "wev", "key": key, "k": "key", "code": Int(e.keyCode), "d": true])
+  }
+  override func keyUp(with e: NSEvent) {
+    emit(["t": "wev", "key": key, "k": "key", "code": Int(e.keyCode), "d": false])
+  }
+  override func flagsChanged(with e: NSEvent) {
+    let bit: NSEvent.ModifierFlags
+    switch e.keyCode {
+    case 56, 60: bit = .shift
+    case 59, 62: bit = .control
+    case 58, 61: bit = .option
+    case 55, 54: bit = .command
+    case 57: bit = .capsLock
+    default: return
+    }
+    emit(["t": "wev", "key": key, "k": "key", "code": Int(e.keyCode), "d": e.modifierFlags.contains(bit)])
+  }
+  // ⌘-shortcuts would otherwise be eaten by our own menu.
+  override func performKeyEquivalent(with e: NSEvent) -> Bool {
+    guard window?.isKeyWindow == true, window?.firstResponder === self else { return false }
+    keyDown(with: e)
+    return true
   }
 }

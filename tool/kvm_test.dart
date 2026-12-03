@@ -81,26 +81,57 @@ class FakeBackend implements InputBackend {
   Future<String?> startCapture({
     int maxWidth = 1600,
     int fps = 20,
-    bool ext = false,
+    String? ext,
   }) async {
-    calls.add(ext ? 'startCapture ext $maxWidth' : 'startCapture');
+    calls.add(ext != null ? 'startCapture $ext $maxWidth' : 'startCapture');
     return null;
   }
 
   @override
-  Future<String?> extendStart(int w, int h, double dpr, String name) async {
-    calls.add('extendStart ${w}x$h $dpr');
+  Future<String?> extendStart(
+    String id,
+    int w,
+    int h,
+    double dpr,
+    String name,
+  ) async {
+    calls.add('extendStart $id ${w}x$h $dpr');
     return null;
   }
 
   @override
-  Future<void> extendStop() async => calls.add('extendStop');
+  Future<void> extendStop(String id) async => calls.add('extendStop $id');
 
   @override
-  Future<void> stopCapture() async => calls.add('stopCapture');
+  Future<void> stopCapture({String? ext}) async =>
+      calls.add(ext != null ? 'stopCapture $ext' : 'stopCapture');
   @override
-  Future<void> pointTo(double x, double y) async =>
-      calls.add('pointTo ${x.round()},${y.round()}');
+  Future<void> pointTo(double x, double y, {bool anywhere = false}) async =>
+      calls.add('pointTo ${x.round()},${y.round()}${anywhere ? ' any' : ''}');
+
+  /// Windows lying on the stand-in display (set by the test).
+  List<Map<String, dynamic>> windows = [];
+  @override
+  Future<List<Map<String, dynamic>>> standInWindows() async => windows;
+  @override
+  Future<String?> startWindowCapture(int id, {int maxWidth = 2560}) async {
+    calls.add('startWindowCapture $id');
+    return null;
+  }
+
+  @override
+  Future<void> stopWindowCapture(int id) async =>
+      calls.add('stopWindowCapture $id');
+  @override
+  Future<void> proxyShow(String key, List<double> rect, String title) async =>
+      calls.add(
+        'proxyShow $key ${rect.map((v) => v.round()).join(',')} $title',
+      );
+  @override
+  Future<void> proxyFrame(String key, Uint8List jpeg) async =>
+      calls.add('proxyFrame $key ${jpeg.length}');
+  @override
+  Future<void> proxyClose(String key) async => calls.add('proxyClose $key');
   @override
   Future<void> move(double dx, double dy) async => calls.add('move $dx $dy');
   @override
@@ -397,25 +428,98 @@ Future<void> main() async {
     () => ma.calls.contains('stopCapture'),
     'skärmfångsten stoppas när ingen tittar',
   );
-  // 9c. Extended screen: the PC becomes an extra display of the Mac.
+  // 9c. Extended screen: the Mac asks the PC to be its extra display.
   ma.calls.clear();
+  final asked = b.extendRequests.first;
+  await a.askExtend('bbb');
+  check(
+    await asked.timeout(const Duration(seconds: 3)) == 'aaa',
+    'PC:n får frågan att bli Macens skärm',
+  );
   await b.watch('aaa', true, extend: {'w': 2340, 'h': 1080, 'dpr': 2.5});
   await until(
-    () => ma.calls.contains('startCapture ext 2340'),
+    () => ma.calls.contains('startCapture bbb 2340'),
     'Macen skapar en skärm i rätt storlek och fångar bara den',
   );
   check(
-    ma.calls.indexOf('extendStart 2340x1080 2.5') <
-        ma.calls.indexOf('startCapture ext 2340'),
+    ma.calls.indexOf('extendStart bbb 2340x1080 2.5') <
+        ma.calls.indexOf('startCapture bbb 2340'),
     'skärmen skapas innan den fångas',
   );
-  check(a.extendedBy == 'bbb', 'Macen vet vem som är utökad skärm');
-  await b.watch('aaa', false);
+  check(a.extendedBy.contains('bbb'), 'Macen vet vem som är utökad skärm');
+  b.peer('aaa').frame = null;
+  ma.fire({
+    't': 'frame',
+    'id': 'desk',
+    'data': Uint8List.fromList([0xFF, 0xD8, 7]),
+    'rect': [0.0, 0.0, 1440.0, 900.0],
+  });
+  ma.fire({
+    't': 'frame',
+    'id': 'bbb',
+    'data': Uint8List.fromList([0xFF, 0xD8, 1, 1]),
+    'rect': [1440.0, 0.0, 1170.0, 540.0],
+  });
   await until(
-    () => ma.calls.contains('extendStop'),
-    'den extra skärmen tas bort när PC:n slutar',
+    () => b.peer('aaa').frame?.rect[0] == 1440,
+    'PC:n får bilden av sin egen extra skärm',
   );
-  check(a.extendedBy == null, 'ingen utökad skärm kvar');
+  check(
+    b.peer('aaa').frame?.jpeg.length == 4,
+    'och inte bilden av Macens vanliga skärm',
+  );
+  await a.endExtend('bbb');
+  await until(
+    () => ma.calls.contains('extendStop bbb'),
+    'Macen kan sluta använda PC:n som skärm',
+  );
+  await until(() => b.peer('aaa').viewEnded, 'PC:n får veta att det är slut');
+  check(a.extendedBy.isEmpty, 'ingen utökad skärm kvar');
+  b.watch('aaa', false);
+
+  // 9d. A window dragged onto the PC's stand-in display shows on the PC,
+  // keeps running on the Mac, and is used from the PC.
+  ma.calls.clear();
+  mb.calls.clear();
+  final pr = a.pairs['bbb']!.rect!;
+  a.virtualScreens = [pr];
+  ma.windows = [
+    {
+      'id': 42,
+      'rect': [pr[0] + 10, pr[1] + 1037, 400.0, 300.0], // on its 1st screen
+      'title': 'Anteckningar',
+    },
+  ];
+  await until(
+    () => mb.calls.any((c) => c.startsWith('proxyShow aaa|42')),
+    'fönstret dyker upp som eget fönster på PC:n',
+  );
+  check(ma.calls.contains('startWindowCapture 42'), 'Macen fångar fönstret');
+  ma.fire({
+    't': 'frame',
+    'id': 'w42',
+    'data': Uint8List.fromList([0xFF, 0xD8, 4, 2]),
+    'rect': [0.0, 0.0, 400.0, 300.0],
+  });
+  await until(
+    () => mb.calls.contains('proxyFrame aaa|42 4'),
+    'bilden av fönstret kommer fram',
+  );
+  mb.fire({'t': 'wev', 'key': 'aaa|42', 'k': 'ptr', 'fx': 0.5, 'fy': 0.5});
+  mb.fire({'t': 'wev', 'key': 'aaa|42', 'k': 'btn', 'b': 0, 'd': true});
+  final px = (pr[0] + 10 + 200).round(), py = (pr[1] + 1037 + 150).round();
+  await until(
+    () => ma.calls.contains('pointTo $px,$py any'),
+    'klick i fönstret på PC:n hamnar i fönstret på Macen',
+  );
+  await until(() => ma.calls.contains('button 0 true'), 'och klickar där');
+  ma.windows = [];
+  await until(
+    () => mb.calls.contains('proxyClose aaa|42'),
+    'fönstret försvinner från PC:n när det dras tillbaka',
+  );
+  check(ma.calls.contains('stopWindowCapture 42'), 'fångsten stoppas');
+  a.virtualScreens = [];
 
   ma.calls.clear();
   await a.viewPointer('bbb', 5, 5); // not watching: nothing may happen

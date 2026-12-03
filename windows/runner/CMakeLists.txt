@@ -11,6 +11,7 @@ add_executable(${BINARY_NAME} WIN32
   "input_controller.cpp"
   "vdd_installer.cpp"
   "screen_capture.cpp"
+  "proxy_window.cpp"
   "main.cpp"
   "utils.cpp"
   "win32_window.cpp"

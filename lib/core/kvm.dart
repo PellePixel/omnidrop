@@ -326,32 +326,26 @@ class FrameFlow {
   int _askedAt = 0;
 
   /// Whether to send this picture now; [askKey] is called when the viewer
-  /// missed a part and needs a whole picture.
+  /// needs a whole picture and there is room to send one.
   bool take(bool whole, void Function() askKey) {
     final now = DateTime.now().millisecondsSinceEpoch;
-    void ask() {
-      // Asked before but nothing came (the request got lost): ask again.
-      if (_asked && now - _askedAt < 500) return;
-      _asked = true;
-      _askedAt = now;
-      askKey();
-    }
-
     if (inFlight >= maxInFlight) {
-      // Can't send it: if it was needed (whole, or a part of the picture
-      // the viewer has), the viewer now needs a whole one.
-      if (!whole || needKey) {
-        needKey = true;
-        _asked = false;
-        ask();
-      }
+      // No room: if the viewer needed this one, it will need a whole one,
+      // but asking now would only add a big picture to the queue (and
+      // make it worse). Asked for once there is room again.
+      if (!whole || needKey) needKey = true;
       return false;
     }
     if (whole) {
       needKey = false;
       _asked = false;
     } else if (needKey) {
-      ask();
+      // One request at a time; again only if nothing came of it.
+      if (!_asked || now - _askedAt > 2000) {
+        _asked = true;
+        _askedAt = now;
+        askKey();
+      }
       return false;
     }
     inFlight++;

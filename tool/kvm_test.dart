@@ -506,9 +506,12 @@ Future<void> main() async {
     check(flow.take(false, () => keyAsks++), 'del ${i + 1} skickas');
   }
   check(!flow.take(false, () => keyAsks++), 'för många på väg: väntar');
-  check(keyAsks == 1, 'och ber om en hel bild');
+  check(keyAsks == 0, 'men ber inte om en stor bild mitt i trängseln');
   flow.ack();
   check(!flow.take(false, () => keyAsks++), 'delar hoppas över tills dess');
+  check(keyAsks == 1, 'när det finns plats: ber om en hel bild');
+  check(!flow.take(false, () => keyAsks++), 'en begäran i taget');
+  check(keyAsks == 1, '(inte en till)');
   check(flow.take(true, () => keyAsks++), 'den hela bilden går iväg');
   await b.watch('aaa', false);
   await until(() => ma.calls.contains('stopCapture'), 'delning stoppad');

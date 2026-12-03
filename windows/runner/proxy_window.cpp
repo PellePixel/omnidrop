@@ -111,7 +111,13 @@ void ProxyWindows::Frame(const std::string& key,
       p->h = static_cast<int>(h);
     } else {
       // Only a part changed: paint it onto the picture we have.
-      if (p->w != pw || p->h != ph || p->bgra.empty()) break;
+      if (p->w != pw || p->h != ph || p->bgra.empty()) {
+        // A part without the picture it belongs to: ask for a whole one.
+        emit_(EncodableMap{{EncodableValue("t"), EncodableValue("wev")},
+                           {EncodableValue("key"), EncodableValue(p->key)},
+                           {EncodableValue("k"), EncodableValue("whole")}});
+        break;
+      }
       std::vector<uint8_t> part(static_cast<size_t>(w) * h * 4);
       if (FAILED(conv->CopyPixels(nullptr, w * 4,
                                   static_cast<UINT>(part.size()),

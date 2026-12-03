@@ -573,13 +573,25 @@ Future<void> main() async {
   );
   mb.fire({'t': 'wev', 'key': 'aaa|42', 'k': 'ptr', 'fx': 0.5, 'fy': 0.5});
   mb.fire({'t': 'wev', 'key': 'aaa|42', 'k': 'btn', 'b': 0, 'd': true});
-  final px = (pr[0] + 10 + 200).round(), py = (pr[1] + 1037 + 150).round();
+  final px = (pr[0] + 10 + 0.5 * 399).round(),
+      py = (pr[1] + 1037 + 0.5 * 299).round();
   await until(
     () => ma.calls.contains('pointTo $px,$py any'),
     'klick i fönstret på PC:n hamnar i fönstret på Macen',
   );
   await until(() => ma.calls.contains('button 0 true'), 'och klickar där');
+  mb.fire({'t': 'wev', 'key': 'aaa|42', 'k': 'ptr', 'fx': 5.0, 'fy': -3.0});
+  final ex = (pr[0] + 10 + 399).round(), ey = (pr[1] + 1037).round();
+  await until(
+    () => ma.calls.contains('pointTo $ex,$ey any'),
+    'fönstret kan inte styra något utanför sig självt',
+  );
+  ma.calls.clear();
   ma.windows = [];
+  await until(
+    () => ma.calls.contains('button 0 false'),
+    'en knapp som hölls nere släpps när fönstret försvinner',
+  );
   await until(
     () => mb.calls.contains('proxyClose aaa|42'),
     'fönstret försvinner från PC:n när det dras tillbaka',

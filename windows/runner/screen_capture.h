@@ -15,7 +15,9 @@ class ScreenCapture {
  public:
   // [patch]: the changed part, in picture pixels, of a picture [pw]x[ph];
   // a whole picture (key frame) has patch == {0, 0, pw, ph}.
-  using FrameFn = std::function<void(std::vector<uint8_t> jpeg, RECT area,
+  // Returns false when the picture couldn't be taken (the receiver is
+  // behind): the next one is then sent whole.
+  using FrameFn = std::function<bool(std::vector<uint8_t> jpeg, RECT area,
                                      RECT patch, int pw, int ph)>;
 
   // [area] returns the desktop rectangle to capture (our real monitors).

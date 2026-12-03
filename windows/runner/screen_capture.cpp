@@ -101,6 +101,7 @@ void ScreenCapture::Run(int max_width, int fps) {
   HBITMAP dib = nullptr;
   void* bits = nullptr;
   int dib_w = 0, dib_h = 0;
+  HGDIOBJ original = nullptr;
   std::vector<uint8_t> previous;
   auto last_key = std::chrono::steady_clock::now();
   std::vector<uint8_t> jpeg;
@@ -108,13 +109,24 @@ void ScreenCapture::Run(int max_width, int fps) {
   while (running_ && factory) {
     const auto started = std::chrono::steady_clock::now();
     const RECT u = area_();
+    if (u.right - u.left < 2 || u.bottom - u.top < 2) {
+      std::this_thread::sleep_for(interval);  // nothing to capture (yet)
+      continue;
+    }
     const int uw = std::max<int>(u.right - u.left, 1);
     const int uh = std::max<int>(u.bottom - u.top, 1);
     const int w = std::min(uw, std::max(max_width, 320)) & ~1;
     const int h = std::max(static_cast<int>(static_cast<long long>(uh) * w / uw) & ~1, 2);
 
     if (w != dib_w || h != dib_h) {
-      if (dib) DeleteObject(dib);
+      // A bitmap selected into a DC can't be deleted: put the original back
+      // first, or every new size leaks one.
+      if (dib) {
+        SelectObject(mem, original);
+        DeleteObject(dib);
+        dib = nullptr;
+        bits = nullptr;
+      }
       BITMAPINFO bi{};
       bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
       bi.bmiHeader.biWidth = w;
@@ -123,9 +135,12 @@ void ScreenCapture::Run(int max_width, int fps) {
       bi.bmiHeader.biBitCount = 32;
       bi.bmiHeader.biCompression = BI_RGB;
       dib = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-      SelectObject(mem, dib);
-      dib_w = w;
-      dib_h = h;
+      if (dib) {
+        HGDIOBJ was = SelectObject(mem, dib);
+        if (!original) original = was;
+        dib_w = w;
+        dib_h = h;
+      }
       previous.clear();
     }
 
@@ -206,7 +221,7 @@ void ScreenCapture::Run(int max_width, int fps) {
         if (EncodeJpeg(factory, px + y0 * row + x0 * 4,
                        static_cast<UINT>(x1 - x0), static_cast<UINT>(y1 - y0),
                        static_cast<UINT>(row), quality_, &jpeg)) {
-          on_frame_(jpeg, u, RECT{x0, y0, x1, y1}, w, h);
+          if (!on_frame_(jpeg, u, RECT{x0, y0, x1, y1}, w, h)) key_ = true;
         }
       }
     }
@@ -215,7 +230,10 @@ void ScreenCapture::Run(int max_width, int fps) {
     if (spent < interval) std::this_thread::sleep_for(interval - spent);
   }
 
-  if (dib) DeleteObject(dib);
+  if (dib) {
+    SelectObject(mem, original);
+    DeleteObject(dib);
+  }
   DeleteDC(mem);
   ReleaseDC(nullptr, screen);
   SafeRelease(factory);

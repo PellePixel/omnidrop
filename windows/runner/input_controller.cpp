@@ -130,6 +130,7 @@ InputController::InputController(flutter::BinaryMessenger* messenger,
   // In case a previous run crashed while the cursor was hidden.
   RestoreSystemCursors();
   EnsureRealScreen();
+  RefreshVirtualCache();
   channel_ = std::make_unique<flutter::MethodChannel<EncodableValue>>(
       messenger, "omnidrop/input",
       &flutter::StandardMethodCodec::GetInstance());
@@ -365,7 +366,7 @@ void InputController::HandleCall(
     auto cap = std::make_unique<ScreenCapture>(
         [this, key](std::vector<uint8_t> jpeg, RECT r, RECT pr, int pw,
                     int ph) {
-          Emit(EncodableMap{
+          return EmitFrame(key, EncodableMap{
               {EncodableValue("t"), EncodableValue("frame")},
               {EncodableValue("id"), EncodableValue(key)},
               {EncodableValue("px"),
@@ -455,7 +456,7 @@ void InputController::HandleCall(
     auto cap = std::make_unique<ScreenCapture>(
         [this, key](std::vector<uint8_t> jpeg, RECT r, RECT pr, int pw,
                     int ph) {
-          Emit(EncodableMap{
+          return EmitFrame(key, EncodableMap{
               {EncodableValue("t"), EncodableValue("frame")},
               {EncodableValue("id"), EncodableValue(key)},
               {EncodableValue("px"),
@@ -641,6 +642,42 @@ void InputController::Emit(EncodableMap event) {
   if (wake) PostMessageW(window_, kEmitMessage, 0, 0);
 }
 
+bool InputController::EmitFrame(const std::string& id, EncodableMap event) {
+  bool wake;
+  {
+    std::lock_guard<std::mutex> lock(queue_mu_);
+    int pending = 0;
+    for (const auto& e : queue_) {
+      auto it = e.find(EncodableValue("id"));
+      if (it != e.end()) {
+        if (auto s = std::get_if<std::string>(&it->second)) {
+          if (*s == id) pending++;
+        }
+      }
+    }
+    if (pending >= 2) return false;
+    wake = queue_.empty();
+    queue_.push_back(std::move(event));
+  }
+  if (wake) PostMessageW(window_, kEmitMessage, 0, 0);
+  return true;
+}
+
+bool InputController::CachedVirtualRect(RECT* out) const {
+  std::lock_guard<std::mutex> lock(vr_mu_);
+  if (!vr_valid_) return false;
+  *out = vr_cache_;
+  return true;
+}
+
+void InputController::RefreshVirtualCache() {
+  RECT r;
+  const bool ok = VirtualRect(&r);
+  std::lock_guard<std::mutex> lock(vr_mu_);
+  vr_valid_ = ok;
+  if (ok) vr_cache_ = r;
+}
+
 void InputController::DrainEvents() {
   std::deque<EncodableMap> events;
   {
@@ -676,8 +713,8 @@ void InputController::OnRawInput(LPARAM lparam) {
   if (EdgePush(p, dx, dy, &q)) {
     RECT vr;
     // Dragging onto the stand-in monitor: the mouse hook lets it through.
-    if (lbutton_ && VirtualRect(&vr) && PtInRect(&vr, q)) return;
-    EnterRemote(p);
+    if (lbutton_ && CachedVirtualRect(&vr) && PtInRect(&vr, q)) return;
+    if (!EnterRemote(p)) return;
     Emit(EncodableMap{{EncodableValue("t"), EncodableValue("edge")},
                       {EncodableValue("x"), EncodableValue(double(q.x))},
                       {EncodableValue("y"), EncodableValue(double(q.y))},
@@ -686,7 +723,21 @@ void InputController::OnRawInput(LPARAM lparam) {
 }
 
 void InputController::OnDisplayChange() {
-  EnsureRealScreen();
+  // Our own display changes broadcast WM_DISPLAYCHANGE straight back into
+  // here: never nest, and give up after a few tries a minute.
+  if (!ensuring_.exchange(true)) {
+    const ULONGLONG now = GetTickCount64();
+    ensure_times_.erase(
+        std::remove_if(ensure_times_.begin(), ensure_times_.end(),
+                       [now](ULONGLONG t) { return now - t > 60000; }),
+        ensure_times_.end());
+    if (ensure_times_.size() < 3) {
+      ensure_times_.push_back(now);
+      EnsureRealScreen();
+    }
+    ensuring_ = false;
+  }
+  RefreshVirtualCache();
   Emit(EncodableMap{{EncodableValue("t"), EncodableValue("screens")}});
 }
 
@@ -745,10 +796,9 @@ LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,
       RECT vr;
       // Dropped a dragged window on the other computer: follow it there.
       if (g_instance->dragged_over_.exchange(false) && g_instance->armed_ &&
-          g_instance->VirtualRect(&vr) && PtInRect(&vr, m->pt)) {
+          g_instance->CachedVirtualRect(&vr) && PtInRect(&vr, m->pt)) {
         POINT cur = m->pt;
-        g_instance->EnterRemote(cur);
-        g_instance->Emit(
+        if (g_instance->EnterRemote(cur)) g_instance->Emit(
             EncodableMap{{EncodableValue("t"), EncodableValue("edge")},
                          {EncodableValue("x"), EncodableValue(double(m->pt.x))},
                          {EncodableValue("y"), EncodableValue(double(m->pt.y))},
@@ -761,19 +811,18 @@ LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,
     const auto* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lparam);
     RECT vr;
     if (!(m->flags & LLMHF_INJECTED) && g_instance->lbutton_ &&
-        g_instance->armed_ && g_instance->VirtualRect(&vr) &&
+        g_instance->armed_ && g_instance->CachedVirtualRect(&vr) &&
         PtInRect(&vr, m->pt)) {
       // Dragging (a window) onto the stand-in monitor: let it go there.
       g_instance->dragged_over_ = true;
       return CallNextHookEx(nullptr, code, wparam, lparam);
     }
-    if (!(m->flags & LLMHF_INJECTED) && g_instance->VirtualRect(&vr) &&
+    if (!(m->flags & LLMHF_INJECTED) && g_instance->CachedVirtualRect(&vr) &&
         PtInRect(&vr, m->pt)) {
       if (g_instance->armed_) {
         POINT cur;
         GetCursorPos(&cur);
-        g_instance->EnterRemote(cur);
-        g_instance->Emit(
+        if (g_instance->EnterRemote(cur)) g_instance->Emit(
             EncodableMap{{EncodableValue("t"), EncodableValue("edge")},
                          {EncodableValue("x"), EncodableValue(double(m->pt.x))},
                          {EncodableValue("y"), EncodableValue(double(m->pt.y))},
@@ -917,7 +966,9 @@ bool InputController::CheckEscapeHatch() {
   return true;
 }
 
-void InputController::EnterRemote(POINT left_at) {
+bool InputController::EnterRemote(POINT left_at) {
+  std::lock_guard<std::mutex> once(remote_mu_);
+  if (remote_) return false;  // both the hook and raw input saw the crossing
   // What is physically held right now was pressed on this computer, so its
   // release must reach this computer too.
   std::set<DWORD> keys;
@@ -952,9 +1003,11 @@ void InputController::EnterRemote(POINT left_at) {
   remote_ = true;
   SetCursorPos(park.x, park.y);
   if (!cursor_hidden_.exchange(true)) HideSystemCursors();
+  return true;
 }
 
 void InputController::StopRemote(POINT at) {
+  std::lock_guard<std::mutex> once(remote_mu_);
   remote_ = false;
   if (cursor_hidden_.exchange(false)) RestoreSystemCursors();
   POINT p = Inside(at);

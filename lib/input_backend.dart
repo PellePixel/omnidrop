@@ -236,6 +236,8 @@ class ChannelInputBackend implements InputBackend {
   Future<void> pointTo(double x, double y, {bool anywhere = false}) =>
       _ch.invokeMethod('pointTo', {'x': x, 'y': y, 'any': anywhere});
 
+  DateTime _scanErrorAt = DateTime.fromMillisecondsSinceEpoch(0);
+
   /// Seconds since the last mouse or keyboard input on this computer.
   Future<double> idleSeconds() async {
     try {
@@ -251,7 +253,12 @@ class ChannelInputBackend implements InputBackend {
       final r = await _ch.invokeListMethod<Object?>('standInWindows') ?? [];
       return [for (final m in r) Map<String, dynamic>.from(m! as Map)];
     } on Object catch (e, st) {
-      Health.instance.error('standInWindows: $e', st);
+      // Asked four times a second: report a failure at most once a minute.
+      final now = DateTime.now();
+      if (now.difference(_scanErrorAt).inSeconds >= 60) {
+        _scanErrorAt = now;
+        Health.instance.error('standInWindows: $e', st);
+      }
       return [];
     }
   }

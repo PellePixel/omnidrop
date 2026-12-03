@@ -157,18 +157,26 @@ final class InputController {
       case "placeVirtual":
         let origins = a["origins"] as? [[Double]] ?? []
         if !self.virtualIDs.isEmpty {
-          let real = self.displays()
-          var cfg: CGDisplayConfigRef?
-          CGBeginDisplayConfiguration(&cfg)
+          let real = self.localDisplays()
+          var moves: [(CGDirectDisplayID, CGRect)] = []
           for (id, o) in zip(self.virtualIDs, origins) where o.count == 2 {
+            guard o[0].isFinite, o[1].isFinite, abs(o[0]) < 1e6, abs(o[1]) < 1e6 else { continue }
             let b = CGDisplayBounds(id)
             let want = CGRect(x: o[0].rounded(), y: o[1].rounded(), width: b.width, height: b.height)
             // Never on top of a real screen (that could make it the main one).
             if real.contains(where: { $0.insetBy(dx: 1, dy: 1).intersects(want) }) { continue }
-            CGConfigureDisplayOrigin(cfg, id, Int32(want.minX), Int32(want.minY))
+            if want.origin != b.origin { moves.append((id, want)) }
           }
-          CGCompleteDisplayConfiguration(cfg, .permanently)
-          self.ensureRealMain()
+          // Nothing to move: don't reconfigure (that alone notifies Dart,
+          // which would answer with another placement).
+          var cfg: CGDisplayConfigRef?
+          if !moves.isEmpty, CGBeginDisplayConfiguration(&cfg) == .success {
+            for (id, want) in moves {
+              CGConfigureDisplayOrigin(cfg, id, Int32(want.minX), Int32(want.minY))
+            }
+            CGCompleteDisplayConfiguration(cfg, .permanently)
+            self.ensureRealMain()
+          }
         }
         result(nil)
       case "debug":
@@ -363,12 +371,20 @@ final class InputController {
           let at = event.location
           DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
             guard let self = self, !self.remote else { return }
+            // Only follow a window that was really dropped there (not a
+            // text selection or slider drag): else come back to our screens.
+            if self.standInWindows().isEmpty {
+              CGWarpMouseCursorPosition(self.inside(at))
+              CGAssociateMouseAndMouseCursorPosition(1)
+              return
+            }
             self.enterRemote()
             self.emit(["t": "edge", "x": at.x, "y": at.y, "src": "local"])
           }
         }
         return Unmanaged.passUnretained(event)
       }
+      if type == .leftMouseDown { draggedOver = false }
       if isMove, onStandIn {
         let at = event.location
         if !peerRects.isEmpty {
@@ -472,6 +488,7 @@ final class InputController {
         && CGEventSource.keyState(.hidSystemState, key: CGKeyCode($0))
     })
     remote = true
+    draggedOver = false
     pendingDX = 0
     pendingDY = 0
     CGAssociateMouseAndMouseCursorPosition(0)
@@ -483,6 +500,7 @@ final class InputController {
 
   private func stopRemote(at p: CGPoint) {
     remote = false
+    draggedOver = false
     flushMove()
     CGWarpMouseCursorPosition(inside(p))
     CGAssociateMouseAndMouseCursorPosition(1)
@@ -540,7 +558,10 @@ final class InputController {
       emit(["t": "screens"])
       return true
     }
-    for (i, s) in sizes.enumerated() where s.count == 2 && s[0] > 0 && s[1] > 0 {
+    for (i, s) in sizes.enumerated()
+    where s.count == 2 && s[0].isFinite && s[1].isFinite && s[0] >= 64 && s[1] >= 64
+      && s[0] <= 16384 && s[1] <= 16384
+    {
       let w = Int(s[0]), h = Int(s[1])
       let desc = CGVirtualDisplayDescriptor()
       desc.queue = DispatchQueue.main
@@ -568,7 +589,9 @@ final class InputController {
   /// screen ([w]×[h] pixels). Sharp (HiDPI) on phones and retina screens.
   private func extendStart(id: String, w: Int, h: Int, dpr: Double, name: String) -> String? {
     extendStop(id: id)
-    guard w >= 200, h >= 200 else { return "Ogiltig skärmstorlek" }
+    guard w >= 200, h >= 200, w <= 16384, h <= 16384, dpr.isFinite else {
+      return "Ogiltig skärmstorlek"
+    }
     let hiDPI = dpr >= 1.5
     let pw = w & ~1, ph = h & ~1
     let lw = hiDPI ? (pw / 2) & ~1 : pw, lh = hiDPI ? (ph / 2) & ~1 : ph
@@ -600,7 +623,14 @@ final class InputController {
         ?? modes.first { $0.width == lw && $0.height == lh }
       if let m = best { CGDisplaySetDisplayMode(extID, m, nil) }
     }
-    placeBelow(extID)
+    // A display that was just created can't be moved right away.
+    for delay in [0.0, 0.5, 1.5] {
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+        guard let self = self, self.extDisplays[id]?.displayID == extID else { return }
+        self.placeBelow(extID)
+        self.ensureRealMain()
+      }
+    }
     ensureRealMain()
     emit(["t": "screens"])
     return nil
@@ -617,10 +647,11 @@ final class InputController {
     let bottom = others.map { CGDisplayBounds($0).maxY }.max() ?? 0
     let main = CGDisplayBounds(CGMainDisplayID())
     let me = CGDisplayBounds(id)
+    let want = CGPoint(x: (main.midX - me.width / 2).rounded(), y: bottom)
+    if me.origin == want { return }
     var cfg: CGDisplayConfigRef?
     guard CGBeginDisplayConfiguration(&cfg) == .success else { return }
-    CGConfigureDisplayOrigin(
-      cfg, id, Int32(main.midX - me.width / 2), Int32(bottom))
+    CGConfigureDisplayOrigin(cfg, id, Int32(want.x), Int32(want.y))
     CGCompleteDisplayConfiguration(cfg, .forSession)
   }
 
@@ -634,8 +665,17 @@ final class InputController {
     displays().reduce(CGRect.null) { $0.union($1) }
   }
 
+  /// Where the cursor may be on this Mac: our screens plus extra screens
+  /// shown on phones (not the stand-ins for other computers).
+  private func localDisplays() -> [CGRect] {
+    var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+    var n: UInt32 = 0
+    CGGetActiveDisplayList(16, &ids, &n)
+    return ids.prefix(Int(n)).filter { !virtualIDs.contains($0) }.map { CGDisplayBounds($0) }
+  }
+
   private func onScreen(_ p: CGPoint) -> Bool {
-    displays().contains { $0.contains(p) }
+    localDisplays().contains { $0.contains(p) }
   }
 
   /// If the cursor at [p] is pushed off our screens into the other
@@ -655,7 +695,7 @@ final class InputController {
   private func inside(_ p: CGPoint, inset: CGFloat = 3) -> CGPoint {
     var best = p
     var bestD = CGFloat.greatestFiniteMagnitude
-    for d in displays() {
+    for d in localDisplays() {
       let i = d.insetBy(dx: min(inset, d.width / 2 - 1), dy: min(inset, d.height / 2 - 1))
       let c = CGPoint(x: min(max(p.x, i.minX), i.maxX), y: min(max(p.y, i.minY), i.maxY))
       let dd = hypot(c.x - p.x, c.y - p.y)
@@ -670,7 +710,7 @@ final class InputController {
   private func clampToScreens(_ p: CGPoint) -> CGPoint {
     var best = p
     var bestD = CGFloat.greatestFiniteMagnitude
-    for d in displays() {
+    for d in localDisplays() {
       let c = CGPoint(x: min(max(p.x, d.minX), d.maxX - 1), y: min(max(p.y, d.minY), d.maxY - 1))
       let dd = hypot(c.x - p.x, c.y - p.y)
       if dd < bestD {
@@ -795,6 +835,8 @@ final class InputController {
         "px": patch, "pw": pw, "ph": ph,
       ])
     }
+    s.onStopped = { [weak self] in self?.emit(["t": "captureStopped", "id": key]) }
+    s.onStopped = { [weak self] in self?.emit(["t": "captureStopped", "id": key]) }
     streamers[key] = s
     s.start { err in result(err) }
   }
@@ -888,7 +930,7 @@ final class InputController {
     switch b {
     case 0: (type, btn) = (down ? .leftMouseDown : .leftMouseUp, .left)
     case 1: (type, btn) = (down ? .rightMouseDown : .rightMouseUp, .right)
-    default: (type, btn) = (down ? .otherMouseDown : .otherMouseUp, CGMouseButton(rawValue: UInt32(b)) ?? .center)
+    default: (type, btn) = (down ? .otherMouseDown : .otherMouseUp, CGMouseButton(rawValue: UInt32(clamping: max(0, b))) ?? .center)
     }
     let e = mouseEvent(type: type, at: p, button: btn)
     e?.setIntegerValueField(.mouseEventClickState, value: count)
@@ -916,7 +958,8 @@ final class InputController {
   ]
 
   private func injectKey(_ code: Int, down: Bool) {
-    guard code >= 0, let e = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: down)
+    guard code >= 0, code <= 0xFFFF,
+      let e = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(code), keyDown: down)
     else { return }
     if let flag = Self.modifierFlag[code] {
       if down { modFlags.insert(flag) } else { modFlags.remove(flag) }
@@ -940,8 +983,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
   ) {
     self.displayID = displayID
     self.windowID = windowID
-    self.maxWidth = maxWidth
-    self.fps = max(1, fps)
+    self.maxWidth = max(64, maxWidth)
+    self.fps = min(max(1, fps), 60)
     self.onFrame = onFrame
   }
 
@@ -950,41 +993,56 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
   private let maxWidth: Int
   private let fps: Int
   private let onFrame: (Data, CGRect, [Int], Int, Int) -> Void
-  // Only the changed part of a picture is sent (see stream(_:didOutput…)).
-  private var previous = Data()
-  private var lastKey = Date.distantPast
-  private let lock = NSLock()
-  private var wantKey = true
-  private var quality = 0.6
-
-  /// The next picture is sent whole (a viewer missed a part).
-  func requestKeyFrame() {
-    lock.lock()
-    wantKey = true
-    lock.unlock()
-  }
-
-  /// JPEG quality, lowered on slow connections.
-  func setQuality(_ q: Double) {
-    lock.lock()
-    quality = min(max(q, 0.2), 0.9)
-    lock.unlock()
-  }
   private let queue = DispatchQueue(label: "omnidrop.capture")
   private let ctx = CIContext(options: [.useSoftwareRenderer: false])
-  private var stream: SCStream?
-  private var bounds = CGRect.zero
 
+  // Guarded by lock (touched from main, the capture queue and the
+  // ScreenCaptureKit callback queue).
+  private let lock = NSLock()
+  private var stream: SCStream?
+  private var stopped = false
+  private var wantKey = true
+  private var quality = 0.6
+  private var bounds = CGRect.zero
+  /// A picture is on its way to Dart: the next waits (no unbounded queue).
+  private var pending = false
+  /// The newest picture that arrived meanwhile, handled when it's done.
+  private var latest: CVPixelBuffer?
+
+  // Capture queue only. The last picture sent, to find what changed.
+  private var previous = Data()
+  private var lastKey = Date.distantPast
+
+  /// Called on main when the capture ended by itself (window closed…).
+  var onStopped: (() -> Void)?
+
+  private func locked<T>(_ f: () -> T) -> T {
+    lock.lock()
+    defer { lock.unlock() }
+    return f()
+  }
+
+  /// The next picture is sent whole (a viewer missed a part).
+  func requestKeyFrame() { locked { wantKey = true } }
+
+  /// JPEG quality, lowered on slow connections.
+  func setQuality(_ q: Double) { locked { quality = min(max(q, 0.2), 0.9) } }
+
+  /// [done] is always called exactly once, on main.
   func start(attempt: Int = 0, done: @escaping (String?) -> Void) {
+    let finish: (String?) -> Void = { err in DispatchQueue.main.async { done(err) } }
     SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) {
       [weak self] content, error in
-      guard let self = self else { return }
+      guard let self = self, !self.locked({ self.stopped }) else {
+        finish("Skärmfångsten stoppades")
+        return
+      }
       if self.windowID != 0 {
         guard let win = content?.windows.first(where: { $0.windowID == self.windowID }) else {
-          DispatchQueue.main.async { done("Fönstret finns inte längre") }
+          finish("Fönstret finns inte längre")
           return
         }
-        self.bounds = win.frame
+        self.locked { self.bounds = win.frame }
         // The window is drawn at the pixel density of the display it is
         // on (stand-in displays are 1x): capture at exactly that.
         var scale = 1.0
@@ -996,7 +1054,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         {
           scale = Double(mode.pixelWidth) / Double(mode.width)
         }
-        let k = min(Double(scale), Double(self.maxWidth) / Double(max(win.frame.width, 1)))
+        let k = min(scale, Double(self.maxWidth) / Double(max(win.frame.width, 1)))
         let cfg = SCStreamConfiguration()
         cfg.width = max(2, Int(Double(win.frame.width) * k) & ~1)
         cfg.height = max(2, Int(Double(win.frame.height) * k) & ~1)
@@ -1004,7 +1062,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.showsCursor = false
         cfg.queueDepth = 3
-        self.begin(SCContentFilter(desktopIndependentWindow: win), cfg, done)
+        self.begin(SCContentFilter(desktopIndependentWindow: win), cfg, finish)
         return
       }
       guard
@@ -1013,51 +1071,70 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
       else {
         // A display that was just created shows up after a moment.
         if attempt < 15 {
-          DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+          DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let self = self else {
+              done("Skärmfångsten stoppades")
+              return
+            }
             self.start(attempt: attempt + 1, done: done)
           }
         } else {
-          DispatchQueue.main.async { done("Hittade ingen skärm att dela (\(error?.localizedDescription ?? "?"))") }
+          finish("Hittade ingen skärm att dela (\(error?.localizedDescription ?? "?"))")
         }
         return
       }
-      self.bounds = CGDisplayBounds(display.displayID)
+      let b = CGDisplayBounds(display.displayID)
+      self.locked { self.bounds = b }
       // Up to the display's real pixels (sharp on retina), at most maxWidth.
-      let px = Double(CGDisplayCopyDisplayMode(display.displayID)?.pixelWidth ?? Int(self.bounds.width))
-      let k = min(px / Double(self.bounds.width), Double(self.maxWidth) / Double(self.bounds.width))
+      let px = Double(CGDisplayCopyDisplayMode(display.displayID)?.pixelWidth ?? Int(b.width))
+      let k = min(px / Double(max(b.width, 1)), Double(self.maxWidth) / Double(max(b.width, 1)))
       let cfg = SCStreamConfiguration()
       // Even sizes keep the JPEG encoder happy.
-      cfg.width = Int(Double(self.bounds.width) * k) & ~1
-      cfg.height = Int(Double(self.bounds.height) * k) & ~1
+      cfg.width = max(2, Int(Double(b.width) * k) & ~1)
+      cfg.height = max(2, Int(Double(b.height) * k) & ~1)
       cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(self.fps))
       cfg.pixelFormat = kCVPixelFormatType_32BGRA
       cfg.showsCursor = true
       cfg.queueDepth = 3
-      self.begin(SCContentFilter(display: display, excludingWindows: []), cfg, done)
+      self.begin(SCContentFilter(display: display, excludingWindows: []), cfg, finish)
     }
   }
 
-  private func begin(_ filter: SCContentFilter, _ cfg: SCStreamConfiguration, _ done: @escaping (String?) -> Void) {
+  private func begin(
+    _ filter: SCContentFilter, _ cfg: SCStreamConfiguration, _ finish: @escaping (String?) -> Void
+  ) {
+    let s = SCStream(filter: filter, configuration: cfg, delegate: self)
     do {
-      let s = SCStream(filter: filter, configuration: cfg, delegate: self)
-      do {
-        try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.queue)
-      } catch {
-        DispatchQueue.main.async { done("Kunde inte starta skärmfångst: \(error.localizedDescription)") }
-        return
-      }
-      self.stream = s
-      s.startCapture { err in
-        DispatchQueue.main.async {
-          done(err.map { "Kunde inte starta skärmfångst: \($0.localizedDescription)" })
-        }
-      }
+      try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+    } catch {
+      finish("Kunde inte starta skärmfångst: \(error.localizedDescription)")
+      return
+    }
+    // Stopped while we were getting here: don't start at all.
+    let go: Bool = locked {
+      if stopped { return false }
+      stream = s
+      return true
+    }
+    guard go else {
+      finish("Skärmfångsten stoppades")
+      return
+    }
+    s.startCapture { [weak self] err in
+      // Stopped while starting: stop it now.
+      if let self = self, self.locked({ self.stopped }) { s.stopCapture { _ in } }
+      finish(err.map { "Kunde inte starta skärmfångst: \($0.localizedDescription)" })
     }
   }
 
   func stop() {
-    stream?.stopCapture { _ in }
-    stream = nil
+    let s: SCStream? = locked {
+      stopped = true
+      latest = nil
+      defer { stream = nil }
+      return stream
+    }
+    s?.stopCapture { _ in }
   }
 
   func stream(
@@ -1072,43 +1149,63 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     {
       return
     }
-    lock.lock()
-    var key = wantKey || Date().timeIntervalSince(lastKey) > 10
-    wantKey = false
-    let q = quality
-    lock.unlock()
-    // Find what changed since the last picture, row by row.
+    // One picture on its way at a time; keep the newest for afterwards.
+    let busy: Bool = locked {
+      if stopped { return true }
+      if pending {
+        latest = pb
+        return true
+      }
+      pending = true
+      return false
+    }
+    if !busy { process(pb) }
+  }
+
+  /// Capture queue: finds what changed, encodes it and hands it to main.
+  private func process(_ pb: CVPixelBuffer) {
+    let (wanted, q) = locked { (wantKey, quality) }
+    var key = wanted || Date().timeIntervalSince(lastKey) > 10
     CVPixelBufferLockBaseAddress(pb, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
     let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
     let stride = CVPixelBufferGetBytesPerRow(pb)
+    let total = stride * h
+    guard w >= 2, h >= 2, total > 0, let base = CVPixelBufferGetBaseAddress(pb) else {
+      finishOne()
+      return
+    }
+    if previous.count != total {
+      previous = Data(count: total)  // one buffer, reused every picture
+      key = true
+    }
     var x0 = w, y0 = h, x1 = 0, y1 = 0
-    if let base = CVPixelBufferGetBaseAddress(pb) {
-      let total = stride * h
-      if previous.count != total { key = true }
-      if !key {
-        previous.withUnsafeBytes { (old: UnsafeRawBufferPointer) in
-          let o = old.baseAddress!
-          for y in 0..<h {
-            let a = base + y * stride, b = o + y * stride
-            if memcmp(a, b, w * 4) == 0 { continue }
-            if y < y0 { y0 = y }
-            y1 = y + 1
-            let pa = a.assumingMemoryBound(to: UInt32.self)
-            let pbm = b.assumingMemoryBound(to: UInt32.self)
-            var l = 0
-            while l < x0 && pa[l] == pbm[l] { l += 1 }
-            var r = w
-            while r > x1 && pa[r - 1] == pbm[r - 1] { r -= 1 }
-            x0 = min(x0, l)
-            x1 = max(x1, r)
-          }
+    if !key {
+      previous.withUnsafeBytes { (old: UnsafeRawBufferPointer) in
+        guard let o = old.baseAddress else { return }
+        for y in 0..<h {
+          let a = base + y * stride, b = o + y * stride
+          if memcmp(a, b, w * 4) == 0 { continue }
+          if y < y0 { y0 = y }
+          y1 = y + 1
+          var l = 0
+          while l < x0
+            && a.load(fromByteOffset: l * 4, as: UInt32.self)
+              == b.load(fromByteOffset: l * 4, as: UInt32.self)
+          { l += 1 }
+          var r = w
+          while r > x1
+            && a.load(fromByteOffset: (r - 1) * 4, as: UInt32.self)
+              == b.load(fromByteOffset: (r - 1) * 4, as: UInt32.self)
+          { r -= 1 }
+          x0 = min(x0, l)
+          x1 = max(x1, r)
         }
       }
-      previous = Data(bytes: base, count: total)
-    }
-    CVPixelBufferUnlockBaseAddress(pb, .readOnly)
-    if !key {
-      if y1 <= y0 { return }  // nothing changed
+      if y1 <= y0 {  // nothing changed
+        finishOne()
+        return
+      }
       // JPEG works in 16-pixel blocks: align so the parts fit seamlessly.
       x0 = (x0 / 16) * 16
       y0 = (y0 / 16) * 16
@@ -1116,25 +1213,57 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
       y1 = min(h, ((y1 + 15) / 16) * 16)
       if (x1 - x0) * (y1 - y0) * 10 > w * h * 6 { key = true }
     }
-    if key {
-      (x0, y0, x1, y1) = (0, 0, w, h)
-      lastKey = Date()
-    }
+    if key { (x0, y0, x1, y1) = (0, 0, w, h) }
     // CIImage counts from the bottom.
     let image = CIImage(cvPixelBuffer: pb).cropped(
       to: CGRect(x: x0, y: h - y1, width: x1 - x0, height: y1 - y0))
     guard
+      let space = CGColorSpace(name: CGColorSpace.sRGB),
       let jpg = ctx.jpegRepresentation(
-        of: image, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+        of: image, colorSpace: space,
         options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): q])
-    else { return }
-    let rect = bounds
+    else {
+      finishOne()  // nothing sent: wantKey and `previous` stay as they were
+      return
+    }
+    // Sent: remember what the viewer now has.
+    previous.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) in
+      guard let d = dst.baseAddress else { return }
+      memcpy(d + y0 * stride, base + y0 * stride, (y1 - y0) * stride)
+    }
+    if key {
+      lastKey = Date()
+      locked { wantKey = false }
+    }
+    let rect: CGRect = windowID == 0
+      ? CGDisplayBounds(displayID)  // it can move (arrangement changes)
+      : locked { bounds }
     let patch = [x0, y0, x1 - x0, y1 - y0]
-    DispatchQueue.main.async { self.onFrame(jpg, rect, patch, w, h) }
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      if !self.locked({ self.stopped }) { self.onFrame(jpg, rect, patch, w, h) }
+      self.queue.async { self.finishOne() }
+    }
+  }
+
+  /// One picture is done: handle the newest one that waited, if any.
+  private func finishOne() {
+    let next: CVPixelBuffer? = locked {
+      let n = stopped ? nil : latest
+      latest = nil
+      if n == nil { pending = false }
+      return n
+    }
+    if let n = next { process(n) }
   }
 
   func stream(_ stream: SCStream, didStopWithError error: Error) {
-    self.stream = nil
+    let mine: Bool = locked {
+      let m = self.stream === stream
+      if m { self.stream = nil }
+      return m && !stopped
+    }
+    if mine { DispatchQueue.main.async { [weak self] in self?.onStopped?() } }
   }
 }
 
@@ -1164,7 +1293,11 @@ final class ProxyWindow: NSWindow {
       let img = CGImageSourceCreateImageAtIndex(src, 0, nil)
     else { return }
     if let p = patch, let s = size, p.count == 4, s.count == 2 {
-      guard let c = canvas, c.width == s[0], c.height == s[1] else { return }
+      guard let c = canvas, c.width == s[0], c.height == s[1] else {
+        // A part without the picture it belongs to: ask for a whole one.
+        (contentView as? ProxyView)?.askWhole()
+        return
+      }
       // CoreGraphics counts from the bottom.
       c.draw(img, in: CGRect(x: p[0], y: s[1] - p[1] - p[3], width: p[2], height: p[3]))
     } else {
@@ -1221,6 +1354,8 @@ final class ProxyView: NSView {
     emit(["t": "wev", "key": key, "k": "btn", "b": b, "d": down])
   }
 
+  func askWhole() { emit(["t": "wev", "key": key, "k": "whole"]) }
+
   override func mouseMoved(with e: NSEvent) { pointer(e) }
   override func mouseDragged(with e: NSEvent) { pointer(e) }
   override func rightMouseDragged(with e: NSEvent) { pointer(e) }
@@ -1238,7 +1373,12 @@ final class ProxyView: NSView {
 
   override func scrollWheel(with e: NSEvent) {
     pointer(e)
-    emit(["t": "wev", "key": key, "k": "wheel", "dx": e.scrollingDeltaX, "dy": e.scrollingDeltaY])
+    // An ordinary mouse wheel gives lines, not pixels.
+    let k = e.hasPreciseScrollingDeltas ? 1.0 : 12.0
+    emit([
+      "t": "wev", "key": key, "k": "wheel",
+      "dx": e.scrollingDeltaX * k, "dy": e.scrollingDeltaY * k,
+    ])
   }
 
   override func keyDown(with e: NSEvent) {
@@ -1257,12 +1397,20 @@ final class ProxyView: NSView {
     case 57: bit = .capsLock
     default: return
     }
+    if e.keyCode == 57 {
+      // Caps Lock toggles: a full press each time.
+      emit(["t": "wev", "key": key, "k": "key", "code": 57, "d": true])
+      emit(["t": "wev", "key": key, "k": "key", "code": 57, "d": false])
+      return
+    }
     emit(["t": "wev", "key": key, "k": "key", "code": Int(e.keyCode), "d": e.modifierFlags.contains(bit)])
   }
   // ⌘-shortcuts would otherwise be eaten by our own menu.
   override func performKeyEquivalent(with e: NSEvent) -> Bool {
     guard window?.isKeyWindow == true, window?.firstResponder === self else { return false }
-    keyDown(with: e)
+    // AppKit doesn't deliver the key-up of ⌘ shortcuts: press and release.
+    emit(["t": "wev", "key": key, "k": "key", "code": Int(e.keyCode), "d": true])
+    emit(["t": "wev", "key": key, "k": "key", "code": Int(e.keyCode), "d": false])
     return true
   }
 }

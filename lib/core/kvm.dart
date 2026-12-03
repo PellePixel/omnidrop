@@ -256,6 +256,17 @@ class PeerState {
 
   /// The other computer ended our extended-screen session on purpose.
   bool viewEnded = false;
+
+  /// Buttons and keys it pressed here (viewer or window), released if it
+  /// goes away mid-press.
+  final heldButtons = <int>{};
+  final heldKeys = <int>{};
+
+  /// Where the extra screen it uses is (only there may it point).
+  List<double>? extRect;
+
+  /// The size the extra screen was made for ({w, h, dpr}).
+  String? extApplied;
   ScreenFrame? frame;
   String? viewError;
 
@@ -308,31 +319,46 @@ class FrameFlow {
 
   static const maxInFlight = 3;
 
+  int _askedAt = 0;
+
   /// Whether to send this picture now; [askKey] is called when the viewer
   /// missed a part and needs a whole picture.
   bool take(bool whole, void Function() askKey) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    void ask() {
+      // Asked before but nothing came (the request got lost): ask again.
+      if (_asked && now - _askedAt < 500) return;
+      _asked = true;
+      _askedAt = now;
+      askKey();
+    }
+
+    if (inFlight >= maxInFlight) {
+      // Can't send it: if it was needed (whole, or a part of the picture
+      // the viewer has), the viewer now needs a whole one.
+      if (!whole || needKey) {
+        needKey = true;
+        _asked = false;
+        ask();
+      }
+      return false;
+    }
     if (whole) {
       needKey = false;
       _asked = false;
-    }
-    if (needKey) {
-      if (!_asked) {
-        _asked = true;
-        askKey();
-      }
-      return false;
-    }
-    if (inFlight >= maxInFlight) {
-      if (!whole) {
-        needKey = true;
-        _asked = true;
-        askKey();
-      }
+    } else if (needKey) {
+      ask();
       return false;
     }
     inFlight++;
-    _sent.add(DateTime.now().millisecondsSinceEpoch);
+    _sent.add(now);
     return true;
+  }
+
+  /// The viewer asked for a whole picture (it couldn't use what it got).
+  void wantWhole() {
+    needKey = true;
+    _asked = false;
   }
 
   /// A receipt came back. Returns a new quality when it should change.
@@ -471,6 +497,19 @@ class KvmService {
     ];
   }
 
+  /// Logs [m] unless the same was logged within the last minute (errors
+  /// that repeat many times a second must not push everything else out).
+  void _logOnce(String m) {
+    final now = DateTime.now();
+    final last = _logged[m];
+    if (last != null && now.difference(last).inSeconds < 60) return;
+    if (_logged.length > 200) _logged.clear();
+    _logged[m] = now;
+    _log(m);
+  }
+
+  final _logged = <String, DateTime>{};
+
   /// Recent decisions, newest last (shown in diagnostics).
   final log = <String>[];
   void _log(String m) {
@@ -586,6 +625,12 @@ class KvmService {
   Future<void> viewWheel(String peerId, double dx, double dy) =>
       peer(peerId).link?.send({'t': 'vwheel', 'dx': dx, 'dy': dy}) ??
       Future.value();
+
+  /// Viewer → watched computer: the last part couldn't be used, send a
+  /// whole picture.
+  Future<void> askWholePicture(String peerId) =>
+      peer(peerId).link?.send({'t': 'vkey?'}) ?? Future.value();
+
   Future<void> viewKey(String peerId, int hid, bool down) =>
       peer(peerId).link?.send({'t': 'vkey', 'hid': hid, 'd': down}) ??
       Future.value();
@@ -644,11 +689,13 @@ class KvmService {
           await peer(to).link
               ?.send({'t': 'win', 'id': id, 'rect': remote, 'title': title});
           final err = await backend.startWindowCapture(id);
-          _log(
-            err == null
-                ? 'fönstret "$title" visas på ${_name(to)}'
-                : 'fönstret "$title": $err',
-          );
+          if (err == null) {
+            _log('fönstret "$title" visas på ${_name(to)}');
+          } else {
+            // Try again on a later scan instead of an empty window there.
+            _logOnce('fönstret "$title": $err');
+            await _unshare(id);
+          }
         } else if (!_sameRect(cur.remote, remote) || cur.title != title) {
           final resized =
               (cur.local[2] - local[2]).abs() > 1 ||
@@ -662,7 +709,9 @@ class KvmService {
           // A new size needs a capture of the new size.
           if (resized) {
             await backend.stopWindowCapture(id);
-            await backend.startWindowCapture(id);
+            cur.flow.reset();
+            if (await backend.startWindowCapture(id) != null)
+              await _unshare(id);
           }
         }
       }
@@ -679,6 +728,7 @@ class KvmService {
   Future<void> _unshare(int id) async {
     final w = shared.remove(id);
     if (w == null) return;
+    await _releaseFrom(w.peer);
     await backend.stopWindowCapture(id);
     await peer(w.peer).link?.send({'t': 'wclose', 'id': id});
   }
@@ -690,8 +740,14 @@ class KvmService {
     final link = peer(w.peer).link;
     if (link == null) return;
     final bin = peer(w.peer).binary;
-    // Older versions only understand whole pictures.
-    if (!bin && !_whole(e)) return;
+    // Older versions only understand whole pictures: ask for one.
+    if (!bin && !_whole(e)) {
+      w.flow.wantWhole();
+      w.flow.take(false, () {
+        unawaited(backend.captureControl('w$id', keyFrame: true));
+      });
+      return;
+    }
     if (!w.flow.take(_whole(e), () {
       unawaited(backend.captureControl('w$id', keyFrame: true));
     })) {
@@ -732,6 +788,8 @@ class KvmService {
     final link = peer(from).link;
     if (id == null || link == null) return;
     switch (e['k']) {
+      case 'whole':
+        await link.send({'t': 'wkey?', 'id': id});
       case 'ptr':
         await link.send({'t': 'wptr', 'id': id, 'fx': e['fx'], 'fy': e['fy']});
       case 'btn':
@@ -786,19 +844,27 @@ class KvmService {
         await backend.proxyClose(key);
       // Ours, used from there:
       case 'wack':
+        if (shared[id]?.peer != from) return;
         final q = shared[id]?.flow.ack();
         if (q != null) await backend.captureControl('w$id', quality: q);
+      case 'wkey?':
+        if (shared[id]?.peer != from) return;
+        shared[id]!.flow.wantWhole();
+        await backend.captureControl('w$id', keyFrame: true);
       case 'wptr':
         final w = shared[id];
         if (w == null || w.peer != from) return;
+        // Only inside that window: never anywhere else on our desktop.
+        final fx = (m['fx'] as num).toDouble().clamp(0.0, 1.0);
+        final fy = (m['fy'] as num).toDouble().clamp(0.0, 1.0);
         await backend.pointTo(
-          w.local[0] + (m['fx'] as num).toDouble() * w.local[2],
-          w.local[1] + (m['fy'] as num).toDouble() * w.local[3],
+          w.local[0] + fx * (w.local[2] - 1),
+          w.local[1] + fy * (w.local[3] - 1),
           anywhere: true,
         );
       case 'wbtn':
         if (shared[id]?.peer == from) {
-          await backend.button(m['b'] as int, m['d'] as bool);
+          await _press(peer(from), m['b'] as int, m['d'] as bool);
         }
       case 'wwheel':
         if (shared[id]?.peer == from) {
@@ -812,7 +878,7 @@ class KvmService {
           final os = pairs[from]?.os ?? '';
           final hid = remapModifiers(m['hid'] as int, fromOs: os, toOs: myOs);
           final code = fromHid(myOs, hid);
-          if (code != null) await backend.key(code, m['d'] as bool);
+          if (code != null) await _pressKey(peer(from), code, m['d'] as bool);
         }
     }
   }
@@ -828,21 +894,26 @@ class KvmService {
       return;
     }
     _captureBusy = true;
-    try {
-      do {
-        _captureAgain = false;
-        // Never let a native call that doesn't answer block all later
-        // changes (nobody could watch or be a screen again).
-        await _applyCapture().timeout(
+    do {
+      _captureAgain = false;
+      try {
+        // Log a native call that takes long, but never start a second run
+        // while it is still going (that could start or stop twice).
+        final run = _applyCapture();
+        var slow = false;
+        await run.timeout(
           const Duration(seconds: 20),
-          onTimeout: () => _log('skärmfångsten svarade inte'),
+          onTimeout: () {
+            slow = true;
+            _log('skärmfångsten svarar inte – väntar');
+          },
         );
-      } while (_captureAgain);
-    } on Object catch (e) {
-      _log('skärmfångst: $e');
-    } finally {
-      _captureBusy = false;
-    }
+        if (slow) await run;
+      } on Object catch (e) {
+        _log('skärmfångst: $e');
+      }
+    } while (_captureAgain);
+    _captureBusy = false;
   }
 
   Future<void> _fail(List<String> ids, String err) async {
@@ -860,6 +931,19 @@ class KvmService {
       if (watchers.any((id) => peer(id).extendsUs == null)) 'desk',
       ...extendedBy,
     };
+    // A different size than the extra screen was made for (turned, new
+    // device window): make it anew.
+    for (final id in extendedBy) {
+      final e = peer(id).extendsUs!;
+      final sig = '${e['w']}x${e['h']}@${e['dpr']}';
+      final was = peer(id).extApplied;
+      if (was != null && was != sig && _captures.contains(id)) {
+        await backend.stopCapture(ext: id);
+        await backend.extendStop(id);
+        _captures.remove(id);
+      }
+      peer(id).extApplied = sig;
+    }
     for (final key in _captures.difference(want).toList()) {
       await backend.stopCapture(ext: key == 'desk' ? null : key);
       if (key != 'desk') {
@@ -880,7 +964,8 @@ class KvmService {
         }
         _log('delar skärmen');
       } else {
-        final e = peer(key).extendsUs!;
+        final e = peer(key).extendsUs;
+        if (e == null) continue; // stopped meanwhile
         final w = (e['w'] as num?)?.toInt() ?? 0;
         final h = (e['h'] as num?)?.toInt() ?? 0;
         final dpr = (e['dpr'] as num?)?.toDouble() ?? 1;
@@ -923,8 +1008,15 @@ class KvmService {
     for (final id in watchers) {
       final p = peer(id);
       if ((p.extendsUs != null ? id : 'desk') != key) continue;
-      // Older versions only understand whole pictures.
-      if (!p.binary && !whole) continue;
+      if (p.extendsUs != null) p.extRect = rect;
+      // Older versions only understand whole pictures: ask for one.
+      if (!p.binary && !whole) {
+        p.flow.wantWhole();
+        p.flow.take(false, () {
+          unawaited(backend.captureControl(key, keyFrame: true));
+        });
+        continue;
+      }
       if (!p.flow.take(whole, () {
         unawaited(backend.captureControl(key, keyFrame: true));
       })) {
@@ -944,6 +1036,29 @@ class KvmService {
     }
   }
 
+  /// Lets go of everything [peerId] held down here.
+  Future<void> _releaseFrom(String peerId) async {
+    final p = peer(peerId);
+    for (final b in p.heldButtons.toList()) {
+      await backend.button(b, false);
+    }
+    for (final k in p.heldKeys.toList()) {
+      await backend.key(k, false);
+    }
+    p.heldButtons.clear();
+    p.heldKeys.clear();
+  }
+
+  Future<void> _press(PeerState p, int b, bool down) async {
+    down ? p.heldButtons.add(b) : p.heldButtons.remove(b);
+    await backend.button(b, down);
+  }
+
+  Future<void> _pressKey(PeerState p, int code, bool down) async {
+    down ? p.heldKeys.add(code) : p.heldKeys.remove(code);
+    await backend.key(code, down);
+  }
+
   /// A picture sent as raw bytes or (older versions) base64.
   static Uint8List _picture(Map<String, dynamic> m) =>
       m['bin'] as Uint8List? ?? base64Decode(m['jpg'] as String);
@@ -959,15 +1074,26 @@ class KvmService {
               ? '${_name(from)} vill vara extra skärm ${m['ext']}'
               : '${_name(from)} tittar på skärmen',
         );
+        if (m['on'] != true) await _releaseFrom(from);
         p
           ..watchingUs = m['on'] == true
           ..extendsUs = m['on'] == true
               ? (m['ext'] as Map?)?.cast<String, dynamic>()
               : null
           ..flow.reset();
+        // Already capturing what it wants to see: a whole picture now, the
+        // screen may be still and send nothing for a long time.
+        final key = p.extendsUs != null ? from : 'desk';
+        if (p.watchingUs && _captures.contains(key)) {
+          unawaited(backend.captureControl(key, keyFrame: true));
+        }
         await _updateCapture();
         _notify();
       case 'frame':
+        if (!p.watched) {
+          await p.link?.send({'t': 'vack'}); // late, after we stopped
+          return;
+        }
         final pw = (m['pw'] as num?)?.toInt();
         final f = ScreenFrame(
           _picture(m),
@@ -994,15 +1120,26 @@ class KvmService {
           ..viewEnded = m['ended'] == true
           ..watched = false;
         _notify();
+      case 'vkey?':
+        // The viewer couldn't use a part: a whole picture next.
+        p.flow.wantWhole();
+        await backend.captureControl(
+          p.extendsUs != null ? from : 'desk',
+          keyFrame: true,
+        );
       case 'vptr':
         if (p.watchingUs) {
-          await backend.pointTo(
-            (m['x'] as num).toDouble(),
-            (m['y'] as num).toDouble(),
-          );
+          var x = (m['x'] as num).toDouble(), y = (m['y'] as num).toDouble();
+          // A device using us as extra screen points only on that screen.
+          final r = p.extRect;
+          if (p.extendsUs != null && r != null) {
+            x = x.clamp(r[0], r[0] + r[2] - 1).toDouble();
+            y = y.clamp(r[1], r[1] + r[3] - 1).toDouble();
+          }
+          await backend.pointTo(x, y);
         }
       case 'vbtn':
-        if (p.watchingUs) await backend.button(m['b'] as int, m['d'] as bool);
+        if (p.watchingUs) await _press(p, m['b'] as int, m['d'] as bool);
       case 'vwheel':
         if (p.watchingUs) {
           await backend.wheel(
@@ -1015,7 +1152,7 @@ class KvmService {
           final os = pairs[from]?.os ?? '';
           final hid = remapModifiers(m['hid'] as int, fromOs: os, toOs: myOs);
           final code = fromHid(myOs, hid);
-          if (code != null) await backend.key(code, m['d'] as bool);
+          if (code != null) await _pressKey(p, code, m['d'] as bool);
         }
     }
   }
@@ -1307,8 +1444,23 @@ class KvmService {
   void forget(String peerId) {
     pairs.remove(peerId);
     enabled.remove(peerId);
-    _peers[peerId]?.link?.close();
-    _peers.remove(peerId);
+    final p = _peers.remove(peerId);
+    p?.link?.close();
+    if (p != null) {
+      p
+        ..watchingUs = false
+        ..extendsUs = null;
+      if (target == peerId || controller == peerId) unawaited(_dropRole());
+      unawaited(() async {
+        for (final b in p.heldButtons) {
+          await backend.button(b, false);
+        }
+        for (final k in p.heldKeys) {
+          await backend.key(k, false);
+        }
+        await _cleanUpAfter(peerId);
+      }());
+    }
     if (virtualPeerChoice == peerId) virtualPeerChoice = null;
     persist();
     unawaited(_applyVirtual());
@@ -1835,6 +1987,16 @@ class KvmService {
       }
     }
     await _closeProxiesOf(id);
+    // It re-sends 'view' if it still watches.
+    await _releaseFrom(id);
+    if (p.watchingUs) {
+      p
+        ..watchingUs = false
+        ..extendsUs = null
+        ..extRect = null
+        ..extApplied = null;
+      unawaited(_updateCapture());
+    }
     p.flow.reset();
     _log('ansluten till ${link.peerName}');
     _notify();
@@ -1876,7 +2038,7 @@ class KvmService {
         } on Object catch (e) {
           // One message we couldn't handle (a bug, or a newer version's
           // message) must not drop the whole connection.
-          _log('meddelande "${m['t']}" från ${link.peerName}: $e');
+          _logOnce('meddelande "${m['t']}" från ${link.peerName}: $e');
         }
       }
     } on Object catch (e) {
@@ -1885,28 +2047,38 @@ class KvmService {
     if (why != null) _log('länken till ${link.peerName}: $why');
     final p = _peers[link.peerId];
     if (p != null && p.link == link) {
+      // Keep `watched`/`extendAsk`: watching resumes when it reconnects.
       p
         ..link = null
         ..ready = false
         ..watchingUs = false
         ..extendsUs = null
-        ..flow.reset()
-        ..watched = false;
+        ..extRect = null
+        ..extApplied = null
+        ..flow.reset();
       _log('anslutningen till ${link.peerName} bröts');
-      await _closeProxiesOf(link.peerId);
-      for (final e in shared.entries.toList()) {
-        if (e.value.peer == link.peerId) {
-          shared.remove(e.key);
-          await backend.stopWindowCapture(e.key);
-        }
-      }
-      await _updateCapture();
+      // The cursor first: never left hidden while cleaning up.
       if (target == link.peerId || controller == link.peerId) {
         await _dropRole();
       }
       await _arm();
+      await _releaseFrom(link.peerId);
+      await _cleanUpAfter(link.peerId);
       _notify();
     }
+  }
+
+  /// What [peerId] showed of ours and we of its, and what we captured for
+  /// it: gone with the link.
+  Future<void> _cleanUpAfter(String peerId) async {
+    await _closeProxiesOf(peerId);
+    for (final e in shared.entries.toList()) {
+      if (e.value.peer == peerId) {
+        shared.remove(e.key);
+        await backend.stopWindowCapture(e.key);
+      }
+    }
+    await _updateCapture();
   }
 
   /// Back to idle: our cursor shows here again, nothing stays held.
@@ -1977,6 +2149,17 @@ class KvmService {
       return _sendFrame(e);
     }
     if (e['t'] == 'wev') return _onProxyInput(e);
+    if (e['t'] == 'captureStopped') {
+      final id = e['id'] as String? ?? '';
+      final n = id.startsWith('w') ? int.tryParse(id.substring(1)) : null;
+      if (n != null) {
+        await _unshare(n); // the window closed; a later scan re-adds it
+      } else if (_captures.remove(id)) {
+        _log('skärmfångsten "$id" slutade av sig själv – startar om');
+        await _updateCapture();
+      }
+      return;
+    }
     final link = _linkOf(target);
     switch (e['t']) {
       case 'edge':
@@ -2070,6 +2253,7 @@ class KvmService {
 
   static const _windowTypes = {
     'win', 'wframe', 'wclose', 'wack', 'wptr', 'wbtn', 'wwheel', 'wkey', //
+    'wkey?',
   };
   static const _viewTypes = {
     'view',
@@ -2081,6 +2265,7 @@ class KvmService {
     'vbtn',
     'vwheel',
     'vkey', //
+    'vkey?',
   };
 
   Future<void> _onRemote(String from, Map<String, dynamic> m) async {

@@ -50,13 +50,22 @@ class InputController {
   void HookThread(std::promise<bool>* ready);
   // Thread-safe: queued and delivered to Dart on the platform thread.
   void Emit(flutter::EncodableMap event);
+  // Queues a captured picture unless two from the same capture are still
+  // waiting (Dart is behind): then false, and the capture sends a whole one
+  // next instead of letting the queue grow.
+  bool EmitFrame(const std::string& id, flutter::EncodableMap event);
+  // The stand-in monitor's rectangle, cached: the mouse hook must stay
+  // cheap or Windows silently removes it.
+  bool CachedVirtualRect(RECT* out) const;
+  void RefreshVirtualCache();
 
   // Return true to swallow the event (it goes to the other computer).
   bool OnRemoteMouse(WPARAM msg, const MSLLHOOKSTRUCT* m);
   bool OnRemoteKey(WPARAM msg, const KBDLLHOOKSTRUCT* k);
   bool CheckEscapeHatch();
 
-  void EnterRemote(POINT left_at);
+  // False if already controlling the other computer.
+  bool EnterRemote(POINT left_at);
   void StopRemote(POINT at);
 
   std::vector<RECT> Monitors() const;  // real ones (not the stand-in)
@@ -133,6 +142,12 @@ class InputController {
   std::map<std::string, std::unique_ptr<ScreenCapture>> captures_;
   // Other computers' windows shown here.
   std::unique_ptr<ProxyWindows> proxies_;
+  mutable std::mutex vr_mu_;
+  RECT vr_cache_{0, 0, 0, 0};
+  bool vr_valid_ = false;
+  std::mutex remote_mu_;  // EnterRemote / StopRemote one at a time
+  std::atomic<bool> ensuring_{false};
+  std::vector<ULONGLONG> ensure_times_;
   // Local left button held / a drag went onto the stand-in monitor (the
   // window being dragged goes to the other computer).
   std::atomic<bool> lbutton_{false};

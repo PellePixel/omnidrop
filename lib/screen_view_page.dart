@@ -68,6 +68,7 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
   bool _control = true;
   bool _hover = false;
   final _down = <int>{};
+  final _keys = <int>{}; // held keys, released when the view closes
   DateTime _lastMove = DateTime.fromMillisecondsSinceEpoch(0);
   int _frames = 0;
   int _fps = 0;
@@ -95,7 +96,10 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
       ..add(
         kvm.frames.where((e) => e.$1 == widget.peerId).listen((e) {
           // In order: a part is painted onto the picture before it.
-          _paintChain = _paintChain.then((_) => _paint(e.$2));
+          // One failure must never stop all later pictures.
+          _paintChain = _paintChain
+              .then((_) => _paint(e.$2))
+              .catchError((Object _) => _askWhole());
         }),
       )
       ..add(
@@ -161,6 +165,15 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
     );
   }
 
+  DateTime _askedWhole = DateTime.fromMillisecondsSinceEpoch(0);
+
+  void _askWhole() {
+    final now = DateTime.now();
+    if (now.difference(_askedWhole).inMilliseconds < 500) return;
+    _askedWhole = now;
+    unawaited(kvm.askWholePicture(widget.peerId));
+  }
+
   // The picture shown: whole pictures replace it, changed parts are
   // painted onto it.
   ui.Image? _image;
@@ -175,6 +188,7 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
       img = (await codec.getNextFrame()).image;
       codec.dispose();
     } on Object {
+      _askWhole(); // couldn't decode it: start over from a whole picture
       return;
     }
     if (!mounted) {
@@ -190,7 +204,8 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
         at == null ||
         base.width != size[0] ||
         base.height != size[1]) {
-      img.dispose(); // wait for the next whole picture
+      img.dispose(); // doesn't fit what we have: ask for a whole picture
+      _askWhole();
       return;
     } else {
       final rec = ui.PictureRecorder();
@@ -228,6 +243,9 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
     _fpsTimer?.cancel();
     for (final b in _down) {
       unawaited(kvm.viewButton(widget.peerId, b, false));
+    }
+    for (final k in _keys) {
+      unawaited(kvm.viewKey(widget.peerId, k, false));
     }
     unawaited(kvm.watch(widget.peerId, false));
     if (_pip) unawaited(ViewerWindow.pip(false));
@@ -288,8 +306,10 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
       return KeyEventResult.ignored; // not a keyboard key
     final hid = usage & 0xFFFF;
     if (e is KeyDownEvent || e is KeyRepeatEvent) {
+      _keys.add(hid);
       unawaited(kvm.viewKey(widget.peerId, hid, true));
     } else if (e is KeyUpEvent) {
+      _keys.remove(hid);
       unawaited(kvm.viewKey(widget.peerId, hid, false));
     }
     return KeyEventResult.handled;

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -91,6 +92,39 @@ class SecureLink {
     return b.buffer.asUint8List();
   }
 
+  // Encrypting a big picture takes ~20 ms in Dart: on the main isolate that
+  // stalls the UI and the mouse. Big messages are sealed and opened in a
+  // short-lived isolate instead; small ones (mouse moves) stay here.
+  static const _offload = 48 * 1024;
+
+  static Future<SecretBox> _seal(
+    List<int> plain,
+    SecretKey key,
+    List<int> nonce,
+  ) async {
+    if (plain.length < _offload) {
+      return _aead.encrypt(plain, secretKey: key, nonce: nonce);
+    }
+    final k = await key.extractBytes();
+    return Isolate.run(
+      () => Chacha20.poly1305Aead().encrypt(
+        plain,
+        secretKey: SecretKey(k),
+        nonce: nonce,
+      ),
+    );
+  }
+
+  static Future<List<int>> _open(SecretBox box, SecretKey key) async {
+    if (box.cipherText.length < _offload) {
+      return _aead.decrypt(box, secretKey: key);
+    }
+    final k = await key.extractBytes();
+    return Isolate.run(
+      () => Chacha20.poly1305Aead().decrypt(box, secretKey: SecretKey(k)),
+    );
+  }
+
   /// Sends [msg]; frames are encrypted and written strictly in call order.
   ///
   /// [bin] (pictures) travels as raw bytes after the JSON instead of base64
@@ -111,11 +145,7 @@ class SecureLink {
           ..setRange(5, 5 + json.length, json)
           ..setRange(5 + json.length, plain.length, bin);
       }
-      final box = await _aead.encrypt(
-        plain,
-        secretKey: _txKey,
-        nonce: _nonce(1, _txCounter++),
-      );
+      final box = await _seal(plain, _txKey, _nonce(1, _txCounter++));
       final head = ByteData(4)
         ..setUint32(0, box.cipherText.length + box.mac.bytes.length);
       _sock
@@ -141,13 +171,13 @@ class SecureLink {
       throw const FormatException('Ogiltig ram');
     }
     final body = await _reader.takeExact(len);
-    final plain = await _aead.decrypt(
+    final plain = await _open(
       SecretBox(
         body.sublist(0, len - 16),
         nonce: _nonce(1, _rxCounter++),
         mac: Mac(body.sublist(len - 16)),
       ),
-      secretKey: _rxKey,
+      _rxKey,
     );
     if (plain.isNotEmpty && plain[0] == 1 && plain.length >= 5) {
       final bytes = plain is Uint8List ? plain : Uint8List.fromList(plain);

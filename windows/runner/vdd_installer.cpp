@@ -138,6 +138,10 @@ int Install(int width, int height) {
                              INSTALLFLAG_FORCE, &reboot) != FALSE;
   Log("Installerar drivrutin", installed);
   if (!installed) return kFailed;
+  // A new display can make Windows show only that one ("second screen
+  // only"): the laptop's own screen goes black. Always extend instead.
+  Sleep(1500);
+  SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
   return reboot ? kRebootNeeded : kOk;
 }
 

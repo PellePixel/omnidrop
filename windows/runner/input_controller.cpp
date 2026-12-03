@@ -129,6 +129,7 @@ InputController::InputController(flutter::BinaryMessenger* messenger,
   g_instance = this;
   // In case a previous run crashed while the cursor was hidden.
   RestoreSystemCursors();
+  EnsureRealScreen();
   channel_ = std::make_unique<flutter::MethodChannel<EncodableValue>>(
       messenger, "omnidrop/input",
       &flutter::StandardMethodCodec::GetInstance());
@@ -679,7 +680,50 @@ void InputController::OnRawInput(LPARAM lparam) {
 }
 
 void InputController::OnDisplayChange() {
+  EnsureRealScreen();
   Emit(EncodableMap{{EncodableValue("t"), EncodableValue("screens")}});
+}
+
+void InputController::EnsureRealScreen() {
+  const auto mons = AllMonitors();
+  const MonitorEntry* real = nullptr;
+  const MonitorEntry* primary = nullptr;
+  bool any_virtual = false;
+  for (const auto& m : mons) {
+    const bool v = AdapterOf(m.device).find("Virtual Display") != std::string::npos;
+    any_virtual = any_virtual || v;
+    if (!v && !real) real = &m;
+    if (m.primary) primary = &m;
+  }
+  if (!any_virtual) return;
+  if (!real) {
+    // Only the virtual display is on ("second screen only"): turn the
+    // real ones back on.
+    SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
+    return;
+  }
+  if (!primary || AdapterOf(primary->device).find("Virtual Display") ==
+                      std::string::npos) {
+    return;
+  }
+  // The virtual display became the main one (taskbar, new windows and the
+  // sign-in screen go there): make a real screen main again. The main
+  // screen is the one at (0,0), so shift everything.
+  const LONG sx = real->rect.left, sy = real->rect.top;
+  for (const auto& m : mons) {
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsW(m.device.c_str(), ENUM_CURRENT_SETTINGS, &dm)) {
+      continue;
+    }
+    dm.dmPosition.x = m.rect.left - sx;
+    dm.dmPosition.y = m.rect.top - sy;
+    dm.dmFields = DM_POSITION;
+    DWORD flags = CDS_UPDATEREGISTRY | CDS_NORESET;
+    if (&m == real) flags |= CDS_SET_PRIMARY;
+    ChangeDisplaySettingsExW(m.device.c_str(), &dm, nullptr, flags, nullptr);
+  }
+  ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
 }
 
 LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,

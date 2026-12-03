@@ -2161,6 +2161,14 @@ class KvmService {
           if ((w - r[2]).abs() > 1 || (h - r[3]).abs() > 1) {
             pair.rect = [r[0], r[1], w, h];
           }
+          // Not touching our screens: place it anew, or the cursor and the
+          // stand-in displays end up somewhere else entirely.
+          if (!_touchesReal(from, pair.rect)) {
+            pair
+              ..rect = null
+              ..placed = false;
+            _log('${pair.name} rörde inte våra skärmar: placeras om');
+          }
         }
         await _ensureDefaultRect(from);
         await _applyVirtual();

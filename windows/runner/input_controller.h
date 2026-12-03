@@ -30,6 +30,9 @@ class InputController {
   // Forwarded from the top-level window procedure.
   void OnRawInput(LPARAM lparam);
   void OnDisplayChange();
+  // A real screen must stay on and be the main one: the virtual display
+  // must never leave the user looking at a black screen.
+  void EnsureRealScreen();
 
   // Posted to the window when events from the hook thread are waiting;
   // the window procedure then calls DrainEvents() on the platform thread.

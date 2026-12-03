@@ -1,6 +1,16 @@
 package se.omnidrop.omnidrop
 
+import android.Manifest
 import android.content.ClipboardManager
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.SoftApConfiguration
+import android.net.wifi.WifiManager
+import android.os.Handler
+import android.os.Looper
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -14,8 +24,26 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 
 class MainActivity : FlutterActivity() {
+    private var netChannel: MethodChannel? = null
+    private var hotspot: WifiManager.LocalOnlyHotspotReservation? = null
+    private var pendingHotspot: MethodChannel.Result? = null
+    private var boundWifi: Network? = null
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        netChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "omnidrop/net").also {
+            it.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "startHotspot" -> startHotspot(result)
+                    "stopHotspot" -> {
+                        stopHotspot()
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
+        preferLocalWifi()
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "omnidrop/clipboard")
             .setMethodCallHandler { call, result ->
                 if (call.method != "filePaths") {
@@ -96,4 +124,141 @@ class MainActivity : FlutterActivity() {
     private fun displayName(uri: Uri): String? =
         contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+
+    // ------------------------------------------------ own network (no router)
+
+    private val hotspotPermission: String
+        get() = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES
+        else Manifest.permission.ACCESS_FINE_LOCATION
+
+    private fun startHotspot(result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            result.error("old", "Kräver Android 8 eller senare.", null)
+            return
+        }
+        hotspot?.let {
+            result.success(hotspotInfo(it))
+            return
+        }
+        if (pendingHotspot != null) {
+            result.error("busy", "Startar redan.", null)
+            return
+        }
+        pendingHotspot = result
+        if (checkSelfPermission(hotspotPermission) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(hotspotPermission), REQ_HOTSPOT)
+            return
+        }
+        doStartHotspot()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, grants: IntArray) {
+        super.onRequestPermissionsResult(code, perms, grants)
+        if (code != REQ_HOTSPOT) return
+        if (grants.isNotEmpty() && grants[0] == PackageManager.PERMISSION_GRANTED) {
+            doStartHotspot()
+        } else {
+            finishHotspot(error = if (Build.VERSION.SDK_INT >= 33)
+                "OmniDrop behöver behörigheten Enheter i närheten för att skapa ett nätverk."
+            else "OmniDrop behöver behörigheten Plats för att skapa ett nätverk (krav i Android).")
+        }
+    }
+
+    private fun doStartHotspot() {
+        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        try {
+            wifi.startLocalOnlyHotspot(object : WifiManager.LocalOnlyHotspotCallback() {
+                override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation) {
+                    hotspot = reservation
+                    finishHotspot(info = hotspotInfo(reservation))
+                }
+
+                override fun onStopped() {
+                    hotspot = null
+                    netChannel?.invokeMethod("hotspotStopped", null)
+                }
+
+                override fun onFailed(reason: Int) {
+                    finishHotspot(error = when (reason) {
+                        ERROR_INCOMPATIBLE_MODE ->
+                            "Stäng av den vanliga surfzonen (hotspot) först och försök igen."
+                        ERROR_TETHERING_DISALLOWED -> "Telefonen tillåter inte egna nätverk."
+                        ERROR_NO_CHANNEL -> "Hittade ingen ledig wifi-kanal. Försök igen."
+                        else -> "Kunde inte starta nätverket. Slå på wifi och försök igen."
+                    })
+                }
+            }, Handler(Looper.getMainLooper()))
+        } catch (e: Exception) {
+            // SecurityException: location off (Android 12 and older);
+            // IllegalStateException: a request is already running.
+            finishHotspot(error = if (e is SecurityException)
+                "Slå på Plats i snabbinställningarna och försök igen."
+            else (e.message ?: "Kunde inte starta nätverket."))
+        }
+    }
+
+    private fun finishHotspot(info: Map<String, Any?>? = null, error: String? = null) {
+        val r = pendingHotspot ?: return
+        pendingHotspot = null
+        if (info != null) r.success(info) else r.error("hotspot", error, null)
+    }
+
+    private fun stopHotspot() {
+        hotspot?.close()
+        hotspot = null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun hotspotInfo(r: WifiManager.LocalOnlyHotspotReservation): Map<String, Any?> {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val c = r.softApConfiguration
+            return mapOf(
+                "ssid" to c.ssid,
+                "password" to c.passphrase,
+                // WPA3-only networks can't be joined by older computers.
+                "wpa3Only" to (c.securityType == SoftApConfiguration.SECURITY_TYPE_WPA3_SAE),
+            )
+        }
+        val c = r.wifiConfiguration
+        return mapOf("ssid" to c?.SSID, "password" to c?.preSharedKey, "wpa3Only" to false)
+    }
+
+    override fun onDestroy() {
+        stopHotspot()
+        super.onDestroy()
+    }
+
+    /** On a Wi-Fi without internet (another device's own network) Android
+     *  sends traffic over mobile data instead, so the other devices can't be
+     *  reached. Bind the app to such a Wi-Fi while connected to it. */
+    private fun preferLocalWifi() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val req = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        cm.registerNetworkCallback(req, object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(n: Network, caps: NetworkCapabilities) {
+                val online = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                if (!online && boundWifi != n) {
+                    if (cm.bindProcessToNetwork(n)) boundWifi = n
+                } else if (online && boundWifi == n) {
+                    cm.bindProcessToNetwork(null)
+                    boundWifi = null
+                }
+            }
+
+            override fun onLost(n: Network) {
+                if (boundWifi == n) {
+                    cm.bindProcessToNetwork(null)
+                    boundWifi = null
+                }
+            }
+        })
+    }
+
+    companion object {
+        private const val REQ_HOTSPOT = 4782
+    }
 }

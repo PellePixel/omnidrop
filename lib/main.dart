@@ -13,6 +13,7 @@ import 'core/transfer.dart';
 import 'core/updater.dart';
 import 'update_service.dart';
 import 'kvm_page.dart';
+import 'offline_page.dart';
 import 'input_backend.dart';
 import 'screen_view_page.dart';
 
@@ -469,6 +470,14 @@ class _HomePageState extends State<HomePage> {
                 MaterialPageRoute<void>(builder: (_) => KvmPage(app: app)),
               ),
             ),
+          IconButton(
+            tooltip: 'Utan router',
+            icon: const Icon(Icons.wifi_tethering),
+            onPressed: () => Navigator.push(
+              context,
+              MaterialPageRoute<void>(builder: (_) => const OfflinePage()),
+            ),
+          ),
           IconButton(
             tooltip: 'Sök igen',
             icon: const Icon(Icons.refresh),

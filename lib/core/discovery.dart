@@ -161,6 +161,11 @@ class Discovery {
       final o = a.rawAddress;
       _send(probe, InternetAddress('${o[0]}.${o[1]}.${o[2]}.255'));
     }
+    // Two computers joined by a cable (no router, no DHCP) give themselves
+    // 169.254.x.x addresses: reach them with the link-local broadcast.
+    if ((await localIPv4(linkLocal: true)).any((a) => a.isLinkLocal)) {
+      _send(probe, InternetAddress('169.254.255.255'));
+    }
     // Keep known peers alive with direct unicast (works without broadcast).
     for (final p in peers.values) {
       _send(probe, p.address);
@@ -198,13 +203,13 @@ class Discovery {
   }
 }
 
-Future<List<InternetAddress>> localIPv4() async {
+Future<List<InternetAddress>> localIPv4({bool linkLocal = false}) async {
   try {
     final ifs = await NetworkInterface.list(type: InternetAddressType.IPv4);
     return [
       for (final i in ifs)
         for (final a in i.addresses)
-          if (!a.isLoopback && !a.isLinkLocal) a,
+          if (!a.isLoopback && (linkLocal || !a.isLinkLocal)) a,
     ];
   } on Object {
     return [];
@@ -217,7 +222,10 @@ Future<List<String>> localAddresses() async {
     return [
       for (final i in ifs)
         for (final a in i.addresses)
-          if (!a.isLoopback && !a.isLinkLocal) a.address,
+          // IPv4 169.254.x.x is kept: that's the address over a direct cable.
+          if (!a.isLoopback &&
+              (!a.isLinkLocal || a.type == InternetAddressType.IPv4))
+            a.address,
     ];
   } on Object {
     return [];

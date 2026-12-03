@@ -195,9 +195,12 @@ class AppState {
       Timer.periodic(const Duration(seconds: 2), (_) async {
         try {
           final d = await k.diagnostics();
-          await status.writeAsString(
+          // Whole file at once: readers never see it half written.
+          final tmp = File('${status.path}.tmp');
+          await tmp.writeAsString(
             const JsonEncoder.withIndent('  ').convert(d),
           );
+          await tmp.rename(status.path);
         } on Object {
           // ignore
         }

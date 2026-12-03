@@ -966,8 +966,15 @@ void InputController::StopRemote(POINT at) {
 std::vector<RECT> InputController::Monitors() const {
   std::vector<RECT> out;
   const std::string dev = VirtualDevice();
+  std::set<std::string> ext;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& kv : ext_devices_) ext.insert(kv.second);
+  }
+  // Our own screens: not the stand-in, not extra screens shown on phones.
   for (const auto& m : AllMonitors()) {
-    if (dev.empty() || Utf8(m.device.c_str()) != dev) {
+    const std::string d = Utf8(m.device.c_str());
+    if ((dev.empty() || d != dev) && ext.count(d) == 0) {
       out.push_back(m.rect);
     }
   }

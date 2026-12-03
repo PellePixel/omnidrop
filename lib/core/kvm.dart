@@ -156,9 +156,13 @@ List<double>? unionOf(List<List<double>> screens) {
 List<double> mirrorRect(
   List<double> recvInSender,
   List<double> senderUnion,
-  List<double> recvUnion,
-) {
-  final s = recvInSender[2] / recvUnion[2]; // sender units per receiver unit
+  List<double> recvUnion, {
+  double? scale,
+}) {
+  // Sender units per receiver unit: from the two computers' real scales
+  // when known (desktops can grow or shrink, so comparing their widths
+  // could blow a computer up), else from the rectangle's size.
+  final s = scale ?? recvInSender[2] / recvUnion[2];
   return [
     recvUnion[0] + (senderUnion[0] - recvInSender[0]) / s,
     recvUnion[1] + (senderUnion[1] - recvInSender[1]) / s,
@@ -827,8 +831,15 @@ class KvmService {
     try {
       do {
         _captureAgain = false;
-        await _applyCapture();
+        // Never let a native call that doesn't answer block all later
+        // changes (nobody could watch or be a screen again).
+        await _applyCapture().timeout(
+          const Duration(seconds: 20),
+          onTimeout: () => _log('skärmfångsten svarade inte'),
+        );
       } while (_captureAgain);
+    } on Object catch (e) {
+      _log('skärmfångst: $e');
     } finally {
       _captureBusy = false;
     }
@@ -941,6 +952,13 @@ class KvmService {
     final p = peer(from);
     switch (m['t']) {
       case 'view':
+        _log(
+          m['on'] != true
+              ? '${_name(from)} slutar titta'
+              : m['ext'] != null
+              ? '${_name(from)} vill vara extra skärm ${m['ext']}'
+              : '${_name(from)} tittar på skärmen',
+        );
         p
           ..watchingUs = m['on'] == true
           ..extendsUs = m['on'] == true
@@ -2215,14 +2233,17 @@ class KvmService {
           final w = theirs[2] * k, h = theirs[3] * k;
           if ((w - r[2]).abs() > 1 || (h - r[3]).abs() > 1) {
             pair.rect = [r[0], r[1], w, h];
-          }
-          // Not touching our screens: place it anew, or the cursor and the
-          // stand-in displays end up somewhere else entirely.
-          if (!_touchesReal(from, pair.rect)) {
-            pair
-              ..rect = null
-              ..placed = false;
-            _log('${pair.name} rörde inte våra skärmar: placeras om');
+            // Resized so it no longer touches our screens: place it anew,
+            // or the cursor and the stand-in displays end up elsewhere.
+            if (!_touchesReal(from, pair.rect)) {
+              _log(
+                '${pair.name} ändrade storlek (${_fmt(r)} → '
+                '${_fmt(pair.rect!)}, skala ${p.scale}): placeras om',
+              );
+              pair
+                ..rect = null
+                ..placed = false;
+            }
           }
         }
         await _ensureDefaultRect(from);
@@ -2239,6 +2260,7 @@ class KvmService {
           [for (final v in m['rect'] as List) (v as num).toDouble()],
           [for (final v in m['from'] as List) (v as num).toDouble()],
           [for (final v in m['to'] as List) (v as num).toDouble()],
+          scale: p.scale > 0 && myScale > 0 ? p.scale / myScale : null,
         );
         final theirTime = m['time'] as int? ?? 0;
         bool valid(List<double>? r) =>

@@ -498,7 +498,12 @@ final class InputController {
     var ids = [CGDirectDisplayID](repeating: 0, count: 16)
     var n: UInt32 = 0
     CGGetActiveDisplayList(16, &ids, &n)
-    return ids.prefix(Int(n)).filter { !virtualIDs.contains($0) }.map { CGDisplayBounds($0) }
+    // Our own screens only: not the stand-ins for other computers, and not
+    // extra screens shown on phones (they are ordinary displays to macOS,
+    // but must not shift how the computers are placed around us).
+    let extIDs = Set(extDisplays.values.map { $0.displayID })
+    return ids.prefix(Int(n)).filter { !virtualIDs.contains($0) && !extIDs.contains($0) }
+      .map { CGDisplayBounds($0) }
   }
 
   // MARK: - Virtual display
@@ -595,9 +600,28 @@ final class InputController {
         ?? modes.first { $0.width == lw && $0.height == lh }
       if let m = best { CGDisplaySetDisplayMode(extID, m, nil) }
     }
+    placeBelow(extID)
     ensureRealMain()
     emit(["t": "screens"])
     return nil
+  }
+
+  /// macOS puts a new display at the side, often where the stand-ins for
+  /// the other computers are. Put an extra screen below ours instead
+  /// (under earlier extra screens); the user can move it in Settings.
+  private func placeBelow(_ id: CGDirectDisplayID) {
+    var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+    var n: UInt32 = 0
+    CGGetActiveDisplayList(16, &ids, &n)
+    let others = ids.prefix(Int(n)).filter { $0 != id && !virtualIDs.contains($0) }
+    let bottom = others.map { CGDisplayBounds($0).maxY }.max() ?? 0
+    let main = CGDisplayBounds(CGMainDisplayID())
+    let me = CGDisplayBounds(id)
+    var cfg: CGDisplayConfigRef?
+    guard CGBeginDisplayConfiguration(&cfg) == .success else { return }
+    CGConfigureDisplayOrigin(
+      cfg, id, Int32(main.midX - me.width / 2), Int32(bottom))
+    CGCompleteDisplayConfiguration(cfg, .forSession)
   }
 
   private func extendStop(id: String) {

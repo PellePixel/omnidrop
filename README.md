@@ -14,11 +14,16 @@ konto, ingen molntjänst. Enheterna pratar direkt med varandra på ditt nätverk
 | Dela mus och tangentbord (upp till 5 datorer) | ✅ | ✅ | – | – | – |
 | Se och styra en annan dators skärm (bild-i-bild) | ✅ | ✅ | ✅ ³ | ✅ ³ | ✅ ³ |
 | Den andra datorn som extra skärm i systeminställningarna | ✅ | ✅ | – | – | – |
+| Dra fönster till en annan dator (körs kvar där det startade) | ✅ | ✅ | – | – | – |
+| Enheten blir en extra skärm till en Mac eller PC | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Skicka utan router (eget wifi eller kabel) | ✅ ⁴ | ✅ ⁵ | ✅ ⁵ | ✅ ⁴ | ✅ ⁵ |
 | Uppdaterar sig själv | ✅ | – ¹ | ✅ | ✅ ² | – |
 
 ¹ Mac-appen byggs och signeras lokalt (se [Bygga](#bygga)).
 ² Android hämtar uppdateringen själv men ber dig trycka *Installera*.
 ³ Kan se och styra Mac- och Windows-datorer. Den egna skärmen kan inte delas härifrån än.
+⁴ Kan skapa ett eget wifi (Android: lokal surfzon, Windows: Wi-Fi Direct) med QR-kod.
+⁵ Ansluter till ett sådant wifi, eller direkt med kabel.
 
 ---
 
@@ -48,6 +53,36 @@ med fingret på en telefon.
 - På datorn som visas syns en banner om vem som tittar, med en knapp som stoppar delningen.
 - **macOS:** första gången frågar Macen om behörigheten *Skärminspelning*. Slå på
   OmniDrop och starta om appen.
+
+### Telefon eller surfplatta som extra skärm
+
+Slå på telefonen i Macens eller PC:ns lista (musikonen) med OmniDrop öppet på
+telefonen. Telefonen blir då en riktig extra skärm till datorn: den vrider sig
+liggande, fyller skärmen och syns i systemets skärminställningar under datorns
+skärm. Dra fönster dit, tryck för att klicka, dra för att dra och scrolla med två
+fingrar. En Mac kan ha flera sådana skärmar samtidigt; en PC en per virtuell
+skärm i drivrutinen. Krysset uppe till vänster eller att stänga av den i listan
+tar bort skärmen.
+
+### Dra fönster mellan datorerna
+
+Med *virtuell skärm* påslagen: dra ett fönster i titelraden över kanten till den
+andra datorn och släpp. Fönstret körs kvar på sin egen dator (med dess utseende)
+men visas på den andra som ett eget fönster som du klickar, scrollar och skriver
+i därifrån. Dra tillbaka det på samma sätt.
+
+### Meddelanden
+
+Pratbubblan vid en enhet på startsidan öppnar en konversation. Meddelanden går
+direkt mellan enheterna, krypterat till ihopkopplade enheter. En bock visar att
+de kommit fram.
+
+### Utan router
+
+Wifi-ikonen *Utan router* på startsidan: en Android-telefon eller Windows-dator
+skapar ett eget wifi och visar namn, lösenord och en QR-kod som telefoner kan
+skanna med kameran. Allt går sedan rakt mellan enheterna utan internet. Två
+datorer med en nätverkskabel emellan hittar varandra av sig själva.
 
 ### Dela mus och tangentbord
 
@@ -115,11 +150,18 @@ har kommit fram, så en långsam anslutning ger färre bilder i stället för f�
 Klick och tangenter skickas tillbaka som absoluta punkter och HID-koder. Bara en
 ihopkopplad enhet som faktiskt tittar kan styra.
 
+Bara det som ändrats sedan förra bilden skickas (ofta några kB), som rå bytes.
+Den som tittar målar in delen på bilden den har och ber om en hel bild om något
+gått förlorat. Upp till tre bilder är på väg samtidigt, och svarstiden styr
+JPEG-kvaliteten. Stora bilder krypteras i en egen tråd så att gränssnitt och
+mus aldrig hackar.
+
 ### Uppdateringar
-Appen frågar GitHub efter senaste release vid start och sedan var 6:e timme. Den nya
+Appen frågar GitHub efter senaste release vid start och sedan var 30:e minut. Den nya
 versionen laddas ner och **kontrolleras mot GitHubs SHA-256-checksumma** innan något
 installeras. På Windows och Linux startar appen om i den nya versionen när du inte
-skickar filer eller delar musen.
+skickar filer, delar musen eller skärmen och inte använder datorn just då. Varje
+Windows-version provstartas automatiskt innan den släpps.
 
 ---
 
@@ -130,7 +172,11 @@ skickar filer eller delar musen.
   faktiskt rör varandra.
 - **Musen sitter fast på fel dator:** tryck Esc tre gånger snabbt.
 - **Diagnostik:** `kvm-status.json` i appens supportmapp visar vad båda datorerna ser:
-  behörighet, anslutning, placering och de senaste händelserna. På macOS ligger den i
+  behörighet, anslutning, placering, version, varför appen senast stängdes, krascher
+  och de senaste händelserna.
+- **Svart skärm efter den virtuella skärmen (Windows):** tryck Windows+P, pil upp
+  fyra gånger och Enter (*Endast datorns skärm*). Appen ser också själv till att en
+  riktig skärm är på och är huvudskärm. På macOS ligger den i
   `~/Library/Application Support/se.omnidrop.omnidrop/`.
 
 ## Kända begränsningar

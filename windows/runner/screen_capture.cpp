@@ -123,6 +123,11 @@ void ScreenCapture::Run(int max_width, int fps) {
   HGDIOBJ full_original = nullptr;
   int full_w = 0, full_h = 0;
   int still_frames = 0;
+  // What was sent at normal quality since the picture was last made exact:
+  // once it stands still for a moment it goes again near-losslessly, so
+  // text is sharp while reading and moving stays fast.
+  RECT refine{0, 0, 0, 0};
+  auto last_lossy = std::chrono::steady_clock::now();
   std::vector<uint8_t> previous;
   auto last_key = std::chrono::steady_clock::now();
   std::vector<uint8_t> jpeg;
@@ -274,6 +279,28 @@ void ScreenCapture::Run(int max_width, int fps) {
                        static_cast<UINT>(x1 - x0), static_cast<UINT>(y1 - y0),
                        static_cast<UINT>(row), quality_, &jpeg)) {
           if (!on_frame_(jpeg, u, RECT{x0, y0, x1, y1}, w, h)) key_ = true;
+        }
+        if (key || refine.right <= refine.left) {
+          refine = RECT{x0, y0, x1, y1};
+        } else {
+          refine = RECT{std::min<LONG>(refine.left, x0),
+                        std::min<LONG>(refine.top, y0),
+                        std::max<LONG>(refine.right, x1),
+                        std::max<LONG>(refine.bottom, y1)};
+        }
+        last_lossy = now;
+      } else if (refine.right > refine.left &&
+                 now - last_lossy > std::chrono::milliseconds(250) &&
+                 previous.size() == bytes) {
+        const RECT r = refine;
+        refine = RECT{0, 0, 0, 0};
+        // Near-lossless (with full colour resolution): as sharp as PNG to
+        // the eye at a fraction of the size.
+        if (EncodeJpeg(factory, px + r.top * row + r.left * 4,
+                       static_cast<UINT>(r.right - r.left),
+                       static_cast<UINT>(r.bottom - r.top),
+                       static_cast<UINT>(row), 0.97f, &jpeg)) {
+          if (!on_frame_(jpeg, u, r, w, h)) key_ = true;
         }
       }
     }

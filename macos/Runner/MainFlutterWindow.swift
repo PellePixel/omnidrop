@@ -1204,6 +1204,11 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
   private var lastPB: CVPixelBuffer?
   private var lastRect = CGRect.null
   private var ticker: DispatchSourceTimer?
+  /// What was sent lossy (JPEG) since the picture was last made exact
+  /// (x0, y0, x1, y1): once it stands still it goes again near-losslessly,
+  /// so text is sharp while reading and moving stays fast.
+  private var refine: (Int, Int, Int, Int)?
+  private var lastLossy = Date.distantPast
 
   /// Called on main when the capture ended by itself (window closed…).
   var onStopped: (() -> Void)?
@@ -1326,7 +1331,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
   /// picture, the 10 s one and a new position when the display moved.
   private func startTicker() {
     let t = DispatchSource.makeTimerSource(queue: queue)
-    t.schedule(deadline: .now() + 1, repeating: 1)
+    t.schedule(deadline: .now() + 0.25, repeating: 0.25)
     t.setEventHandler { [weak self] in self?.tick() }
     locked { ticker = t }
     t.resume()
@@ -1334,14 +1339,57 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
 
   private func tick() {
     let moved = windowID == 0 && CGDisplayBounds(displayID) != locked({ lastRect })
+    var sharpen = false
     let pb: CVPixelBuffer? = locked {
       if stopped || pending || lastPB == nil { return nil }
       if moved { wantKey = true }
-      guard wantKey || Date().timeIntervalSince(lastKey) > 10 else { return nil }
+      if !wantKey, refine != nil, Date().timeIntervalSince(lastLossy) > 0.25 {
+        sharpen = true
+      } else {
+        guard wantKey || Date().timeIntervalSince(lastKey) > 10 else { return nil }
+      }
       pending = true
       return lastPB
     }
-    if let pb = pb { process(pb) }
+    guard let pb = pb else { return }
+    if sharpen { sendExact(pb) } else { process(pb) }
+  }
+
+  /// The still picture's lossy parts again, near-losslessly.
+  private func sendExact(_ pb: CVPixelBuffer) {
+    guard let (x0, y0, x1, y1) = locked({ refine }) else {
+      finishOne()
+      return
+    }
+    locked { refine = nil }
+    CVPixelBufferLockBaseAddress(pb, .readOnly)
+    defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+    let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+    guard x1 <= w, y1 <= h, x1 > x0, y1 > y0,
+      let space = CGColorSpace(name: CGColorSpace.sRGB)
+    else {
+      finishOne()
+      return
+    }
+    let image = CIImage(cvPixelBuffer: pb).cropped(
+      to: CGRect(x: x0, y: h - y1, width: x1 - x0, height: y1 - y0))
+    // Near-lossless JPEG: as sharp as PNG to the eye at a fraction of the
+    // size (a whole PNG screen is several MB).
+    guard
+      let png = ctx.jpegRepresentation(
+        of: image, colorSpace: space,
+        options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.97])
+    else {
+      finishOne()
+      return
+    }
+    let rect: CGRect = windowID == 0 ? CGDisplayBounds(displayID) : locked { bounds }
+    let patch = [x0, y0, x1 - x0, y1 - y0]
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      if !self.locked({ self.stopped }) { self.onFrame(png, rect, patch, w, h) }
+      self.queue.async { self.finishOne() }
+    }
   }
 
   func stop() {
@@ -1457,6 +1505,14 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     if key {
       lastKey = Date()
       locked { wantKey = false }
+    }
+    locked {
+      if key || refine == nil {
+        refine = (x0, y0, x1, y1)
+      } else if let r = refine {
+        refine = (min(r.0, x0), min(r.1, y0), max(r.2, x1), max(r.3, y1))
+      }
+      lastLossy = Date()
     }
     let rect: CGRect = windowID == 0
       ? CGDisplayBounds(displayID)  // it can move (arrangement changes)

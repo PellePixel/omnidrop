@@ -11,6 +11,7 @@ import 'app_state.dart';
 import 'autostart.dart';
 import 'chat_page.dart';
 import 'health.dart';
+import 'integration.dart';
 import 'core/discovery.dart';
 import 'core/secure_link.dart';
 import 'core/transfer.dart';
@@ -132,6 +133,49 @@ class _HomePageState extends State<HomePage> {
       );
     app.askUser = _askAccept;
     app.askPairing = _askPairing;
+    if (Integration.supported) {
+      final i = Integration(
+        app: app,
+        askApproval: _askIntegration,
+        chooseAndSend: _sendPaths,
+        entriesFromPaths: entriesFromPaths,
+      );
+      _integration = i;
+      _subs.add(i.changes.listen((_) => _refresh()));
+      unawaited(i.start());
+    }
+  }
+
+  Integration? _integration;
+
+  /// Another app on this Mac wants to use OmniDrop (asked once per app).
+  Future<bool> _askIntegration(String appName, String? bundleId) async {
+    if (!mounted) return false;
+    final res = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (c) => AlertDialog(
+        title: Text('”$appName” vill använda OmniDrop'),
+        content: Text(
+          'Appen vill kunna skicka filer och urklipp till dina enheter, '
+          'se vilka enheter som finns och följa överföringar.'
+          '${bundleId == null ? '\n\nAppen gick inte att identifiera, så du '
+                    'tillfrågas varje gång.' : '\n\n($bundleId) Du kan ta '
+                    'tillbaka det under Inställningar.'}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c, false),
+            child: const Text('Neka'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('Tillåt'),
+          ),
+        ],
+      ),
+    );
+    return res ?? false;
   }
 
   String? _extendOpen;
@@ -240,6 +284,7 @@ class _HomePageState extends State<HomePage> {
     for (final s in _subs) {
       unawaited(s.cancel());
     }
+    _integration?.dispose();
     super.dispose();
   }
 
@@ -400,6 +445,11 @@ class _HomePageState extends State<HomePage> {
       _snack('Inga filer i urklipp. $_copyHint');
       return;
     }
+    await _sendPaths(paths);
+  }
+
+  /// Asks which device gets [paths] (⌘V, the Services menu, other apps).
+  Future<void> _sendPaths(List<String> paths) async {
     final List<FileEntry> entries;
     try {
       entries = await entriesFromPaths(paths);
@@ -696,6 +746,24 @@ class _HomePageState extends State<HomePage> {
                       ),
                       if (Autostart.supported) const _AutostartRow(),
                       const _UpdateRow(),
+                      for (final e in _integration?.apps.entries ??
+                          const <MapEntry<String, bool>>[])
+                        ListTile(
+                          contentPadding: EdgeInsets.zero,
+                          leading: Icon(
+                            e.value ? Icons.link : Icons.link_off,
+                          ),
+                          title: Text(_integration!.names[e.key] ?? e.key),
+                          subtitle: Text(
+                            e.value
+                                ? 'Får använda OmniDrop'
+                                : 'Nekad – frågar inte igen',
+                          ),
+                          trailing: TextButton(
+                            onPressed: () => _integration!.forget(e.key),
+                            child: Text(e.value ? 'Ta bort' : 'Glöm'),
+                          ),
+                        ),
                     ],
                   ),
                 ),

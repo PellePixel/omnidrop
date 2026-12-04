@@ -35,6 +35,7 @@ class MainFlutterWindow: NSWindow {
     RegisterGeneratedPlugins(registry: flutterViewController)
 
     let messenger = flutterViewController.engine.binaryMessenger
+    Integration.shared.attach(messenger)
 
     // Gives Dart the file paths copied in Finder (⌘C). Flutter's own
     // Clipboard API only exposes text, which for Finder is just the names.

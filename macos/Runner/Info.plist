@@ -26,6 +26,37 @@
 	<string>$(PRODUCT_COPYRIGHT)</string>
 	<key>NSMainNibFile</key>
 	<string>MainMenu</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>se.omnidrop.omnidrop</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>omnidrop</string>
+			</array>
+		</dict>
+	</array>
+	<key>NSServices</key>
+	<array>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>Skicka med OmniDrop</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>sendWithOmniDrop</string>
+			<key>NSPortName</key>
+			<string>omnidrop</string>
+			<key>NSSendFileTypes</key>
+			<array>
+				<string>public.item</string>
+			</array>
+			<key>NSRequiredContext</key>
+			<dict/>
+		</dict>
+	</array>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

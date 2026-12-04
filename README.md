@@ -167,6 +167,55 @@ Windows-version provstartas automatiskt innan den släpps.
 
 ---
 
+## För andra Mac-appar
+
+Andra appar på Macen kan använda OmniDrop, till exempel en Touch Bar-app.
+
+**Första gången** en app öppnar en `omnidrop://`-länk frågar OmniDrop om
+appen får använda den (Tillåt/Neka). Svaret sparas per app (bundle-id) och
+kan tas tillbaka under OmniDrops inställningar. En app som inte går att
+identifiera tillfrågas varje gång. Nekas appen får den `se.omnidrop.result`
+med `ok = false` och `error = "denied"`. Mottagaren av en fil frågar som
+vanligt om den vill ta emot (om inte "Ta emot automatiskt" är på).
+
+Öppna länkarna med `NSWorkspace.OpenConfiguration` där `activates = false`,
+så att OmniDrop inte hoppar fram. OmniDrop visar sig bara när den måste
+fråga eller när användaren ska välja enhet.
+
+**Länkar** (alla tar en valfri `rid=` som kommer tillbaka i svaret):
+
+| Länk | Gör |
+|---|---|
+| `omnidrop://hello` | Ber om lov (första gången) och skickar enhetslistan. |
+| `omnidrop://open` | Visar OmniDrop. |
+| `omnidrop://send?file=/väg&file=/väg2&to=<enhet>` | Skickar filer eller mappar (absoluta sökvägar). Utan `to` väljer användaren enhet. |
+| `omnidrop://clipboard?to=<enhet>` | Skickar filer kopierade i Finder, annars texten i urklipp som meddelande (bara ihopkopplade enheter). |
+| `omnidrop://cancel?id=<överföring>` | Avbryter en överföring. |
+| `omnidrop://reveal?id=<överföring>` | Visar en mottagen överföring i Finder. |
+
+`<enhet>` är enhetens `id` från enhetslistan eller dess namn (exakt, utan
+hänsyn till stora och små bokstäver). Värden ska vara URL-kodade.
+
+**Notiser** (`DistributedNotificationCenter`, `object` = `"se.omnidrop.omnidrop"`).
+De skickas bara medan minst en app har lov, och innehåller aldrig filinnehåll:
+
+| Notis | `userInfo` |
+|---|---|
+| `se.omnidrop.result` | `action` String, `ok` Bool, `rid` String?, `error` String?, `transfer` String? |
+| `se.omnidrop.devices` | `devices` [{`id` String, `name` String, `os` String, `paired` Bool, `connected` Bool}] |
+| `se.omnidrop.transfer` | `id`, `title`, `direction` ("send"/"receive"), `device` String; `bytesDone`, `totalBytes` Int; `progress` Double 0–1; `status` ("waiting", "running", "done", "failed", "declined", "cancelled"); `error` String? |
+| `se.omnidrop.received` | `id`, `device`, `path` String; `files` [String] (högst 20); `count`, `totalBytes` Int |
+
+Felkoder i `error`: `denied`, `nofile`, `notfound`, `nodevice`, `empty`,
+`emptyclipboard`, `noto`, `notpaired`, `notdelivered`, `notransfer`,
+`unknown`, `failed`.
+
+Enhetslistan skickas när den ändras, efter `hello`, och när en app postar
+notisen `se.omnidrop.devices.request` (utan `userInfo`). `se.omnidrop.transfer`
+kommer när status ändras och högst var 250:e ms under en överföring.
+
+I Finder finns också **Tjänster → Skicka med OmniDrop** för markerade filer.
+
 ## Felsökning
 
 - **Musen kommer inte över:** öppna musikonen. En röd ruta förklarar vad som saknas

@@ -859,6 +859,20 @@ static bool LeftButtonDown() {
   return (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
 
+VOID CALLBACK InputController::FollowDrop(HWND, UINT, UINT_PTR id, DWORD) {
+  KillTimer(nullptr, id);
+  if (!g_instance || g_instance->remote_) return;
+  const POINT at = g_instance->follow_at_;
+  POINT cur = at;
+  if (g_instance->EnterRemote(cur)) {
+    g_instance->Emit(
+        EncodableMap{{EncodableValue("t"), EncodableValue("edge")},
+                     {EncodableValue("x"), EncodableValue(double(at.x))},
+                     {EncodableValue("y"), EncodableValue(double(at.y))},
+                     {EncodableValue("src"), EncodableValue("local")}});
+  }
+}
+
 LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,
                                             LPARAM lparam) {
   // The cursor never stays on the stand-in monitor: entering it means
@@ -894,12 +908,11 @@ LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,
           SetCursorPos(back.x, back.y);
           return CallNextHookEx(nullptr, code, wparam, lparam);
         }
-        POINT cur = m->pt;
-        if (g_instance->EnterRemote(cur)) g_instance->Emit(
-            EncodableMap{{EncodableValue("t"), EncodableValue("edge")},
-                         {EncodableValue("x"), EncodableValue(double(m->pt.x))},
-                         {EncodableValue("y"), EncodableValue(double(m->pt.y))},
-                         {EncodableValue("src"), EncodableValue("local")}});
+        // Not now: the window's own drag still holds the button until this
+        // release reaches it, and moving the cursor away (parking) would
+        // drag the window right back onto our screens.
+        g_instance->follow_at_ = m->pt;
+        SetTimer(nullptr, 0, 60, &InputController::FollowDrop);
       }
     }
   }

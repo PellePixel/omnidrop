@@ -1531,6 +1531,14 @@ final class ProxyWindow: NSWindow {
         bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue)
       canvas?.draw(img, in: CGRect(x: 0, y: 0, width: img.width, height: img.height))
     }
+    if let v = contentView, let l = v.layer, let c = canvas, c.width > 0 {
+      // A PC window has the PC's pixels; on a retina screen it is shown
+      // twice as large. Smooth scaling blurs every letter: an exact 2x
+      // with whole pixels looks as sharp as on a normal screen.
+      let r = v.bounds.width * backingScaleFactor / CGFloat(c.width)
+      l.magnificationFilter = r >= 1.9 && abs(r - r.rounded()) < 0.08 ? .nearest : .linear
+      l.minificationFilter = .trilinear
+    }
     (contentView as? ProxyView)?.layer?.contents = canvas?.makeImage()
   }
 }

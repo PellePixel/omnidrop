@@ -41,6 +41,9 @@ class InputController {
 
  private:
   static LRESULT CALLBACK MouseProc(int code, WPARAM wparam, LPARAM lparam);
+  // A window was dropped on the stand-in: cross after Windows has let go.
+  static VOID CALLBACK FollowDrop(HWND, UINT, UINT_PTR id, DWORD);
+  POINT follow_at_{0, 0};
   static LRESULT CALLBACK KeyboardProc(int code, WPARAM wparam, LPARAM lparam);
 
   void HandleCall(

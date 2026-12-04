@@ -104,6 +104,8 @@ class FakeBackend implements InputBackend {
   @override
   Future<void> stopWindowCapture(int id) async {}
   @override
+  Future<void> focusWindow(int id) async {}
+  @override
   Future<void> proxyShow(String key, List<double> rect, String title) async {}
   @override
   Future<void> proxyFrame(

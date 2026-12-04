@@ -461,6 +461,15 @@ void InputController::HandleCall(
     result->Success(EncodableValue(idle));
   } else if (name == "standInWindows") {
     result->Success(EncodableValue(StandInWindows()));
+  } else if (name == "focusWindow") {
+    // Keys typed into this window's copy on the other computer go to the
+    // front window here: make it this one.
+    const HWND hwnd = reinterpret_cast<HWND>(
+        static_cast<intptr_t>(static_cast<int64_t>(GetDouble(a, "id", 0))));
+    if (IsWindow(hwnd) && GetForegroundWindow() != hwnd) {
+      SetForegroundWindow(hwnd);
+    }
+    result->Success();
   } else if (name == "startWindowCapture") {
     const auto id = static_cast<int64_t>(GetDouble(a, "id", 0));
     const HWND hwnd = reinterpret_cast<HWND>(static_cast<intptr_t>(id));
@@ -801,6 +810,12 @@ bool InputController::EnsureRealScreen() {
   return true;
 }
 
+// Whether the (logical) left button is physically down right now.
+static bool LeftButtonDown() {
+  const int vk = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+  return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
+
 LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,
                                             LPARAM lparam) {
   // The cursor never stays on the stand-in monitor: entering it means
@@ -843,6 +858,9 @@ LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,
       wparam == WM_MOUSEMOVE) {
     const auto* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lparam);
     RECT vr;
+    // (A release missed while over there or during Ctrl+Alt+Del must not
+    // leave it "held".)
+    if (g_instance->lbutton_ && !LeftButtonDown()) g_instance->lbutton_ = false;
     if (!(m->flags & LLMHF_INJECTED) && g_instance->lbutton_ &&
         g_instance->armed_ && g_instance->CachedVirtualRect(&vr) &&
         PtInRect(&vr, m->pt)) {
@@ -852,9 +870,16 @@ LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,
     }
     if (!(m->flags & LLMHF_INJECTED) && g_instance->CachedVirtualRect(&vr) &&
         PtInRect(&vr, m->pt)) {
+      POINT cur;
+      GetCursorPos(&cur);
+      if (PtInRect(&vr, cur)) {
+        // Already there: put there by the other computer using a shared
+        // window, not a crossing. Our own mouse starts on our own screens.
+        const POINT back = g_instance->Inside(cur);
+        SetCursorPos(back.x, back.y);
+        return 1;
+      }
       if (g_instance->armed_) {
-        POINT cur;
-        GetCursorPos(&cur);
         if (g_instance->EnterRemote(cur)) g_instance->Emit(
             EncodableMap{{EncodableValue("t"), EncodableValue("edge")},
                          {EncodableValue("x"), EncodableValue(double(m->pt.x))},
@@ -866,6 +891,13 @@ LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,
   }
   if (code == HC_ACTION && g_instance && g_instance->remote_) {
     const auto* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lparam);
+    if ((m->flags & LLMHF_INJECTED) && wparam == WM_MOUSEMOVE) {
+      // The other computer uses a shared window here and moved the cursor:
+      // our own motion now counts from where it is.
+      std::lock_guard<std::mutex> lock(g_instance->mu_);
+      g_instance->park_ = m->pt;
+      g_instance->await_park_ = false;
+    }
     if (!(m->flags & LLMHF_INJECTED) && g_instance->OnRemoteMouse(wparam, m)) {
       return 1;  // swallow: the other computer gets it
     }
@@ -1017,6 +1049,10 @@ bool InputController::EnterRemote(POINT left_at) {
   }
   POINT cur;
   GetCursorPos(&cur);
+  // Crossed by dropping a window on the stand-in: park on a real screen
+  // (its scaling, and not over the dropped window).
+  RECT vr;
+  if (CachedVirtualRect(&vr) && PtInRect(&vr, cur)) cur = Inside(cur);
   HMONITOR mon = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
   MONITORINFO mi{sizeof(mi)};
   GetMonitorInfoW(mon, &mi);
@@ -1042,6 +1078,7 @@ bool InputController::EnterRemote(POINT left_at) {
 void InputController::StopRemote(POINT at) {
   std::lock_guard<std::mutex> once(remote_mu_);
   remote_ = false;
+  lbutton_ = LeftButtonDown();
   if (cursor_hidden_.exchange(false)) RestoreSystemCursors();
   POINT p = Inside(at);
   SetCursorPos(p.x, p.y);

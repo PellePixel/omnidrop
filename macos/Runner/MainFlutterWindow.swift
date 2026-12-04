@@ -266,6 +266,9 @@ final class InputController {
       case "startWindowCapture":
         self.startWindowCapture(
           id: a["id"] as? Int ?? 0, maxWidth: a["maxWidth"] as? Int ?? 2560, result: result)
+      case "focusWindow":
+        self.focusWindow(id: a["id"] as? Int ?? 0)
+        result(nil)
       case "stopWindowCapture":
         self.stopCapture(key: "w\(a["id"] as? Int ?? 0)")
         result(nil)
@@ -870,6 +873,19 @@ final class InputController {
     s.onStopped = { [weak self] in self?.emit(["t": "captureStopped", "id": key]) }
     streamers[key] = s
     s.start { err in result(err) }
+  }
+
+  /// Keys typed into this window's copy elsewhere go to the front app here:
+  /// make it the app that owns the window.
+  private func focusWindow(id: Int) {
+    guard
+      let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(id))
+        as? [[String: Any]],
+      let pid = info.first?[kCGWindowOwnerPID as String] as? pid_t,
+      pid != ProcessInfo.processInfo.processIdentifier,
+      NSWorkspace.shared.frontmostApplication?.processIdentifier != pid
+    else { return }
+    NSRunningApplication(processIdentifier: pid)?.activate()
   }
 
   /// Shows another computer's window here, at [rect] (top-left origin).

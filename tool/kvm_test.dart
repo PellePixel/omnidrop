@@ -125,6 +125,8 @@ class FakeBackend implements InputBackend {
   Future<void> stopWindowCapture(int id) async =>
       calls.add('stopWindowCapture $id');
   @override
+  Future<void> focusWindow(int id) async => calls.add('focusWindow $id');
+  @override
   Future<void> proxyShow(String key, List<double> rect, String title) async =>
       calls.add(
         'proxyShow $key ${rect.map((v) => v.round()).join(',')} $title',

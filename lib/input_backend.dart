@@ -278,6 +278,15 @@ class ChannelInputBackend implements InputBackend {
   }
 
   @override
+  Future<void> focusWindow(int id) async {
+    try {
+      await _ch.invokeMethod('focusWindow', {'id': id});
+    } on Object {
+      // older app shell: keys go to the front window as before
+    }
+  }
+
+  @override
   Future<void> stopWindowCapture(int id) async {
     try {
       await _ch.invokeMethod('stopWindowCapture', {'id': id});
@@ -420,6 +429,8 @@ class NullInputBackend implements InputBackend {
       'stöds inte';
   @override
   Future<void> stopWindowCapture(int id) async {}
+  @override
+  Future<void> focusWindow(int id) async {}
   @override
   Future<void> proxyShow(String key, List<double> rect, String title) async {}
   @override

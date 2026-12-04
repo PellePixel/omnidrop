@@ -116,6 +116,10 @@ abstract class InputBackend {
       'stöds inte';
   Future<void> stopWindowCapture(int id) async {}
 
+  /// Brings our window [id] to the front, so typing in its copy on the
+  /// other computer goes into it.
+  Future<void> focusWindow(int id) async {}
+
   /// Shows another computer's window here as a window of its own ([rect]
   /// in our coordinates). Input in it arrives as {t: wev, key, k: ptr|btn|
   /// wheel|key, fx, fy, b, d, dx, dy, code}.
@@ -913,6 +917,7 @@ class KvmService {
           final hid = remapModifiers(m['hid'] as int, fromOs: os, toOs: myOs);
           final code = fromHid(myOs, hid);
           if (code != null) {
+            if (m['d'] == true) await backend.focusWindow(id);
             await _pressKey(peer(from), code, m['d'] as bool, window: true);
           }
         }

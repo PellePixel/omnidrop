@@ -340,10 +340,11 @@ class FrameFlow {
   bool take(bool whole, void Function() askKey) {
     final now = DateTime.now().millisecondsSinceEpoch;
     if (inFlight >= maxInFlight) {
-      // No room: if the viewer needed this one, it will need a whole one,
-      // but asking now would only add a big picture to the queue (and
-      // make it worse). Asked for once there is room again.
-      if (!whole || needKey) needKey = true;
+      // No room: the sender already counts this picture as sent, so the
+      // viewer needs a whole one (even if this one was whole), but asking
+      // now would only add a big picture to the queue. Asked for once
+      // there is room again.
+      needKey = true;
       return false;
     }
     if (whole) {

@@ -868,7 +868,6 @@ final class InputController {
       ])
     }
     s.onStopped = { [weak self] in self?.emit(["t": "captureStopped", "id": key]) }
-    s.onStopped = { [weak self] in self?.emit(["t": "captureStopped", "id": key]) }
     streamers[key] = s
     s.start { err in result(err) }
   }
@@ -928,6 +927,8 @@ final class InputController {
         "px": patch, "pw": pw, "ph": ph,
       ])
     }
+    // Stopped by the system (sleep, display change): Dart starts it again.
+    s.onStopped = { [weak self] in self?.emit(["t": "captureStopped", "id": key]) }
     streamers[key] = s
     s.start { err in result(err) }
   }
@@ -1047,6 +1048,11 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
   // Capture queue only. The last picture sent, to find what changed.
   private var previous = Data()
   private var lastKey = Date.distantPast
+  /// The last whole picture from the system, to send again when nothing
+  /// changes (a still screen gives no new pictures).
+  private var lastPB: CVPixelBuffer?
+  private var lastRect = CGRect.null
+  private var ticker: DispatchSourceTimer?
 
   /// Called on main when the capture ended by itself (window closed…).
   var onStopped: (() -> Void)?
@@ -1096,7 +1102,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(self.fps))
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.showsCursor = false
-        cfg.queueDepth = 3
+        cfg.queueDepth = 5
         self.begin(SCContentFilter(desktopIndependentWindow: win), cfg, finish)
         return
       }
@@ -1130,7 +1136,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
       cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(self.fps))
       cfg.pixelFormat = kCVPixelFormatType_32BGRA
       cfg.showsCursor = true
-      cfg.queueDepth = 3
+      cfg.queueDepth = 5
       self.begin(SCContentFilter(display: display, excludingWindows: []), cfg, finish)
     }
   }
@@ -1155,6 +1161,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
       finish("Skärmfångsten stoppades")
       return
     }
+    startTicker()
     s.startCapture { [weak self] err in
       // Stopped while starting: stop it now.
       if let self = self, self.locked({ self.stopped }) { s.stopCapture { _ in } }
@@ -1162,10 +1169,35 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
   }
 
+  /// Once a second: a still screen still gets its asked-for whole
+  /// picture, the 10 s one and a new position when the display moved.
+  private func startTicker() {
+    let t = DispatchSource.makeTimerSource(queue: queue)
+    t.schedule(deadline: .now() + 1, repeating: 1)
+    t.setEventHandler { [weak self] in self?.tick() }
+    locked { ticker = t }
+    t.resume()
+  }
+
+  private func tick() {
+    let moved = windowID == 0 && CGDisplayBounds(displayID) != locked({ lastRect })
+    let pb: CVPixelBuffer? = locked {
+      if stopped || pending || lastPB == nil { return nil }
+      if moved { wantKey = true }
+      guard wantKey || Date().timeIntervalSince(lastKey) > 10 else { return nil }
+      pending = true
+      return lastPB
+    }
+    if let pb = pb { process(pb) }
+  }
+
   func stop() {
     let s: SCStream? = locked {
       stopped = true
       latest = nil
+      lastPB = nil
+      ticker?.cancel()
+      ticker = nil
       defer { stream = nil }
       return stream
     }
@@ -1199,7 +1231,10 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
 
   /// Capture queue: finds what changed, encodes it and hands it to main.
   private func process(_ pb: CVPixelBuffer) {
-    let (wanted, q) = locked { (wantKey, quality) }
+    let (wanted, q) = locked { () -> (Bool, Double) in
+      if !stopped { lastPB = pb }
+      return (wantKey, quality)
+    }
     var key = wanted || Date().timeIntervalSince(lastKey) > 10
     CVPixelBufferLockBaseAddress(pb, .readOnly)
     defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
@@ -1273,6 +1308,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     let rect: CGRect = windowID == 0
       ? CGDisplayBounds(displayID)  // it can move (arrangement changes)
       : locked { bounds }
+    locked { lastRect = rect }
     let patch = [x0, y0, x1 - x0, y1 - y0]
     DispatchQueue.main.async { [weak self] in
       guard let self = self else { return }

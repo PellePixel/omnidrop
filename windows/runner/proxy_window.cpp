@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstring>
 
+using flutter::EncodableList;
 using flutter::EncodableMap;
 using flutter::EncodableValue;
 

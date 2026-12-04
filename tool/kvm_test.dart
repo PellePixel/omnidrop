@@ -461,6 +461,20 @@ Future<void> main() async {
     gotMsg?['from'] == 'bbb',
     'avsändaren är den länken säger, inte texten',
   );
+  // An older version never answers with a receipt: sent counts as sent.
+  b.peer('aaa').receipts = false;
+  final sw = Stopwatch()..start();
+  final toOld = await b.sendSecure('aaa', {
+    't': 'msg',
+    'id': 'm2',
+    'name': 'PC',
+    'text': 'till en äldre version',
+  });
+  check(
+    toOld && sw.elapsedMilliseconds < 2000,
+    'till en äldre version: räknas som skickat direkt',
+  );
+  b.peer('aaa').receipts = true;
 
   // 9b2. Only the changed part of the screen is sent.
   ma.calls.clear();

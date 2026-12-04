@@ -37,6 +37,13 @@ Future<void> main() async {
       return AppExitResponse.exit;
     },
   );
+  // Ended by the system or another program (logout, kill): not a crash.
+  if (Platform.isMacOS || Platform.isLinux) {
+    ProcessSignal.sigterm.watch().listen((_) {
+      Health.instance.exiting('avslutad av systemet');
+      exit(0);
+    });
+  }
   FlutterError.onError = (d) {
     Health.instance.error(d.exception, d.stack);
     FlutterError.presentError(d);

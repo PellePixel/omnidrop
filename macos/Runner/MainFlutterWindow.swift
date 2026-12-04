@@ -662,10 +662,24 @@ final class InputController {
     var n: UInt32 = 0
     CGGetActiveDisplayList(16, &ids, &n)
     let others = ids.prefix(Int(n)).filter { $0 != id && !virtualIDs.contains($0) }
-    let bottom = others.map { CGDisplayBounds($0).maxY }.max() ?? 0
+      .map { CGDisplayBounds($0) }
+    let all = others.reduce(CGRect.null) { $0.union($1) }
     let main = CGDisplayBounds(CGMainDisplayID())
     let me = CGDisplayBounds(id)
-    let want = CGPoint(x: (main.midX - me.width / 2).rounded(), y: bottom)
+    // Below, above, right, left of everything we have: the first side where
+    // no other computer is placed and no stand-in display stands (else the
+    // mouse would go to the phone instead of that computer).
+    let blocked = peerRects + virtualIDs.map { CGDisplayBounds($0) }
+    let candidates = [
+      CGPoint(x: (main.midX - me.width / 2).rounded(), y: all.maxY),
+      CGPoint(x: (main.midX - me.width / 2).rounded(), y: all.minY - me.height),
+      CGPoint(x: all.maxX, y: (main.midY - me.height / 2).rounded()),
+      CGPoint(x: all.minX - me.width, y: (main.midY - me.height / 2).rounded()),
+    ]
+    let want = candidates.first { o in
+      let r = CGRect(origin: o, size: me.size).insetBy(dx: 1, dy: 1)
+      return !blocked.contains { $0.intersects(r) }
+    } ?? candidates[0]
     if me.origin == want { return }
     var cfg: CGDisplayConfigRef?
     guard CGBeginDisplayConfiguration(&cfg) == .success else { return }

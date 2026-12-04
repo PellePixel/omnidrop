@@ -7,6 +7,7 @@
 #include <shellscalingapi.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -385,11 +386,27 @@ void InputController::HandleCall(
                    EncodableValue(static_cast<double>(r.right - r.left)),
                    EncodableValue(static_cast<double>(r.bottom - r.top))})}});
         },
-        [this, ext]() {
+        [this, ext, key, gone_since = std::chrono::steady_clock::time_point{},
+         told = false]() mutable {
           RECT u{0, 0, 0, 0};
           if (!ext.empty()) {
-            ExtRect(ext, &u);
-            return u;
+            if (ExtRect(ext, &u)) {
+              gone_since = {};
+              return u;
+            }
+            // Its monitor went away (driver reset, display change): after a
+            // while tell Dart, which starts it again or tells the viewer,
+            // instead of a picture that never changes.
+            const auto now = std::chrono::steady_clock::now();
+            if (gone_since == std::chrono::steady_clock::time_point{}) {
+              gone_since = now;
+            } else if (!told && now - gone_since > std::chrono::seconds(3)) {
+              told = true;
+              Emit(EncodableMap{
+                  {EncodableValue("t"), EncodableValue("captureStopped")},
+                  {EncodableValue("id"), EncodableValue(key)}});
+            }
+            return RECT{0, 0, 0, 0};
           }
           bool first = true;
           for (const RECT& r : Monitors()) {

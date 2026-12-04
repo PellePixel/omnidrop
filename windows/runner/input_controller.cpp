@@ -461,6 +461,27 @@ void InputController::HandleCall(
     result->Success(EncodableValue(idle));
   } else if (name == "standInWindows") {
     result->Success(EncodableValue(StandInWindows()));
+  } else if (name == "bringBackWindow") {
+    // Its computer is gone: from the stand-in back onto our own screens.
+    const HWND hwnd = reinterpret_cast<HWND>(
+        static_cast<intptr_t>(static_cast<int64_t>(GetDouble(a, "id", 0))));
+    RECT wr, vr;
+    if (IsWindow(hwnd) && GetWindowRect(hwnd, &wr) && CachedVirtualRect(&vr) &&
+        PtInRect(&vr, POINT{(wr.left + wr.right) / 2,
+                            (wr.top + wr.bottom) / 2})) {
+      if (IsZoomed(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+      GetWindowRect(hwnd, &wr);
+      MONITORINFO mi{sizeof(mi)};
+      GetMonitorInfoW(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY),
+                      &mi);
+      const RECT& work = mi.rcWork;
+      const LONG w = std::min<LONG>(wr.right - wr.left, work.right - work.left);
+      const LONG h = std::min<LONG>(wr.bottom - wr.top, work.bottom - work.top);
+      SetWindowPos(hwnd, nullptr, work.left + (work.right - work.left - w) / 2,
+                   work.top + (work.bottom - work.top - h) / 2, w, h,
+                   SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    result->Success();
   } else if (name == "focusWindow") {
     // Keys typed into this window's copy on the other computer go to the
     // front window here: make it this one.

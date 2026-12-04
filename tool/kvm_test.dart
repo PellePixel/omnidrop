@@ -7,6 +7,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:omnidrop/core/keymap.dart';
 import 'package:omnidrop/core/kvm.dart';
 import 'package:omnidrop/core/secure_link.dart';
 import 'package:omnidrop/core/wire.dart';
@@ -126,6 +127,9 @@ class FakeBackend implements InputBackend {
       calls.add('stopWindowCapture $id');
   @override
   Future<void> focusWindow(int id) async => calls.add('focusWindow $id');
+  @override
+  Future<void> bringBackWindow(int id) async =>
+      calls.add('bringBackWindow $id');
   @override
   Future<void> proxyShow(String key, List<double> rect, String title) async =>
       calls.add(
@@ -620,6 +624,17 @@ Future<void> main() async {
     'klick i fönstret på PC:n hamnar i fönstret på Macen',
   );
   await until(() => ma.calls.contains('button 0 true'), 'och klickar där');
+  mb.fire({
+    't': 'wev',
+    'key': 'aaa|42',
+    'k': 'key',
+    'code': fromHid(b.myOs, 4), // A
+    'd': true,
+  });
+  await until(
+    () => ma.calls.contains('focusWindow 42'),
+    'tangenter i fönstret på PC:n går till just det fönstret på Macen',
+  );
   mb.fire({'t': 'wev', 'key': 'aaa|42', 'k': 'ptr', 'fx': 5.0, 'fy': -3.0});
   final ex = (pr[0] + 10 + 399).round(), ey = (pr[1] + 1037).round();
   await until(

@@ -116,6 +116,10 @@ abstract class InputBackend {
       'stöds inte';
   Future<void> stopWindowCapture(int id) async {}
 
+  /// Moves our window [id] off a stand-in display back onto our own
+  /// screens (the computer it was shown on is gone).
+  Future<void> bringBackWindow(int id) async {}
+
   /// Brings our window [id] to the front, so typing in its copy on the
   /// other computer goes into it.
   Future<void> focusWindow(int id) async {}
@@ -2358,14 +2362,31 @@ class KvmService {
   /// it: gone with the link.
   Future<void> _cleanUpAfter(String peerId) async {
     await _closeProxiesOf(peerId);
+    final ours = <int>[];
     for (final e in shared.entries.toList()) {
       if (e.value.peer == peerId) {
         shared.remove(e.key);
+        ours.add(e.key);
         await backend.stopWindowCapture(e.key);
       }
     }
+    // Still gone after a while: our windows that were over there would
+    // stay on a display nobody sees. Bring them back here.
+    if (ours.isNotEmpty) {
+      Timer(windowRescueDelay, () async {
+        if (peer(peerId).connected) return; // back: shared again by a scan
+        for (final id in ours) {
+          _log('fönster $id tas tillbaka från ${_name(peerId)}');
+          await backend.bringBackWindow(id);
+        }
+      });
+    }
     await _updateCapture();
   }
+
+  /// How long a computer may be gone before our windows shown there come
+  /// back to our own screens.
+  Duration windowRescueDelay = const Duration(seconds: 60);
 
   /// Back to idle: our cursor shows here again, nothing stays held.
   Future<void> _dropRole() async {

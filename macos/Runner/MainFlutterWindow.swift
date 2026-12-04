@@ -266,6 +266,9 @@ final class InputController {
       case "startWindowCapture":
         self.startWindowCapture(
           id: a["id"] as? Int ?? 0, maxWidth: a["maxWidth"] as? Int ?? 2560, result: result)
+      case "bringBackWindow":
+        self.bringBackWindow(id: a["id"] as? Int ?? 0)
+        result(nil)
       case "focusWindow":
         self.focusWindow(id: a["id"] as? Int ?? 0)
         result(nil)
@@ -873,6 +876,45 @@ final class InputController {
     s.onStopped = { [weak self] in self?.emit(["t": "captureStopped", "id": key]) }
     streamers[key] = s
     s.start { err in result(err) }
+  }
+
+  /// Its computer is gone: moves window [id] from a stand-in display back
+  /// onto the main screen (Accessibility, matched by its frame).
+  private func bringBackWindow(id: Int) {
+    guard AXIsProcessTrusted(),
+      let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(id))
+        as? [[String: Any]])?.first,
+      let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+      let bd = info[kCGWindowBounds as String] as? NSDictionary,
+      let r = CGRect(dictionaryRepresentation: bd as CFDictionary)
+    else { return }
+    let mid = CGPoint(x: r.midX, y: r.midY)
+    guard virtualIDs.contains(where: { CGDisplayBounds($0).contains(mid) }) else { return }
+    let app = AXUIElementCreateApplication(pid)
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
+      let windows = value as? [AXUIElement]
+    else { return }
+    let main = CGDisplayBounds(CGMainDisplayID())
+    for w in windows {
+      var pos = CGPoint.zero, size = CGSize.zero
+      var pv: CFTypeRef?, sv: CFTypeRef?
+      guard AXUIElementCopyAttributeValue(w, kAXPositionAttribute as CFString, &pv) == .success,
+        AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &sv) == .success,
+        let pAX = pv, let sAX = sv,
+        AXValueGetValue(pAX as! AXValue, .cgPoint, &pos),
+        AXValueGetValue(sAX as! AXValue, .cgSize, &size),
+        abs(pos.x - r.minX) < 2, abs(pos.y - r.minY) < 2,
+        abs(size.width - r.width) < 2, abs(size.height - r.height) < 2
+      else { continue }
+      var to = CGPoint(
+        x: main.minX + max(0, (main.width - size.width) / 2),
+        y: main.minY + max(30, (main.height - size.height) / 2))
+      if let v = AXValueCreate(.cgPoint, &to) {
+        AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, v)
+      }
+      return
+    }
   }
 
   /// Keys typed into this window's copy elsewhere go to the front app here:

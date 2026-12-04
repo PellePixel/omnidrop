@@ -1548,7 +1548,7 @@ class KvmService {
       ..rect = rect
       ..placed = placed
       ..origin = myId
-      ..layoutTime = placed ? DateTime.now().millisecondsSinceEpoch : 0;
+      ..layoutTime = placed ? _nextLayoutTime() : 0;
     persist();
     _log('placering av ${p.name}: ${_fmt(rect)}${placed ? '' : ' (standard)'}');
     await _applyVirtual();
@@ -1632,6 +1632,16 @@ class KvmService {
         'origins': origins,
       });
     }
+  }
+
+  /// A time later than every placement we know: two placements in the same
+  /// millisecond must still be told apart (the later must win everywhere).
+  int _nextLayoutTime() {
+    var t = DateTime.now().millisecondsSinceEpoch;
+    for (final p in pairs.values) {
+      if (p.layoutTime >= t) t = p.layoutTime + 1;
+    }
+    return t;
   }
 
   static String _fmt(List<double> r) => r.map((v) => v.round()).join(',');

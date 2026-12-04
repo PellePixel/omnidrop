@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cwchar>
 #include <limits>
 
 namespace {
@@ -482,6 +483,25 @@ void InputController::HandleCall(
                    SWP_NOZORDER | SWP_NOACTIVATE);
     }
     result->Success();
+  } else if (name == "moveWindow") {
+    // Its copy on the other computer was dragged: the real window goes to
+    // the same place ([x],[y]: top-left of its visible frame).
+    const HWND hwnd = reinterpret_cast<HWND>(
+        static_cast<intptr_t>(static_cast<int64_t>(GetDouble(a, "id", 0))));
+    if (IsWindow(hwnd)) {
+      if (IsZoomed(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+      RECT wr{}, fr{};
+      GetWindowRect(hwnd, &wr);
+      if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &fr,
+                                       sizeof(fr)))) {
+        fr = wr;
+      }
+      const LONG x = static_cast<LONG>(GetDouble(a, "x", 0)) - (fr.left - wr.left);
+      const LONG y = static_cast<LONG>(GetDouble(a, "y", 0)) - (fr.top - wr.top);
+      SetWindowPos(hwnd, nullptr, x, y, 0, 0,
+                   SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    result->Success();
   } else if (name == "focusWindow") {
     // Keys typed into this window's copy on the other computer go to the
     // front window here: make it this one.
@@ -859,7 +879,13 @@ LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,
         RECT wr{};
         DWORD owner = 0;
         if (under) GetWindowThreadProcessId(under, &owner);
-        const bool window_there = under && owner != GetCurrentProcessId() &&
+        wchar_t cls[64] = L"";
+        if (under) GetClassNameW(under, cls, 64);
+        // Ours only if it is a copy of the other computer's window being
+        // dragged back there (not OmniDrop's own window).
+        const bool ours_ok = wcscmp(cls, L"OmniDropRemoteWindow") == 0;
+        const bool window_there = under &&
+                                  (owner != GetCurrentProcessId() || ours_ok) &&
                                   GetWindowRect(under, &wr) &&
                                   PtInRect(&vr, POINT{(wr.left + wr.right) / 2,
                                                       (wr.top + wr.bottom) / 2});

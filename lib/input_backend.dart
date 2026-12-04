@@ -287,6 +287,15 @@ class ChannelInputBackend implements InputBackend {
   }
 
   @override
+  Future<void> moveWindow(int id, double x, double y) async {
+    try {
+      await _ch.invokeMethod('moveWindow', {'id': id, 'x': x, 'y': y});
+    } on Object catch (e, st) {
+      Health.instance.error('moveWindow: $e', st);
+    }
+  }
+
+  @override
   Future<void> focusWindow(int id) async {
     try {
       await _ch.invokeMethod('focusWindow', {'id': id});
@@ -440,6 +449,8 @@ class NullInputBackend implements InputBackend {
   Future<void> stopWindowCapture(int id) async {}
   @override
   Future<void> focusWindow(int id) async {}
+  @override
+  Future<void> moveWindow(int id, double x, double y) async {}
   @override
   Future<void> bringBackWindow(int id) async {}
   @override

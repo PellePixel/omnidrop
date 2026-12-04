@@ -269,6 +269,11 @@ final class InputController {
       case "startWindowCapture":
         self.startWindowCapture(
           id: a["id"] as? Int ?? 0, maxWidth: a["maxWidth"] as? Int ?? 2560, result: result)
+      case "moveWindow":
+        self.moveWindow(
+          id: a["id"] as? Int ?? 0,
+          to: CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0))
+        result(nil)
       case "bringBackWindow":
         self.bringBackWindow(id: a["id"] as? Int ?? 0)
         result(nil)
@@ -400,7 +405,7 @@ final class InputController {
             guard let self = self, !self.remote else { return }
             // Only follow a window that was really dropped there (not a
             // text selection or slider drag): else come back to our screens.
-            if self.standInWindows().isEmpty {
+            if self.standInWindows().isEmpty && !self.proxyOnStandIn() {
               CGWarpMouseCursorPosition(self.inside(at))
               CGAssociateMouseAndMouseCursorPosition(1)
               return
@@ -891,6 +896,56 @@ final class InputController {
     s.onStopped = { [weak self] in self?.emit(["t": "captureStopped", "id": key]) }
     streamers[key] = s
     s.start { err in result(err) }
+  }
+
+  /// A copy of another computer's window was dropped on a stand-in
+  /// display (dragged back there): the cursor follows it over.
+  private func proxyOnStandIn() -> Bool {
+    let h = NSScreen.screens.first?.frame.height ?? 0
+    return proxies.values.contains { w in
+      let mid = CGPoint(x: w.frame.midX, y: h - w.frame.midY)
+      return virtualIDs.contains(where: { CGDisplayBounds($0).contains(mid) })
+    }
+  }
+
+  /// Its copy on another computer was dragged: our window [id] goes to the
+  /// same place ([to]: top-left, global coordinates).
+  private func moveWindow(id: Int, to: CGPoint) {
+    guard let (w, _) = axWindow(id: id) else { return }
+    var p = to
+    if let v = AXValueCreate(.cgPoint, &p) {
+      AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, v)
+    }
+  }
+
+  /// The Accessibility element of window [id] (matched by its frame).
+  private func axWindow(id: Int) -> (AXUIElement, CGSize)? {
+    guard AXIsProcessTrusted(),
+      let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(id))
+        as? [[String: Any]])?.first,
+      let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+      let bd = info[kCGWindowBounds as String] as? NSDictionary,
+      let r = CGRect(dictionaryRepresentation: bd as CFDictionary)
+    else { return nil }
+    let app = AXUIElementCreateApplication(pid)
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
+      let windows = value as? [AXUIElement]
+    else { return nil }
+    for w in windows {
+      var pos = CGPoint.zero, size = CGSize.zero
+      var pv: CFTypeRef?, sv: CFTypeRef?
+      guard AXUIElementCopyAttributeValue(w, kAXPositionAttribute as CFString, &pv) == .success,
+        AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &sv) == .success,
+        let pAX = pv, let sAX = sv,
+        AXValueGetValue(pAX as! AXValue, .cgPoint, &pos),
+        AXValueGetValue(sAX as! AXValue, .cgSize, &size),
+        abs(pos.x - r.minX) < 2, abs(pos.y - r.minY) < 2,
+        abs(size.width - r.width) < 2, abs(size.height - r.height) < 2
+      else { continue }
+      return (w, size)
+    }
+    return nil
   }
 
   /// Its computer is gone: moves window [id] from a stand-in display back
@@ -1529,7 +1584,11 @@ final class ProxyView: NSView {
   override func mouseDragged(with e: NSEvent) {
     if dragging, let w = window {
       let m = NSEvent.mouseLocation
-      w.setFrameOrigin(NSPoint(x: windowFrom.x + m.x - dragFrom.x, y: windowFrom.y + m.y - dragFrom.y))
+      if abs(m.x - dragFrom.x) > 3 || abs(m.y - dragFrom.y) > 3 { moved = true }
+      if moved {
+        w.setFrameOrigin(NSPoint(x: windowFrom.x + m.x - dragFrom.x, y: windowFrom.y + m.y - dragFrom.y))
+      }
+      return
     }
     pointer(e)
   }
@@ -1537,6 +1596,7 @@ final class ProxyView: NSView {
   override func otherMouseDragged(with e: NSEvent) { pointer(e) }
   /// Dragged by its title bar: moves right here with the mouse.
   private(set) var dragging = false
+  private var moved = false
   private var dragFrom = NSPoint.zero
   private var windowFrom = NSPoint.zero
 
@@ -1545,14 +1605,33 @@ final class ProxyView: NSView {
     window?.makeFirstResponder(self)
     let p = convert(e.locationInWindow, from: nil)
     if p.y > bounds.height - 32, let w = window {  // the title bar strip
+      // A drag moves the window (here, and the real one over there when
+      // dropped); a click without moving still goes over (tabs).
       dragging = true
+      moved = false
       dragFrom = NSEvent.mouseLocation
       windowFrom = w.frame.origin
+      return
     }
     button(e, 0, true)
   }
   override func mouseUp(with e: NSEvent) {
-    dragging = false
+    if dragging {
+      dragging = false
+      if moved, let f = window?.frame {
+        // Where it was dropped (top-left origin) – maybe back on its own
+        // computer's stand-in display: that computer moves the real one.
+        let h = NSScreen.screens.first?.frame.height ?? 0
+        emit([
+          "t": "wev", "key": key, "k": "moved",
+          "rect": [f.minX, h - f.maxY, f.width, f.height],
+        ])
+      } else {
+        button(e, 0, true)
+        button(e, 0, false)
+      }
+      return
+    }
     button(e, 0, false)
   }
   override func rightMouseDown(with e: NSEvent) { button(e, 1, true) }

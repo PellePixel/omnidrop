@@ -39,6 +39,8 @@ class ProxyWindows {
     int h = 0;
     // Dragged by its title bar: it follows the mouse right here.
     bool dragging = false;
+    // The mouse really moved (a drag, not a click on a tab up there).
+    bool moved = false;
     POINT drag_from{0, 0};
     POINT window_from{0, 0};
   };

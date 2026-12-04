@@ -120,6 +120,10 @@ abstract class InputBackend {
   /// screens (the computer it was shown on is gone).
   Future<void> bringBackWindow(int id) async {}
 
+  /// Moves our window [id] so its visible frame's top-left is at [x],[y]
+  /// (its copy on another computer was dragged there).
+  Future<void> moveWindow(int id, double x, double y) async {}
+
   /// Brings our window [id] to the front, so typing in its copy on the
   /// other computer goes into it.
   Future<void> focusWindow(int id) async {}
@@ -704,6 +708,9 @@ class KvmService {
 
   /// Other computers' windows shown here ('peer|id').
   final _proxies = <String>{};
+
+  /// Where each copy's window really is (last update), and its title.
+  final _proxyRect = <String, (List<double>, String)>{};
   bool get peersShowingWindows => _proxies.isNotEmpty;
   bool _scanBusy = false;
 
@@ -892,6 +899,22 @@ class KvmService {
           'dx': e['dx'],
           'dy': e['dy'],
         });
+      case 'moved':
+        // Its copy was dragged here: the real window goes to the same
+        // place over there (back on its own screens when dropped on the
+        // stand-in for that computer). Its updates then move the copy.
+        final r = [for (final v in e['rect'] as List) (v as num).toDouble()];
+        final there = _toPeerRect(from, r);
+        _log('fönstret flyttas på ${_name(from)}');
+        await link.send({'t': 'wmove', 'id': id, 'x': there[0], 'y': there[1]});
+        // Nothing came of it (an older version, no permission there): the
+        // copy goes back to where the window really is.
+        Timer(const Duration(seconds: 3), () {
+          final last = _proxyRect[key];
+          if (_proxies.contains(key) && last != null) {
+            unawaited(backend.proxyShow(key, last.$1, last.$2));
+          }
+        });
       case 'key':
         final hid = toHid(myOs, e['code'] as int);
         if (hid != null) {
@@ -903,6 +926,7 @@ class KvmService {
   Future<void> _closeProxiesOf(String from) async {
     for (final k in _proxies.where((k) => k.startsWith('$from|')).toList()) {
       _proxies.remove(k);
+      _proxyRect.remove(k);
       await backend.proxyClose(k);
     }
   }
@@ -916,9 +940,10 @@ class KvmService {
         if (_proxies.add(key)) {
           _log('visar fönstret "${m['title']}" från ${_name(from)}');
         }
-        await backend.proxyShow(key, [
-          for (final v in m['rect'] as List) (v as num).toDouble(),
-        ], m['title'] as String? ?? '');
+        final rect = [for (final v in m['rect'] as List) (v as num).toDouble()];
+        final title = m['title'] as String? ?? '';
+        _proxyRect[key] = (rect, title);
+        await backend.proxyShow(key, rect, title);
       case 'wframe':
         if (_proxies.contains(key)) {
           final pw = (m['pw'] as num?)?.toInt();
@@ -932,8 +957,17 @@ class KvmService {
         await peer(from).link?.send({'t': 'wack', 'id': id});
       case 'wclose':
         _proxies.remove(key);
+        _proxyRect.remove(key);
         await backend.proxyClose(key);
       // Ours, used from there:
+      case 'wmove':
+        if (shared[id]?.peer != from) return;
+        _winFast();
+        await backend.moveWindow(
+          id,
+          (m['x'] as num).toDouble(),
+          (m['y'] as num).toDouble(),
+        );
       case 'wack':
         if (shared[id]?.peer != from) return;
         final q = shared[id]?.flow.ack();
@@ -2644,7 +2678,15 @@ class KvmService {
   // ------------------------------------------------- messages from peers
 
   static const _windowTypes = {
-    'win', 'wframe', 'wclose', 'wack', 'wptr', 'wbtn', 'wwheel', 'wkey', //
+    'win',
+    'wframe',
+    'wclose',
+    'wack',
+    'wptr',
+    'wbtn',
+    'wwheel',
+    'wkey',
+    'wmove', //
     'wkey?',
   };
   static const _viewTypes = {

@@ -128,6 +128,9 @@ class FakeBackend implements InputBackend {
   @override
   Future<void> focusWindow(int id) async => calls.add('focusWindow $id');
   @override
+  Future<void> moveWindow(int id, double x, double y) async =>
+      calls.add('moveWindow $id ${x.round()},${y.round()}');
+  @override
   Future<void> bringBackWindow(int id) async =>
       calls.add('bringBackWindow $id');
   @override
@@ -657,6 +660,24 @@ Future<void> main() async {
   await until(
     () => ma.calls.contains('pointTo $ex,$ey any'),
     'fönstret kan inte styra något utanför sig självt',
+  );
+  // Its copy dragged on the PC: the real window on the Mac goes to the
+  // same place (here: dropped where it already was, so the same spot).
+  final shown = mb.calls
+      .lastWhere((c) => c.startsWith('proxyShow aaa|42'))
+      .split(' ')[2]
+      .split(',')
+      .map(double.parse)
+      .toList();
+  mb.fire({'t': 'wev', 'key': 'aaa|42', 'k': 'moved', 'rect': shown});
+  final mx = (pr[0] + 10).round(), my = (pr[1] + 1037).round();
+  await until(
+    () => ma.calls.any((c) {
+      if (!c.startsWith('moveWindow 42 ')) return false;
+      final xy = c.split(' ')[2].split(',').map(int.parse).toList();
+      return (xy[0] - mx).abs() <= 2 && (xy[1] - my).abs() <= 2;
+    }),
+    'kopian dras på PC:n ⇒ det riktiga fönstret flyttas dit på Macen',
   );
   ma.calls.clear();
   ma.windows = [];

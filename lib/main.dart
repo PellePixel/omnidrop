@@ -746,13 +746,12 @@ class _HomePageState extends State<HomePage> {
                       ),
                       if (Autostart.supported) const _AutostartRow(),
                       const _UpdateRow(),
-                      for (final e in _integration?.apps.entries ??
-                          const <MapEntry<String, bool>>[])
+                      for (final e
+                          in _integration?.apps.entries ??
+                              const <MapEntry<String, bool>>[])
                         ListTile(
                           contentPadding: EdgeInsets.zero,
-                          leading: Icon(
-                            e.value ? Icons.link : Icons.link_off,
-                          ),
+                          leading: Icon(e.value ? Icons.link : Icons.link_off),
                           title: Text(_integration!.names[e.key] ?? e.key),
                           subtitle: Text(
                             e.value

@@ -1,5 +1,7 @@
 #include "proxy_window.h"
 
+#include <cstdlib>
+
 #include <windowsx.h>
 
 #include <algorithm>
@@ -220,38 +222,60 @@ LRESULT ProxyWindows::Handle(Proxy* p, UINT msg, WPARAM wp, LPARAM lp) {
       if (p->dragging) {
         POINT m;
         GetCursorPos(&m);
-        SetWindowPos(hwnd, nullptr, p->window_from.x + m.x - p->drag_from.x,
-                     p->window_from.y + m.y - p->drag_from.y, 0, 0,
-                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if (std::abs(m.x - p->drag_from.x) > 3 ||
+            std::abs(m.y - p->drag_from.y) > 3) {
+          p->moved = true;
+        }
+        if (p->moved) {
+          SetWindowPos(hwnd, nullptr, p->window_from.x + m.x - p->drag_from.x,
+                       p->window_from.y + m.y - p->drag_from.y, 0, 0,
+                       SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        return 0;
       }
       Pointer(p, lp);
       return 0;
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK:
       if (GET_Y_LPARAM(lp) < 32) {  // the title bar strip
+        // A drag moves the window (here, and the real one over there when
+        // dropped); a click without moving still goes over (tabs).
         RECT wr;
         GetWindowRect(hwnd, &wr);
         GetCursorPos(&p->drag_from);
         p->window_from = POINT{wr.left, wr.top};
         p->dragging = true;
+        p->moved = false;
+        SetCapture(hwnd);
+        return 0;
       }
       Button(p, lp, 0, true);
       return 0;
     case WM_LBUTTONUP:
-      if (p->dragging && inside_) {
-        // Dragged (partly) onto the invisible stand-in screen: back where
-        // it can be seen, with its title strip reachable.
-        RECT wr;
-        GetWindowRect(hwnd, &wr);
-        const POINT top{(wr.left + wr.right) / 2, wr.top + 16};
-        const POINT in = inside_(top);
-        if (in.x != top.x || in.y != top.y) {
-          SetWindowPos(hwnd, nullptr, wr.left + in.x - top.x,
-                       wr.top + in.y - top.y, 0, 0,
-                       SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+      if (p->dragging) {
+        p->dragging = false;
+        ReleaseCapture();
+        if (p->moved) {
+          // Where it was dropped – maybe back on its own computer's
+          // stand-in screen: that computer moves the real window there.
+          RECT wr;
+          GetWindowRect(hwnd, &wr);
+          emit_(EncodableMap{
+              {EncodableValue("t"), EncodableValue("wev")},
+              {EncodableValue("key"), EncodableValue(p->key)},
+              {EncodableValue("k"), EncodableValue("moved")},
+              {EncodableValue("rect"),
+               EncodableValue(EncodableList{
+                   EncodableValue(static_cast<double>(wr.left)),
+                   EncodableValue(static_cast<double>(wr.top)),
+                   EncodableValue(static_cast<double>(wr.right - wr.left)),
+                   EncodableValue(static_cast<double>(wr.bottom - wr.top))})}});
+        } else {
+          Button(p, lp, 0, true);
+          Button(p, lp, 0, false);
         }
+        return 0;
       }
-      p->dragging = false;
       Button(p, lp, 0, false);
       return 0;
     case WM_RBUTTONDOWN:

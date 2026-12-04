@@ -32,7 +32,7 @@ class InputController {
   void OnDisplayChange();
   // A real screen must stay on and be the main one: the virtual display
   // must never leave the user looking at a black screen.
-  void EnsureRealScreen();
+  bool EnsureRealScreen();  // true if it had to fix something
 
   // Posted to the window when events from the hook thread are waiting;
   // the window procedure then calls DrainEvents() on the platform thread.

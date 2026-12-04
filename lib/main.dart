@@ -155,13 +155,19 @@ class _HomePageState extends State<HomePage> {
     _dialogs = _dialogs.then((_) async {
       if (!mounted) return done.complete(null);
       var open = true;
+      BuildContext? dialog;
       final t = Timer(limit, () {
-        if (open && mounted) Navigator.of(context, rootNavigator: true).pop();
+        // Close this very dialog (not whatever page is on top by then).
+        final c = dialog;
+        if (open && c != null && c.mounted) Navigator.of(c).pop();
       });
       final r = await showDialog<bool>(
         context: context,
         barrierDismissible: false,
-        builder: builder,
+        builder: (c) {
+          dialog = c;
+          return builder(c);
+        },
       );
       open = false;
       t.cancel();

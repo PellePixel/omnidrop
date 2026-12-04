@@ -265,6 +265,9 @@ class PeerState {
   /// goes away mid-press.
   final heldButtons = <int>{};
   final heldKeys = <int>{};
+  // The same for its use of our shared windows.
+  final heldWinButtons = <int>{};
+  final heldWinKeys = <int>{};
 
   /// Where the extra screen it uses is (only there may it point).
   List<double>? extRect;
@@ -278,6 +281,9 @@ class PeerState {
 
   /// It understands pictures as raw bytes (see SecureLink.send).
   bool binary = false;
+
+  /// It answers messages with a receipt (older versions don't).
+  bool receipts = false;
 
   /// When we last heard anything from it (both sides ask each other for
   /// diagnostics every 4 s, so a live link is never quiet for long).
@@ -651,6 +657,9 @@ class KvmService {
   /// Our windows shown on other computers (our window id).
   final shared = <int, SharedWindow>{};
 
+  /// Windows whose capture failed recently (not retried for a while).
+  final _captureFailedAt = <int, DateTime>{};
+
   /// Other computers' windows shown here ('peer|id').
   final _proxies = <String>{};
   bool get peersShowingWindows => _proxies.isNotEmpty;
@@ -685,6 +694,12 @@ class KvmService {
         ];
         final to = _peerAt(local[0] + local[2] / 2, local[1] + local[3] / 2);
         if (to == null || !peer(to).connected) continue;
+        final failed = _captureFailedAt[id];
+        if (failed != null &&
+            DateTime.now().difference(failed).inSeconds < 20 &&
+            !shared.containsKey(id)) {
+          continue;
+        }
         seen.add(id);
         final remote = _toPeerRect(to, local);
         final title = w['title'] as String? ?? '';
@@ -699,8 +714,10 @@ class KvmService {
           if (err == null) {
             _log('fönstret "$title" visas på ${_name(to)}');
           } else {
-            // Try again on a later scan instead of an empty window there.
+            // Not again for a while (no window flashing on the other side
+            // four times a second), and not an empty window there.
             _logOnce('fönstret "$title": $err');
+            _captureFailedAt[id] = DateTime.now();
             await _unshare(id);
           }
         } else if (!_sameRect(cur.remote, remote) || cur.title != title) {
@@ -735,7 +752,7 @@ class KvmService {
   Future<void> _unshare(int id) async {
     final w = shared.remove(id);
     if (w == null) return;
-    await _releaseFrom(w.peer);
+    await _releaseFrom(w.peer, windowsOnly: true);
     await backend.stopWindowCapture(id);
     await peer(w.peer).link?.send({'t': 'wclose', 'id': id});
   }
@@ -871,7 +888,7 @@ class KvmService {
         );
       case 'wbtn':
         if (shared[id]?.peer == from) {
-          await _press(peer(from), m['b'] as int, m['d'] as bool);
+          await _press(peer(from), m['b'] as int, m['d'] as bool, window: true);
         }
       case 'wwheel':
         if (shared[id]?.peer == from) {
@@ -885,7 +902,9 @@ class KvmService {
           final os = pairs[from]?.os ?? '';
           final hid = remapModifiers(m['hid'] as int, fromOs: os, toOs: myOs);
           final code = fromHid(myOs, hid);
-          if (code != null) await _pressKey(peer(from), code, m['d'] as bool);
+          if (code != null) {
+            await _pressKey(peer(from), code, m['d'] as bool, window: true);
+          }
         }
     }
   }
@@ -1044,25 +1063,43 @@ class KvmService {
   }
 
   /// Lets go of everything [peerId] held down here.
-  Future<void> _releaseFrom(String peerId) async {
+  Future<void> _releaseFrom(String peerId, {bool windowsOnly = false}) async {
     final p = peer(peerId);
-    for (final b in p.heldButtons.toList()) {
+    final buttons = {...p.heldWinButtons, if (!windowsOnly) ...p.heldButtons};
+    final keys = {...p.heldWinKeys, if (!windowsOnly) ...p.heldKeys};
+    for (final b in buttons) {
       await backend.button(b, false);
     }
-    for (final k in p.heldKeys.toList()) {
+    for (final k in keys) {
       await backend.key(k, false);
     }
-    p.heldButtons.clear();
-    p.heldKeys.clear();
+    p.heldWinButtons.clear();
+    p.heldWinKeys.clear();
+    if (!windowsOnly) {
+      p.heldButtons.clear();
+      p.heldKeys.clear();
+    }
   }
 
-  Future<void> _press(PeerState p, int b, bool down) async {
-    down ? p.heldButtons.add(b) : p.heldButtons.remove(b);
+  Future<void> _press(
+    PeerState p,
+    int b,
+    bool down, {
+    bool window = false,
+  }) async {
+    final set = window ? p.heldWinButtons : p.heldButtons;
+    down ? set.add(b) : set.remove(b);
     await backend.button(b, down);
   }
 
-  Future<void> _pressKey(PeerState p, int code, bool down) async {
-    down ? p.heldKeys.add(code) : p.heldKeys.remove(code);
+  Future<void> _pressKey(
+    PeerState p,
+    int code,
+    bool down, {
+    bool window = false,
+  }) async {
+    final set = window ? p.heldWinKeys : p.heldKeys;
+    down ? set.add(code) : set.remove(code);
     await backend.key(code, down);
   }
 
@@ -1094,7 +1131,9 @@ class KvmService {
         if (p.watchingUs && _captures.contains(key)) {
           unawaited(backend.captureControl(key, keyFrame: true));
         }
-        await _updateCapture();
+        // Starting a capture can take long (a permission prompt, a new
+        // display): never stop reading this link meanwhile.
+        unawaited(_updateCapture());
         _notify();
       case 'frame':
         if (!p.watched) {
@@ -1139,11 +1178,13 @@ class KvmService {
           var x = (m['x'] as num).toDouble(), y = (m['y'] as num).toDouble();
           // A device using us as extra screen points only on that screen.
           final r = p.extRect;
-          if (p.extendsUs != null && r != null) {
+          final onExtra = p.extendsUs != null && r != null;
+          if (onExtra) {
             x = x.clamp(r[0], r[0] + r[2] - 1).toDouble();
             y = y.clamp(r[1], r[1] + r[3] - 1).toDouble();
           }
-          await backend.pointTo(x, y);
+          // On its extra screen (not one of "our" screens to Windows).
+          await backend.pointTo(x, y, anywhere: onExtra);
         }
       case 'vbtn':
         if (p.watchingUs) await _press(p, m['b'] as int, m['d'] as bool);
@@ -1232,6 +1273,11 @@ class KvmService {
   Future<bool> sendSecure(String peerId, Map<String, dynamic> msg) async {
     final link = peer(peerId).link;
     if (link == null) return false;
+    // Older versions show it but never answer: sent is as good as it gets.
+    if (!peer(peerId).receipts) {
+      await link.send(msg);
+      return true;
+    }
     final id = '${msg['id']}';
     final ack = _msgAcks[id] = Completer<bool>();
     try {
@@ -1365,8 +1411,10 @@ class KvmService {
     final now = DateTime.now();
     for (final p in _peers.values) {
       final link = p.link;
-      if (link != null && now.difference(p.lastHeard).inSeconds > 15) {
-        _log('${_name(p.id)} har varit tyst i 15 s – kopplar ner');
+      // A phone used as screen may doze a little: give it longer.
+      final limit = p.extendsUs != null || p.extendAsk != null ? 45 : 15;
+      if (link != null && now.difference(p.lastHeard).inSeconds > limit) {
+        _log('${_name(p.id)} har varit tyst i $limit s – kopplar ner');
         link.close();
       }
     }
@@ -2169,7 +2217,12 @@ class KvmService {
     _notify();
     unawaited(_readLoop(link));
     if (myScreens.isEmpty) await _readScreens();
-    await link.send({'t': 'ready', 'ok': nativeReady, 'bin': true});
+    await link.send({
+      't': 'ready',
+      'ok': nativeReady,
+      'bin': true,
+      'msgok': true, // we answer messages with a receipt
+    });
     await link.send({'t': 'screens', 'screens': myScreens, 'scale': myScale});
     await link.send({'t': 'diag?'});
     // Keep watching its screen across reconnects.
@@ -2580,6 +2633,7 @@ class KvmService {
       case 'ready':
         p.ready = m['ok'] == true;
         p.binary = m['bin'] == true;
+        p.receipts = m['msgok'] == true;
         _log('${pair?.name} kan ta emot musen: ${p.ready}');
         if (!p.ready && role == KvmRole.controlling && target == from) {
           role = KvmRole.idle;

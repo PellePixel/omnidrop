@@ -314,6 +314,15 @@ class Node {
     final inc = _Incoming(this, t, m['from'] as String, s);
     // The same file already on its way in another transfer (sent twice):
     // they would write into one partial file.
+    // The same sender sends the same files again: the earlier transfer is
+    // stuck (its connection half dead). Replace it.
+    for (final old in _incoming.values.toList()) {
+      if (old.senderId == inc.senderId && old.keys.any(inc.keys.contains)) {
+        old.t._finish(TransferStatus.failed, 'Ersatt av en ny sändning');
+        old._abort();
+        _incoming.remove(old.t.id);
+      }
+    }
     if (inc.keys.any(_receiving.contains)) {
       t._finish(TransferStatus.failed, 'Tas redan emot');
       writeFrame(s, {

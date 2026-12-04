@@ -41,6 +41,9 @@ class Message {
   bool delivered;
   bool failed = false;
 
+  /// Why it didn't go (shown under it).
+  String? why;
+
   Map<String, dynamic> toJson() => {
     'id': id,
     'peer': peer,
@@ -215,7 +218,13 @@ class Messenger {
     }
     m
       ..delivered = ok
-      ..failed = !ok;
+      ..failed = !ok
+      ..why = ok
+          ? null
+          : isPaired(m.peer)
+          ? 'Inte ansluten. Ihopkopplade enheter får meddelanden krypterat: '
+                'slå på enheten under musikonen.'
+          : 'Enheten svarade inte.';
     _changes.add(null);
     await _save();
   }

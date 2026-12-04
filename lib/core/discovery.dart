@@ -116,7 +116,12 @@ class Discovery {
   }
 
   Future<void> start() async {
-    await _bind();
+    // Timers first: if the first bind fails, the heartbeat keeps trying.
+    try {
+      await _bind();
+    } on Object {
+      // retried below
+    }
     _beat = Timer.periodic(const Duration(seconds: 3), (_) async {
       if (_sock == null && !_stopped) {
         try {

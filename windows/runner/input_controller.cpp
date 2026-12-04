@@ -731,9 +731,9 @@ void InputController::OnDisplayChange() {
         std::remove_if(ensure_times_.begin(), ensure_times_.end(),
                        [now](ULONGLONG t) { return now - t > 60000; }),
         ensure_times_.end());
-    if (ensure_times_.size() < 3) {
+    // Only fixes count toward the limit (most display changes need none).
+    if (ensure_times_.size() < 3 && EnsureRealScreen()) {
       ensure_times_.push_back(now);
-      EnsureRealScreen();
     }
     ensuring_ = false;
   }
@@ -741,7 +741,7 @@ void InputController::OnDisplayChange() {
   Emit(EncodableMap{{EncodableValue("t"), EncodableValue("screens")}});
 }
 
-void InputController::EnsureRealScreen() {
+bool InputController::EnsureRealScreen() {
   const auto mons = AllMonitors();
   const MonitorEntry* real = nullptr;
   const MonitorEntry* primary = nullptr;
@@ -752,16 +752,16 @@ void InputController::EnsureRealScreen() {
     if (!v && !real) real = &m;
     if (m.primary) primary = &m;
   }
-  if (!any_virtual) return;
+  if (!any_virtual) return false;
   if (!real) {
     // Only the virtual display is on ("second screen only"): turn the
     // real ones back on.
     SetDisplayConfig(0, nullptr, 0, nullptr, SDC_TOPOLOGY_EXTEND | SDC_APPLY);
-    return;
+    return true;
   }
   if (!primary || AdapterOf(primary->device).find("Virtual Display") ==
                       std::string::npos) {
-    return;
+    return false;
   }
   // The virtual display became the main one (taskbar, new windows and the
   // sign-in screen go there): make a real screen main again. The main
@@ -781,6 +781,7 @@ void InputController::EnsureRealScreen() {
     ChangeDisplaySettingsExW(m.device.c_str(), &dm, nullptr, flags, nullptr);
   }
   ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
+  return true;
 }
 
 LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,

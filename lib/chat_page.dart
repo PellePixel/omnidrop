@@ -133,7 +133,11 @@ class _ChatPageState extends State<ChatPage> {
                     final (addr, port) = _where();
                     unawaited(m.retry(msg, addr, port));
                   },
-                  child: const Text('Inte levererat – försök igen'),
+                  child: Text(
+                    msg.why == null
+                        ? 'Inte levererat – försök igen'
+                        : '${msg.why} Försök igen',
+                  ),
                 ),
             ],
           ),

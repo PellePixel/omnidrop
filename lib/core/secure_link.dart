@@ -279,6 +279,7 @@ class SecureLink {
     Map<String, dynamic> hello({List<int>? pub, List<int>? commit}) => {
       't': 'hello',
       'v': kProtocolVersion,
+      'lv': 2, // link version: 2 = names and systems bound to the keys
       'id': myId,
       'name': myName,
       'os': myOs,
@@ -419,8 +420,23 @@ class SecureLink {
       key = newKey;
     }
 
-    final kI2R = await _derive(key!, [...nI, ...nR], 'omnidrop-i2r');
-    final kR2I = await _derive(key, [...nI, ...nR], 'omnidrop-r2i');
+    // Both on link version 2: what each side said about itself (id, name,
+    // system) is part of the session keys, so nobody in between can change
+    // it (e.g. claim another system to swap ⌘ and Ctrl). Older peers: as
+    // before.
+    var salt = [...nI, ...nR];
+    if ((theirs['lv'] as num? ?? 1) >= 2) {
+      String who(String id, String name, String os) =>
+          '$id\u0000$name\u0000$os';
+      final me = who(myId, myName, myOs);
+      final them = who(peerId, peerName, peerOs);
+      final transcript = utf8.encode(
+        initiator ? '$me\u0001$them' : '$them\u0001$me',
+      );
+      salt = [...salt, ...(await _sha256.hash(transcript)).bytes];
+    }
+    final kI2R = await _derive(key!, salt, 'omnidrop-i2r');
+    final kR2I = await _derive(key, salt, 'omnidrop-r2i');
     final link = SecureLink._(
       s,
       r,

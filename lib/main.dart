@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'app_state.dart';
+import 'autostart.dart';
 import 'chat_page.dart';
 import 'health.dart';
 import 'core/discovery.dart';
@@ -672,6 +673,7 @@ class _HomePageState extends State<HomePage> {
                           _refresh();
                         },
                       ),
+                      if (Autostart.supported) const _AutostartRow(),
                       const _UpdateRow(),
                     ],
                   ),
@@ -1052,6 +1054,48 @@ class _UpdateRow extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+/// "Starta när jag loggar in" (off until the user turns it on).
+class _AutostartRow extends StatefulWidget {
+  const _AutostartRow();
+
+  @override
+  State<_AutostartRow> createState() => _AutostartRowState();
+}
+
+class _AutostartRowState extends State<_AutostartRow> {
+  bool? _on;
+
+  @override
+  void initState() {
+    super.initState();
+    Autostart.isOn().then((v) {
+      if (mounted) setState(() => _on = v);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SwitchListTile(
+      contentPadding: EdgeInsets.zero,
+      title: const Text('Starta när jag loggar in'),
+      subtitle: const Text('Så att OmniDrop alltid är igång'),
+      value: _on ?? false,
+      onChanged: _on == null
+          ? null
+          : (v) async {
+              final err = await Autostart.set(v);
+              if (!mounted) return;
+              if (err != null) {
+                ScaffoldMessenger.of(context)
+                    .showSnackBar(SnackBar(content: Text('Gick inte: $err')));
+              }
+              final now = await Autostart.isOn();
+              if (mounted) setState(() => _on = now);
+            },
     );
   }
 }

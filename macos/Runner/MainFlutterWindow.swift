@@ -2,6 +2,7 @@ import ApplicationServices
 import Cocoa
 import FlutterMacOS
 import ScreenCaptureKit
+import ServiceManagement
 
 class MainFlutterWindow: NSWindow {
   private var input: InputController?
@@ -63,6 +64,23 @@ class MainFlutterWindow: NSWindow {
       case "fullscreen":
         if on != self.styleMask.contains(.fullScreen) { self.toggleFullScreen(nil) }
         result(nil)
+      case "loginItem":
+        if #available(macOS 13.0, *) {
+          result(SMAppService.mainApp.status == .enabled)
+        } else {
+          result(false)
+        }
+      case "setLoginItem":
+        if #available(macOS 13.0, *) {
+          do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            result(nil)
+          } catch {
+            result(error.localizedDescription)
+          }
+        } else {
+          result("Kräver macOS 13")
+        }
       default:
         result(FlutterMethodNotImplemented)
       }

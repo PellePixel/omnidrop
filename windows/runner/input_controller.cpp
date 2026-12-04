@@ -541,7 +541,8 @@ void InputController::HandleCall(
              name == "proxyClose") {
     if (!proxies_) {
       proxies_ = std::make_unique<ProxyWindows>(
-          [this](EncodableMap e) { Emit(std::move(e)); });
+          [this](EncodableMap e) { Emit(std::move(e)); },
+          [this](POINT p) { return Inside(p, 16); });
     }
     const std::string key = GetString(a, "key", "");
     if (name == "proxyClose") {

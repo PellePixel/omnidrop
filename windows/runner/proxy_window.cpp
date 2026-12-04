@@ -28,7 +28,8 @@ void RegisterOnce(WNDPROC proc) {
 
 }  // namespace
 
-ProxyWindows::ProxyWindows(EmitFn emit) : emit_(std::move(emit)) {
+ProxyWindows::ProxyWindows(EmitFn emit, std::function<POINT(POINT)> inside)
+    : emit_(std::move(emit)), inside_(std::move(inside)) {
   CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                    IID_PPV_ARGS(&wic_));
 }
@@ -237,6 +238,19 @@ LRESULT ProxyWindows::Handle(Proxy* p, UINT msg, WPARAM wp, LPARAM lp) {
       Button(p, lp, 0, true);
       return 0;
     case WM_LBUTTONUP:
+      if (p->dragging && inside_) {
+        // Dragged (partly) onto the invisible stand-in screen: back where
+        // it can be seen, with its title strip reachable.
+        RECT wr;
+        GetWindowRect(hwnd, &wr);
+        const POINT top{(wr.left + wr.right) / 2, wr.top + 16};
+        const POINT in = inside_(top);
+        if (in.x != top.x || in.y != top.y) {
+          SetWindowPos(hwnd, nullptr, wr.left + in.x - top.x,
+                       wr.top + in.y - top.y, 0, 0,
+                       SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+      }
       p->dragging = false;
       Button(p, lp, 0, false);
       return 0;

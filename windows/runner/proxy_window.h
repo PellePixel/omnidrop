@@ -18,7 +18,8 @@
 class ProxyWindows {
  public:
   using EmitFn = std::function<void(flutter::EncodableMap)>;
-  explicit ProxyWindows(EmitFn emit);
+  // [inside]: the nearest point on our own (visible) screens.
+  ProxyWindows(EmitFn emit, std::function<POINT(POINT)> inside);
   ~ProxyWindows();
 
   void Show(const std::string& key, RECT r, const std::wstring& title);
@@ -48,6 +49,7 @@ class ProxyWindows {
   void Button(Proxy* p, LPARAM lp, int b, bool down);
 
   EmitFn emit_;
+  std::function<POINT(POINT)> inside_;
   IWICImagingFactory* wic_ = nullptr;
   std::map<std::string, std::unique_ptr<Proxy>> proxies_;
 };

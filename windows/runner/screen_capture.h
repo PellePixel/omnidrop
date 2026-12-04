@@ -30,6 +30,9 @@ class ScreenCapture {
   void RequestKeyFrame() { key_ = true; }
   // JPEG quality 0.2-0.9, lowered on slow connections.
   void SetQuality(float q) { quality_ = q; }
+  // Capture this window itself (PrintWindow) instead of the screen area:
+  // windows on top of it then don't show in its picture. Before Start.
+  void SetWindow(HWND w) { window_ = w; }
 
  private:
   void Run(int max_width, int fps);
@@ -39,7 +42,8 @@ class ScreenCapture {
   std::thread thread_;
   std::atomic<bool> running_{false};
   std::atomic<bool> key_{true};
-  std::atomic<float> quality_{0.6f};
+  std::atomic<float> quality_{0.8f};
+  HWND window_ = nullptr;
 };
 
 #endif  // RUNNER_SCREEN_CAPTURE_H_

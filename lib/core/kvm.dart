@@ -344,7 +344,7 @@ class FrameFlow {
   bool _asked = false;
   final _sent = <int>[];
   double rtt = 30; // ms, smoothed
-  double quality = 0.6;
+  double quality = 0.8;
   int _tuned = 0;
 
   static const maxInFlight = 3;
@@ -393,10 +393,13 @@ class FrameFlow {
     final now = DateTime.now().millisecondsSinceEpoch;
     rtt = rtt * 0.8 + (now - _sent.removeAt(0)) * 0.2;
     if (now - _tuned < 1000) return null;
-    final q = rtt > 150
-        ? max(0.3, quality - 0.1)
-        : rtt < 50
-        ? min(0.7, quality + 0.05)
+    // Wi-Fi often answers in 100-200 ms even when it has room to spare:
+    // only a really slow link may cost picture quality, and never below
+    // what still looks right (blurry colours were the complaint).
+    final q = rtt > 300
+        ? max(0.5, quality - 0.1)
+        : rtt < 150
+        ? min(0.85, quality + 0.05)
         : quality;
     if ((q - quality).abs() < 0.01) return null;
     _tuned = now;
@@ -747,6 +750,7 @@ class KvmService {
           await _unshare(id, 'flyttad till en annan dator');
         final cur = shared[id];
         if (cur == null) {
+          _winFast();
           shared[id] = SharedWindow(to, local, remote, title);
           await peer(to).link
               ?.send({'t': 'win', 'id': id, 'rect': remote, 'title': title});
@@ -761,6 +765,7 @@ class KvmService {
             await _unshare(id, 'kunde inte fångas');
           }
         } else if (!_sameRect(cur.remote, remote) || cur.title != title) {
+          _winFast();
           final resized =
               (cur.local[2] - local[2]).abs() > 1 ||
               (cur.local[3] - local[3]).abs() > 1;
@@ -787,9 +792,10 @@ class KvmService {
         // One scan that misses it (moving, minimize animation, a title
         // change mid-list) must not close and reopen it over there: only
         // when it stayed away for about a second.
-        final n = (_missed[id] ?? 0) + 1;
-        _missed[id] = n;
-        if (n >= 4) await _unshare(id, 'inte längre på den skärmen');
+        final since = _missed.putIfAbsent(id, DateTime.now);
+        if (DateTime.now().difference(since).inMilliseconds >= 1000) {
+          await _unshare(id, 'inte längre på den skärmen');
+        }
       }
       _missed.removeWhere((id, _) => !shared.containsKey(id));
     } on Object catch (e) {
@@ -799,8 +805,8 @@ class KvmService {
     }
   }
 
-  /// Scans in a row a shared window was not found on the stand-in.
-  final _missed = <int, int>{};
+  /// Since when a shared window has not been found on the stand-in.
+  final _missed = <int, DateTime>{};
 
   /// When a stopped window capture was last restarted in place.
   final _captureRestartAt = <int, DateTime>{};
@@ -1443,13 +1449,21 @@ class KvmService {
     _evSub = backend.events.listen(_onLocalEvent);
     await _ensureNative();
     _timer = Timer.periodic(const Duration(seconds: 2), (_) => _tick());
-    _winTimer = Timer.periodic(
-      const Duration(milliseconds: 250),
-      (_) => _scanWindows(),
-    );
+    // Every 50 ms while a shared window is moving (it follows the mouse
+    // smoothly over there), else every 250 ms.
+    _winTimer = Timer.periodic(const Duration(milliseconds: 50), (_) {
+      _winTick++;
+      if (_winTick % 5 == 0 || DateTime.now().isBefore(_winFastUntil)) {
+        unawaited(_scanWindows());
+      }
+    });
   }
 
   Timer? _winTimer;
+  int _winTick = 0;
+  DateTime _winFastUntil = DateTime(0);
+  void _winFast() =>
+      _winFastUntil = DateTime.now().add(const Duration(milliseconds: 1500));
 
   Future<void> stop() async {
     _timer?.cancel();

@@ -7,6 +7,10 @@
 #include <chrono>
 #include <cstring>
 
+#ifndef PW_RENDERFULLCONTENT
+#define PW_RENDERFULLCONTENT 0x00000002
+#endif
+
 namespace {
 
 template <typename T>
@@ -46,6 +50,17 @@ bool EncodeJpeg(IWICImagingFactory* factory, const uint8_t* bits, UINT w,
     value.vt = VT_R4;
     value.fltVal = quality;
     props->Write(1, &option, &value);
+    // Full colour resolution at good quality: the default halves it, which
+    // smears coloured text and thin coloured lines.
+    if (quality >= 0.75f) {
+      PROPBAG2 sub{};
+      sub.pstrName = const_cast<LPOLESTR>(L"JpegYCrCbSubsampling");
+      VARIANT sv;
+      VariantInit(&sv);
+      sv.vt = VT_UI1;
+      sv.bVal = WICJpegYCrCbSubsampling444;
+      props->Write(1, &sub, &sv);
+    }
     if (FAILED(frame->Initialize(props))) break;
     if (FAILED(frame->SetSize(w, h))) break;
     WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
@@ -102,6 +117,11 @@ void ScreenCapture::Run(int max_width, int fps) {
   void* bits = nullptr;
   int dib_w = 0, dib_h = 0;
   HGDIOBJ original = nullptr;
+  // The whole window as PrintWindow draws it (window mode only).
+  HDC full = window_ ? CreateCompatibleDC(screen) : nullptr;
+  HBITMAP full_bmp = nullptr;
+  HGDIOBJ full_original = nullptr;
+  int full_w = 0, full_h = 0;
   int still_frames = 0;
   std::vector<uint8_t> previous;
   auto last_key = std::chrono::steady_clock::now();
@@ -151,7 +171,35 @@ void ScreenCapture::Run(int max_width, int fps) {
       // No CAPTUREBLT: with the compositor on (Windows 8+) the screen DC
       // already includes layered windows, and CAPTUREBLT makes the cursor
       // flicker and the grab much slower.
-      StretchBlt(mem, 0, 0, w, h, screen, u.left, u.top, uw, uh, SRCCOPY);
+      bool drawn = false;
+      RECT wr{};
+      if (full && IsWindow(window_) && !IsIconic(window_) &&
+          GetWindowRect(window_, &wr)) {
+        const int fw = wr.right - wr.left, fh = wr.bottom - wr.top;
+        if (fw > 0 && fh > 0) {
+          if (fw != full_w || fh != full_h) {
+            if (full_bmp) {
+              SelectObject(full, full_original);
+              DeleteObject(full_bmp);
+            }
+            full_bmp = CreateCompatibleBitmap(screen, fw, fh);
+            HGDIOBJ was = full_bmp ? SelectObject(full, full_bmp) : nullptr;
+            if (!full_original) full_original = was;
+            full_w = full_bmp ? fw : 0;
+            full_h = full_bmp ? fh : 0;
+          }
+          // The window itself, also where others cover it (the visible
+          // frame [u] lies inside the window rect, which has the shadow).
+          if (full_bmp && PrintWindow(window_, full, PW_RENDERFULLCONTENT)) {
+            StretchBlt(mem, 0, 0, w, h, full, u.left - wr.left,
+                       u.top - wr.top, uw, uh, SRCCOPY);
+            drawn = true;
+          }
+        }
+      }
+      if (!drawn) {
+        StretchBlt(mem, 0, 0, w, h, screen, u.left, u.top, uw, uh, SRCCOPY);
+      }
 
       // The real cursor isn't part of a screen grab: draw it in.
       CURSORINFO ci{};
@@ -243,6 +291,11 @@ void ScreenCapture::Run(int max_width, int fps) {
     SelectObject(mem, original);
     DeleteObject(dib);
   }
+  if (full_bmp) {
+    SelectObject(full, full_original);
+    DeleteObject(full_bmp);
+  }
+  if (full) DeleteDC(full);
   DeleteDC(mem);
   ReleaseDC(nullptr, screen);
   SafeRelease(factory);

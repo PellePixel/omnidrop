@@ -531,6 +531,7 @@ void InputController::HandleCall(
           }
           return r;
         });
+    cap->SetWindow(hwnd);
     cap->Start(GetInt(a, "maxWidth", 2560), 30);
     captures_[key] = std::move(cap);
     result->Success();

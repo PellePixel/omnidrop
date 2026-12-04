@@ -953,6 +953,7 @@ final class InputController {
       // Being dragged here: it follows the mouse, not the (later) updates.
       if p.frame != frame, !((p.contentView as? ProxyView)?.dragging ?? false) {
         p.setFrame(frame, display: true)
+        p.orderFrontRegardless()  // being moved over there: keep it on top
       }
       p.title = title
       return
@@ -960,7 +961,9 @@ final class InputController {
     let p = ProxyWindow(frame: frame, key: key) { [weak self] e in self?.emit(e) }
     p.title = title
     proxies[key] = p
-    p.orderFront(nil)
+    // In front of the other apps' windows (we are usually not the active
+    // app): it arrives where the mouse dragged it, on top.
+    p.orderFrontRegardless()
   }
 
   // MARK: - Screen sharing
@@ -1131,7 +1134,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
   private var stream: SCStream?
   private var stopped = false
   private var wantKey = true
-  private var quality = 0.6
+  private var quality = 0.8
   private var bounds = CGRect.zero
   /// A picture is on its way to Dart: the next waits (no unbounded queue).
   private var pending = false
@@ -1194,6 +1197,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         cfg.height = max(2, Int(Double(win.frame.height) * k) & ~1)
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(self.fps))
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
+      cfg.colorSpaceName = CGColorSpace.sRGB
         cfg.showsCursor = false
         cfg.queueDepth = 5
         self.begin(SCContentFilter(desktopIndependentWindow: win), cfg, finish)
@@ -1228,6 +1232,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
       cfg.height = max(2, Int(Double(b.height) * k) & ~1)
       cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(self.fps))
       cfg.pixelFormat = kCVPixelFormatType_32BGRA
+      cfg.colorSpaceName = CGColorSpace.sRGB
       cfg.showsCursor = true
       cfg.queueDepth = 5
       self.begin(SCContentFilter(display: display, excludingWindows: []), cfg, finish)

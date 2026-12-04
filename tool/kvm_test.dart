@@ -396,6 +396,23 @@ Future<void> main() async {
     ),
     'Macen tar PC:ns giltiga placering i stället för sin trasiga',
   );
+  // The PC goes away for good: its stand-in displays must not stay, or
+  // the Mac's windows open on screens nobody sees. Back: they return.
+  a.virtualKeepFor = const Duration(milliseconds: 300);
+  ma.calls.clear();
+  b.setEnabled('aaa', false);
+  await until(() => !a.peer('bbb').connected, 'PC:n försvinner');
+  await until(
+    () => ma.calls.contains('setVirtual false '),
+    'PC:ns virtuella skärmar tas bort när den varit borta en stund',
+  );
+  b.setEnabled('aaa', true);
+  await until(() => a.connected && b.connected, 'PC:n kommer tillbaka');
+  await until(
+    () => ma.calls.any((c) => c.startsWith('setVirtual true')),
+    'och skärmarna kommer tillbaka',
+  );
+  a.virtualKeepFor = const Duration(minutes: 2);
   await a.setVirtualMode(false);
   await until(
     () => ma.calls.contains('setVirtual false '),

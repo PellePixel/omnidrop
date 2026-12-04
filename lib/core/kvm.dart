@@ -286,6 +286,10 @@ class PeerState {
   /// The link broke while it was our extra screen: the display is kept
   /// until then, so a quick reconnect finds its windows where they were.
   DateTime? extKeepUntil;
+
+  /// When the link broke (null while connected, or never connected this
+  /// run): its stand-in displays go after [KvmService.virtualKeepFor].
+  DateTime? goneSince;
   ScreenFrame? frame;
   String? viewError;
 
@@ -513,15 +517,32 @@ class KvmService {
       final id = virtualPeer;
       final r = id == null ? null : pairs[id]?.rect;
       if (id == null || r == null || peer(id).screens.isEmpty) return [];
+      if (!_wantsVirtual(id)) return [];
       return [(id, r)];
     }
     return [
       for (final id in enabledIds)
-        if (pairs[id]?.rect != null && peer(id).screens.isNotEmpty)
+        if (pairs[id]?.rect != null &&
+            peer(id).screens.isNotEmpty &&
+            _wantsVirtual(id))
           for (final s in _mappedPeer(id, pairs[id]!.rect!))
             (id, [for (final v in s) v.roundToDouble()]),
     ];
   }
+
+  /// A stand-in display only for a computer that is here, or was a moment
+  /// ago: one that is off would leave a screen nobody sees, where windows
+  /// (even ours) open and vanish.
+  bool _wantsVirtual(String id) {
+    final p = peer(id);
+    if (p.connected) return true;
+    final g = p.goneSince;
+    return g != null && DateTime.now().difference(g) < virtualKeepFor;
+  }
+
+  /// How long the stand-in displays of a computer that went away stay
+  /// (longer than [windowRescueDelay], so our windows come back first).
+  Duration virtualKeepFor = const Duration(minutes: 2);
 
   /// Logs [m] unless the same was logged within the last minute (errors
   /// that repeat many times a second must not push everything else out).
@@ -1933,7 +1954,10 @@ class KvmService {
           label = 'OmniDrop – ${names.join(', ')}';
           key = '$sizes:${[for (final v in want) v.$1]}';
         }
-      } else {
+      } else if ((myOs == 'windows'
+              ? [?virtualPeer]
+              : enabledIds)
+          .any(_wantsVirtual)) {
         key = _virtualApplied ?? 'off'; // wait until we know the sizes
       }
     }
@@ -2242,7 +2266,9 @@ class KvmService {
     final id = link.peerId;
     final p = peer(id);
     final old = p.link;
-    p.link = link;
+    p
+      ..link = link
+      ..goneSince = null;
     p.lastHeard = DateTime.now();
     old?.close();
     final pair = pairs[id];
@@ -2339,6 +2365,7 @@ class KvmService {
       p
         ..link = null
         ..ready = false
+        ..goneSince = DateTime.now()
         ..extKeepUntil = p.extendsUs != null
             ? DateTime.now().add(const Duration(seconds: 90))
             : p.extKeepUntil
@@ -2354,6 +2381,10 @@ class KvmService {
       await _arm();
       await _releaseFrom(link.peerId);
       await _cleanUpAfter(link.peerId);
+      final gone = link.peerId;
+      Timer(virtualKeepFor + const Duration(seconds: 1), () {
+        if (!peer(gone).connected) unawaited(_applyVirtual());
+      });
       _notify();
     }
   }

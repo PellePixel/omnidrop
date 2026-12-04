@@ -34,12 +34,22 @@ Future<List<int>> _derive(List<int> secret, List<int> salt, String info) async {
 /// Result of the unauthenticated part of a pairing handshake. Both users must
 /// see the same [code] for the pairing to be safe against a man in the middle.
 class PairingOffer {
-  PairingOffer(this.code, this.key, this.peerId, this.peerName, this.peerOs);
+  PairingOffer(
+    this.code,
+    this.key,
+    this.peerId,
+    this.peerName,
+    this.peerOs, {
+    this.address = '',
+  });
   final String code;
   final List<int> key; // long-term secret to store if confirmed
   final String peerId;
   final String peerName;
   final String peerOs;
+
+  /// Where it connects from (the name is only what it claims).
+  final String address;
 }
 
 /// Asks the local user to compare [PairingOffer.code]. Return true to accept.
@@ -392,7 +402,14 @@ class SecureLink {
       // Listen for the peer's verdict while our user decides.
       final theirVerdict = _readPair(r);
       final ok = await confirm(
-        PairingOffer(code, newKey, peerId, peerName, peerOs),
+        PairingOffer(
+          code,
+          newKey,
+          peerId,
+          peerName,
+          peerOs,
+          address: s.remoteAddress.address,
+        ),
       );
       writeFrame(s, {'t': 'pair', 'ok': ok});
       await s.flush();

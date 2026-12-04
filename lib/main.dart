@@ -186,6 +186,14 @@ class _HomePageState extends State<HomePage> {
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (o.address.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  'Från ${o.address}',
+                  style: TextStyle(color: Theme.of(c).colorScheme.outline),
+                ),
+              ),
             const Text('Kontrollera att samma kod visas på båda datorerna:'),
             const SizedBox(height: 16),
             Text(

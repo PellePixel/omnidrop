@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var clipboardChannel: FlutterMethodChannel?
+  private var screenChannel: FlutterMethodChannel?
 
   override func application(
     _ application: UIApplication,
@@ -28,6 +29,20 @@ import UniformTypeIdentifiers
       Self.copyPasteboardFiles { result($0) }
     }
     clipboardChannel = channel
+
+    // Used as an extra screen: it must not lock by itself.
+    let screen = FlutterMethodChannel(
+      name: "omnidrop/screen", binaryMessenger: registrar.messenger())
+    screen.setMethodCallHandler { call, result in
+      guard call.method == "keepScreenOn" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      let on = (call.arguments as? [String: Any])?["on"] as? Bool ?? false
+      UIApplication.shared.isIdleTimerDisabled = on
+      result(nil)
+    }
+    screenChannel = screen
   }
 
   /// Copies every file on the pasteboard (e.g. "Kopiera" in the Files app or

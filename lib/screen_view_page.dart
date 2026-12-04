@@ -160,9 +160,9 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
   }
 
   static Future<void> _keepScreenOn(bool on) async {
-    if (!Platform.isAndroid) return;
+    if (!Platform.isAndroid && !Platform.isIOS) return;
     try {
-      await const MethodChannel('omnidrop/net')
+      await MethodChannel(Platform.isIOS ? 'omnidrop/screen' : 'omnidrop/net')
           .invokeMethod<void>('keepScreenOn', {'on': on});
     } on Object {
       // older app shell

@@ -62,14 +62,16 @@ liggande, fyller skärmen och syns i systemets skärminställningar under datorn
 skärm. Dra fönster dit, tryck för att klicka, dra för att dra och scrolla med två
 fingrar. En Mac kan ha flera sådana skärmar samtidigt; en PC en per virtuell
 skärm i drivrutinen. Krysset uppe till vänster eller att stänga av den i listan
-tar bort skärmen.
+tar bort skärmen. Tappar telefonen wifi en kort stund (upp till 1,5 minut) finns
+skärmen och fönstren på den kvar när den kommer tillbaka.
 
 ### Dra fönster mellan datorerna
 
 Med *virtuell skärm* påslagen: dra ett fönster i titelraden över kanten till den
 andra datorn och släpp. Fönstret körs kvar på sin egen dator (med dess utseende)
 men visas på den andra som ett eget fönster som du klickar, scrollar och skriver
-i därifrån. Dra tillbaka det på samma sätt.
+i därifrån. Dra tillbaka det på samma sätt. Försvinner den andra datorn i mer än
+en minut flyttas fönstret tillbaka till den egna skärmen av sig själv.
 
 ### Meddelanden
 
@@ -192,7 +194,9 @@ Windows-version provstartas automatiskt innan den släpps.
 - En PC kan ha lika många extra skärmar som den virtuella drivrutinen har skärmar (en
   som standard). En Mac kan ha en per ihopkopplad enhet.
 - Ett fönster som dragits till en annan dator visas där som en bild som uppdateras; det
-  körs fortfarande på sin egen dator.
+  körs fortfarande på sin egen dator. Från en PC syns överlappande fönster i varandras
+  bild där de täcker varandra (PC:n tar bilden av området på skärmen), och dialogrutor
+  som "Spara som" följer inte med som egna fönster.
 - Windows: fönster som körs som administratör och inloggningsskärmen kan inte styras.
   Det är en spärr i Windows.
 

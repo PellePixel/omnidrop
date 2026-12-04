@@ -3,11 +3,13 @@
 // screens, over real encrypted TCP.
 // Usage: dart run tool/kvm_test.dart
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:omnidrop/core/kvm.dart';
 import 'package:omnidrop/core/secure_link.dart';
+import 'package:omnidrop/core/wire.dart';
 
 String _p(double x, double y) => '${x.round()},${y.round()}';
 
@@ -661,6 +663,47 @@ Future<void> main() async {
   }
   check(err != null, 'okänd enhet nekas');
   check(b.connected, 'riktiga länken lever');
+
+  // 10b. Someone pairing with the id of a device already paired (to take
+  // its place): refused without asking anyone.
+  var pairAsked = false;
+  err = null;
+  try {
+    await SecureLink.connect(
+      host: InternetAddress.loopbackIPv4,
+      port: 48823,
+      myId: 'aaa', // the Mac's id, already paired with the PC
+      myName: 'MacBookPro',
+      myOs: 'macos',
+      expectPeerId: 'bbb',
+      lookup: (_) => null, // pairs anew
+      confirm: (_) async {
+        pairAsked = true;
+        return true;
+      },
+    );
+  } on Object catch (e) {
+    err = e;
+  }
+  check(
+    err != null && '$err'.contains('Redan ihopkopplad') && !pairAsked,
+    'en ihopkopplad enhet kan inte bytas ut i smyg',
+  );
+  // 10c. An old-style pairing (key sent at once, no commitment): refused.
+  final raw = await Socket.connect(InternetAddress.loopbackIPv4, 48823);
+  writeFrame(raw, {
+    't': 'hello',
+    'v': 1,
+    'id': 'yyy',
+    'name': 'Gammal',
+    'os': 'linux',
+    'nonce': base64Encode(List.filled(16, 1)),
+    'pub': base64Encode(List.filled(32, 9)),
+  });
+  final ans = await SocketReader(raw).readFrame();
+  raw.destroy();
+  check(ans?['error'] == 'update', 'parkoppling utan åtagande nekas');
+  check(b.connected, 'riktiga länken lever fortfarande');
 
   // 11. Disconnect while the PC controls: its cursor comes back.
   final macOnPc = b.pairs['aaa']!.rect!;

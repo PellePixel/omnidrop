@@ -14,6 +14,7 @@ const int kLinkPort = 47822;
 
 final _x25519 = X25519();
 final _aead = Chacha20.poly1305Aead();
+final _sha256 = Sha256();
 final _hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
 
 Uint8List randomBytes(int n) {
@@ -264,7 +265,8 @@ class SecureLink {
     final r = SocketReader(s);
     final myNonce = randomBytes(16);
     SimpleKeyPair? kp;
-    Map<String, dynamic> hello(List<int>? pub) => {
+    List<int>? myPub;
+    Map<String, dynamic> hello({List<int>? pub, List<int>? commit}) => {
       't': 'hello',
       'v': kProtocolVersion,
       'id': myId,
@@ -272,28 +274,78 @@ class SecureLink {
       'os': myOs,
       'nonce': base64Encode(myNonce),
       if (pub != null) 'pub': base64Encode(pub),
+      if (commit != null) 'commit': base64Encode(commit),
     };
 
+    // Pairing is committed: the side that starts sends only a hash of its
+    // key first and shows the key after the other side has shown its own.
+    // Nobody in the middle can then try keys until both codes match.
     Map<String, dynamic> theirs;
     List<int>? key;
+    List<int>? theirPub;
     if (initiator) {
       key = lookup(expectPeerId!);
       if (key == null) {
         kp = await _x25519.newKeyPair();
-        writeFrame(s, hello((await kp.extractPublicKey()).bytes));
+        myPub = (await kp.extractPublicKey()).bytes;
+        writeFrame(s, hello(commit: (await _sha256.hash(myPub)).bytes));
       } else {
-        writeFrame(s, hello(null));
+        writeFrame(s, hello());
       }
-      theirs = await _readHello(r);
+      try {
+        theirs = await _readHello(r);
+      } on SocketException catch (e) {
+        if (kp != null && '$e'.contains('känner inte igen')) {
+          throw const SocketException(
+            'Den andra enheten behöver uppdateras för att kunna kopplas ihop',
+          );
+        }
+        rethrow;
+      }
       if (theirs['id'] != expectPeerId) {
         throw const SocketException('Fel enhet svarade');
       }
+      if (kp != null) {
+        // Only now show our key.
+        final tp = theirs['pub'];
+        if (tp is! String) throw const SocketException('Parkoppling avbröts');
+        theirPub = base64Decode(tp);
+        writeFrame(s, {'t': 'reveal', 'pub': base64Encode(myPub!)});
+      }
     } else {
       theirs = await _readHello(r);
-      final pairing = theirs['pub'] != null;
-      if (pairing) {
+      if (theirs['pub'] != null) {
+        // An older version pairing without commitment: not accepted.
+        writeFrame(s, {'t': 'error', 'error': 'update'});
+        await s.flush();
+        throw const SocketException('Äldre version försökte koppla ihop');
+      }
+      final commit = theirs['commit'];
+      if (commit is String) {
+        // Never silently replace an existing pairing (someone using a known
+        // device's id): it must be forgotten first.
+        if (lookup(theirs['id'] as String) != null) {
+          writeFrame(s, {'t': 'error', 'error': 'already-paired'});
+          await s.flush();
+          throw const SocketException(
+            'Redan ihopkopplad enhet ville koppla om',
+          );
+        }
         kp = await _x25519.newKeyPair();
-        writeFrame(s, hello((await kp.extractPublicKey()).bytes));
+        myPub = (await kp.extractPublicKey()).bytes;
+        writeFrame(s, hello(pub: myPub));
+        final reveal = await r
+            .readFrame(maxLen: 4096)
+            .timeout(const Duration(seconds: 10));
+        final rp = reveal?['pub'];
+        if (reveal?['t'] != 'reveal' || rp is! String) {
+          throw const SocketException('Parkoppling avbröts');
+        }
+        theirPub = base64Decode(rp);
+        final h = (await _sha256.hash(theirPub)).bytes;
+        if (base64Encode(h) != commit) {
+          throw const SocketException('Parkopplingen stämde inte');
+        }
       } else {
         key = lookup(theirs['id'] as String);
         if (key == null) {
@@ -301,7 +353,7 @@ class SecureLink {
           await s.flush();
           throw const SocketException('Okänd enhet försökte ansluta');
         }
-        writeFrame(s, hello(null));
+        writeFrame(s, hello());
       }
     }
 
@@ -315,17 +367,21 @@ class SecureLink {
     List<int>? newKey;
     if (kp != null) {
       // Pairing: X25519, then both users compare a short code.
-      final theirPub = theirs['pub'];
-      if (theirPub == null) throw const SocketException('Parkoppling avbröts');
+      if (theirPub == null || theirPub.length != 32) {
+        throw const SocketException('Parkoppling avbröts');
+      }
       final shared = await _x25519.sharedSecretKey(
         keyPair: kp,
-        remotePublicKey: SimplePublicKey(
-          base64Decode(theirPub as String),
-          type: KeyPairType.x25519,
-        ),
+        remotePublicKey: SimplePublicKey(theirPub, type: KeyPairType.x25519),
       );
       final sharedBytes = await shared.extractBytes();
-      final salt = [...nI, ...nR];
+      if (sharedBytes.every((b) => b == 0)) {
+        throw const SocketException('Ogiltig nyckel'); // low-order point
+      }
+      final pubI = initiator ? myPub! : theirPub;
+      final pubR = initiator ? theirPub : myPub!;
+      // The code covers both keys and both nonces.
+      final salt = [...nI, ...nR, ...pubI, ...pubR];
       final sas = await _derive(sharedBytes, salt, 'omnidrop-sas');
       final code =
           (ByteData.sublistView(Uint8List.fromList(sas)).getUint32(0) % 1000000)
@@ -372,14 +428,20 @@ class SecureLink {
   }
 
   static Future<Map<String, dynamic>> _readHello(SocketReader r) async {
-    final m = await r.readFrame().timeout(const Duration(seconds: 10));
+    // Before anyone is known: small frames only.
+    final m = await r
+        .readFrame(maxLen: 4096)
+        .timeout(const Duration(seconds: 10));
     if (m == null) throw const SocketException('Anslutningen stängdes');
     if (m['t'] == 'error') {
-      throw SocketException(
-        m['error'] == 'not-paired'
-            ? 'Den andra enheten känner inte igen oss – parkoppla igen'
-            : '${m['error']}',
-      );
+      throw SocketException(switch (m['error']) {
+        'not-paired' =>
+          'Den andra enheten känner inte igen oss – parkoppla igen',
+        'update' => 'Uppdatera OmniDrop på båda enheterna och försök igen',
+        'already-paired' =>
+          'Redan ihopkopplad – välj Glöm på den andra enheten först',
+        _ => '${m['error']}',
+      });
     }
     if (m['t'] != 'hello') throw const FormatException('Oväntat svar');
     return m;
@@ -387,7 +449,9 @@ class SecureLink {
 
   static Future<bool> _readPair(SocketReader r) async {
     try {
-      final m = await r.readFrame().timeout(const Duration(minutes: 3));
+      final m = await r
+          .readFrame(maxLen: 4096)
+          .timeout(const Duration(minutes: 3));
       return m != null && m['t'] == 'pair' && m['ok'] == true;
     } on Object {
       return false;

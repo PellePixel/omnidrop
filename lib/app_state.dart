@@ -50,6 +50,16 @@ class AppState {
   Future<void> _writeAtomic(File f, String content) {
     final next = _writes.then((_) async {
       final tmp = File('${f.path}.tmp');
+      // Pairing keys live in here: only this user may read it (Linux in
+      // particular leaves new files readable by everyone).
+      if (!Platform.isWindows) {
+        await tmp.writeAsString('');
+        try {
+          await Process.run('chmod', ['600', tmp.path]);
+        } on Object {
+          // best effort
+        }
+      }
       await tmp.writeAsString(content, flush: true);
       await tmp.rename(f.path);
     });

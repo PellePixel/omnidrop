@@ -2133,7 +2133,22 @@ class KvmService {
 
   // -------------------------------------------------------------- linking
 
+  /// Handshakes with not-yet-known devices in progress (anyone on the
+  /// network can open many connections; only a few are served at once).
+  int _handshaking = 0;
+
   Future<void> _onAccept(Socket s) async {
+    if (_handshaking >= 8) {
+      s.destroy();
+      return;
+    }
+    _handshaking++;
+    var counted = true;
+    void done() {
+      if (counted) _handshaking--;
+      counted = false;
+    }
+
     try {
       final link = await SecureLink.accept(
         s,
@@ -2148,6 +2163,7 @@ class KvmService {
           return confirmPairing(o);
         },
       );
+      done();
       final id = link.peerId;
       if (link.newPairKey != null) {
         pairs[id] = PairInfo(
@@ -2169,6 +2185,7 @@ class KvmService {
       }
       await _adopt(link);
     } on Object catch (e) {
+      done();
       status = '$e';
       _notify();
     }
@@ -2266,6 +2283,7 @@ class KvmService {
       why = '$e';
     }
     if (why != null) _log('länken till ${link.peerName}: $why');
+    link.close(); // also after a failed decrypt: no half-open socket
     final p = _peers[link.peerId];
     if (p != null && p.link == link) {
       // Keep `watched`/`extendAsk`: watching resumes when it reconnects.

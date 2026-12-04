@@ -232,11 +232,20 @@ Future<void> setup({
   bool pcVirtual = false,
   List<(String, String)> pairOrder = const [(mac, pc), (lap, mac), (lap, pc)],
 }) async {
+  // Free ports from the system (fixed ones can be taken on CI machines);
+  // [basePort] only tells the scenarios apart.
+  Future<int> free() async {
+    final s = await ServerSocket.bind(InternetAddress.anyIPv4, 0);
+    final p = s.port;
+    await s.close();
+    return p;
+  }
+
   ports = {
-    mac: basePort,
-    pc: basePort + 1,
-    lap: basePort + 2,
-    phone: basePort + 3,
+    mac: await free(),
+    pc: await free(),
+    lap: await free(),
+    phone: await free(),
   };
   be = {
     mac: FakeBackend('mac', [

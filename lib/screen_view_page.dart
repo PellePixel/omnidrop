@@ -145,6 +145,15 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
     _fpsTimer = Timer.periodic(const Duration(seconds: 1), (_) {
       _fps = _frames;
       _frames = 0;
+      // A whole picture comes at least every ~10 s, even from a still
+      // screen: none for long means something got lost on the way.
+      final now = DateTime.now();
+      if (!peer.connected) {
+        _lastFrameAt = now;
+      } else if (now.difference(_lastFrameAt).inSeconds > 25) {
+        _lastFrameAt = now;
+        _askWhole();
+      }
     });
   }
 
@@ -211,6 +220,7 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
   }
 
   DateTime _askedWhole = DateTime.fromMillisecondsSinceEpoch(0);
+  DateTime _lastFrameAt = DateTime.now();
 
   void _askWhole() {
     final now = DateTime.now();
@@ -268,6 +278,7 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
     _image = next;
     _rect = f.rect;
     _frames++;
+    _lastFrameAt = DateTime.now();
     setState(() {});
   }
 

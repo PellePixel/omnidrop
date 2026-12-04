@@ -971,7 +971,8 @@ class KvmService {
     // A different size than the extra screen was made for (turned, new
     // device window): make it anew.
     for (final id in extendedBy) {
-      final e = peer(id).extendsUs!;
+      final e = peer(id).extendsUs;
+      if (e == null) continue; // went away during an earlier await
       final sig = '${e['w']}x${e['h']}@${e['dpr']}';
       final was = peer(id).extApplied;
       if (was != null &&

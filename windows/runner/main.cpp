@@ -50,6 +50,20 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   const int vdd_result = vdd::HandleCommandLine(command_line);
   if (vdd_result >= 0) return vdd_result;
   SetUnhandledExceptionFilter(OnCrash);
+  // One OmniDrop per user: two would install two mouse hooks fighting over
+  // the cursor (choppy, jumping) and over the ports and settings file.
+  // Starting it again shows the one already running.
+  HANDLE single = CreateMutexW(nullptr, TRUE, L"Local\\se.omnidrop.omnidrop");
+  if (single && GetLastError() == ERROR_ALREADY_EXISTS) {
+    HWND other = FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", L"OmniDrop");
+    if (other) {
+      if (IsIconic(other)) ShowWindow(other, SW_RESTORE);
+      ShowWindow(other, SW_SHOW);
+      SetForegroundWindow(other);
+    }
+    CloseHandle(single);
+    return EXIT_SUCCESS;
+  }
   // Attach to console when present (e.g., 'flutter run') or create a
   // new console when running with a debugger.
   if (!::AttachConsole(ATTACH_PARENT_PROCESS) && ::IsDebuggerPresent()) {

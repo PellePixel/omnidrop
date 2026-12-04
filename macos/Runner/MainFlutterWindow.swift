@@ -141,6 +141,8 @@ final class InputController {
   private var injPos: CGPoint?
   /// A drag went onto a stand-in display (see handle).
   private var draggedOver = false
+  /// The same for a cursor we drive for another computer.
+  private var injDraggedOver = false
   /// Other computers' windows shown here.
   fileprivate var proxies: [String: ProxyWindow] = [:]
   private var injTime: TimeInterval = 0
@@ -783,7 +785,19 @@ final class InputController {
     }
     let want = CGPoint(x: cur.x + dx, y: cur.y + dy)
     var p = want
-    if !onScreen(want) {
+    // Driven by the other computer's mouse and dragging (a window) onto
+    // its stand-in display: let the cursor go there, like our own mouse
+    // may. The window then shows over there; releasing the button hands
+    // the cursor back (see injectButton).
+    let onStandIn = { (q: CGPoint) in
+      self.virtualIDs.contains(where: { CGDisplayBounds($0).contains(q) })
+    }
+    if heldButtons.contains(0), !peerRects.isEmpty, !onScreen(want),
+      onStandIn(want) || onStandIn(cur)
+    {
+      p = onStandIn(want) ? want : cur  // past its far edge: stay
+      injDraggedOver = true
+    } else if !onScreen(want) {
       p = clampToScreens(want)
       // Pushed off our screens: the computer with the mouse decides where
       // the cursor goes (back, on to another computer, or stays here).
@@ -1018,6 +1032,26 @@ final class InputController {
     } else {
       count = lastDown?.button == b ? lastDown!.count : 1
       heldButtons.remove(b)
+      if b == 0, injDraggedOver {
+        injDraggedOver = false
+        if virtualIDs.contains(where: { CGDisplayBounds($0).contains(p) }) {
+          DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self = self else { return }
+            // Only follow a window that was really dropped there; else
+            // come back to our screens.
+            if self.standInWindows().isEmpty {
+              let q = self.inside(p)
+              self.injPos = q
+              self.injTime = ProcessInfo.processInfo.systemUptime
+              CGWarpMouseCursorPosition(q)
+              CGAssociateMouseAndMouseCursorPosition(1)
+              return
+            }
+            // Over to the computer whose screen that is (it has the mouse).
+            self.emit(["t": "edge", "x": p.x, "y": p.y, "src": "inject"])
+          }
+        }
+      }
     }
     let type: CGEventType
     let btn: CGMouseButton

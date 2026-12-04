@@ -61,7 +61,25 @@ class AppState {
         }
       }
       await tmp.writeAsString(content, flush: true);
-      await tmp.rename(f.path);
+      // Windows: antivirus, OneDrive or the search indexer may hold the
+      // file for a moment ("used by another process"). Try again, and as
+      // a last resort write it in place: a failed save must never stop
+      // the app from starting.
+      for (var i = 0; ; i++) {
+        try {
+          await tmp.rename(f.path);
+          return;
+        } on FileSystemException {
+          if (i >= 20) break;
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+        }
+      }
+      await f.writeAsString(content, flush: true);
+      try {
+        await tmp.delete();
+      } on Object {
+        // left behind: overwritten next time
+      }
     });
     _writes = next.catchError((Object _) {});
     return next;
@@ -101,7 +119,11 @@ class AppState {
       downloadDir = await _defaultDownloadDir();
       await Directory(downloadDir).create(recursive: true);
     }
-    await save();
+    try {
+      await save();
+    } on Object catch (e, st) {
+      Health.instance.error('inställningar sparades inte: $e', st);
+    }
 
     node = Node(
       id: id,

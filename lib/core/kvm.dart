@@ -743,7 +743,8 @@ class KvmService {
         final remote = _toPeerRect(to, local);
         final title = w['title'] as String? ?? '';
         final old = shared[id];
-        if (old != null && old.peer != to) await _unshare(id);
+        if (old != null && old.peer != to)
+          await _unshare(id, 'flyttad till en annan dator');
         final cur = shared[id];
         if (cur == null) {
           shared[id] = SharedWindow(to, local, remote, title);
@@ -757,7 +758,7 @@ class KvmService {
             // four times a second), and not an empty window there.
             _logOnce('fönstret "$title": $err');
             _captureFailedAt[id] = DateTime.now();
-            await _unshare(id);
+            await _unshare(id, 'kunde inte fångas');
           }
         } else if (!_sameRect(cur.remote, remote) || cur.title != title) {
           final resized =
@@ -774,13 +775,23 @@ class KvmService {
             await backend.stopWindowCapture(id);
             cur.flow.reset();
             if (await backend.startWindowCapture(id) != null)
-              await _unshare(id);
+              await _unshare(id, 'kunde inte fångas i ny storlek');
           }
         }
       }
       for (final id in shared.keys.toList()) {
-        if (!seen.contains(id)) await _unshare(id);
+        if (seen.contains(id)) {
+          _missed.remove(id);
+          continue;
+        }
+        // One scan that misses it (moving, minimize animation, a title
+        // change mid-list) must not close and reopen it over there: only
+        // when it stayed away for about a second.
+        final n = (_missed[id] ?? 0) + 1;
+        _missed[id] = n;
+        if (n >= 4) await _unshare(id, 'inte längre på den skärmen');
       }
+      _missed.removeWhere((id, _) => !shared.containsKey(id));
     } on Object catch (e) {
       _log('fönsterlistan: $e');
     } finally {
@@ -788,9 +799,20 @@ class KvmService {
     }
   }
 
-  Future<void> _unshare(int id) async {
+  /// Scans in a row a shared window was not found on the stand-in.
+  final _missed = <int, int>{};
+
+  /// When a stopped window capture was last restarted in place.
+  final _captureRestartAt = <int, DateTime>{};
+
+  Future<void> _unshare(int id, [String? why]) async {
     final w = shared.remove(id);
+    _missed.remove(id);
     if (w == null) return;
+    _log(
+      'fönstret "${w.title}" visas inte längre på ${_name(w.peer)}'
+      '${why == null ? '' : ' ($why)'}',
+    );
     await _releaseFrom(w.peer, windowsOnly: true);
     await backend.stopWindowCapture(id);
     await peer(w.peer).link?.send({'t': 'wclose', 'id': id});
@@ -1027,7 +1049,10 @@ class KvmService {
       if (keep(key)) {
         _keptDisplays.add(key);
         final left = peer(key).extKeepUntil!.difference(now);
-        Timer(left + const Duration(seconds: 1), () => unawaited(_updateCapture()));
+        Timer(
+          left + const Duration(seconds: 1),
+          () => unawaited(_updateCapture()),
+        );
         _log('${_name(key)} försvann – den extra skärmen sparas en stund');
       } else {
         await backend.extendStop(key);
@@ -1954,10 +1979,9 @@ class KvmService {
           label = 'OmniDrop – ${names.join(', ')}';
           key = '$sizes:${[for (final v in want) v.$1]}';
         }
-      } else if ((myOs == 'windows'
-              ? [?virtualPeer]
-              : enabledIds)
-          .any(_wantsVirtual)) {
+      } else if ((myOs == 'windows' ? [?virtualPeer] : enabledIds).any(
+        _wantsVirtual,
+      )) {
         key = _virtualApplied ?? 'off'; // wait until we know the sizes
       }
     }
@@ -2491,7 +2515,19 @@ class KvmService {
       final id = e['id'] as String? ?? '';
       final n = id.startsWith('w') ? int.tryParse(id.substring(1)) : null;
       if (n != null) {
-        await _unshare(n); // the window closed; a later scan re-adds it
+        // Try again in place first: closing and reopening it over there
+        // is what makes it flicker. Gone for real: a later scan re-adds it.
+        final w = shared[n];
+        final last = _captureRestartAt[n];
+        final again =
+            last == null || DateTime.now().difference(last).inSeconds >= 5;
+        _captureRestartAt[n] = DateTime.now();
+        if (w != null && again && await backend.startWindowCapture(n) == null) {
+          w.flow.reset();
+          _logOnce('fönstret "${w.title}": fångsten startades om');
+        } else {
+          await _unshare(n, 'fångsten slutade');
+        }
       } else if (_captures.remove(id)) {
         _log('skärmfångsten "$id" slutade av sig själv – startar om');
         await _updateCapture();

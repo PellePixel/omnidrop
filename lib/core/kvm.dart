@@ -274,6 +274,10 @@ class PeerState {
 
   /// The size the extra screen was made for ({w, h, dpr}).
   String? extApplied;
+
+  /// The link broke while it was our extra screen: the display is kept
+  /// until then, so a quick reconnect finds its windows where they were.
+  DateTime? extKeepUntil;
   ScreenFrame? frame;
   String? viewError;
 
@@ -551,6 +555,9 @@ class KvmService {
   /// uses us as extended screen (its peer id).
   final _captures = <String>{};
 
+  /// Extra screens kept (without capture) for a peer that may come back.
+  final _keptDisplays = <String>{};
+
   /// Macs and PCs share the mouse; other devices only show screens.
   static bool isComputer(String os) => os == 'macos' || os == 'windows';
 
@@ -584,10 +591,11 @@ class KvmService {
   /// Stops [peerId] being our extended screen.
   Future<void> endExtend(String peerId) async {
     final p = peer(peerId);
-    if (p.extendsUs == null) return;
+    if (p.extendsUs == null && p.extKeepUntil == null) return;
     p
       ..watchingUs = false
-      ..extendsUs = null;
+      ..extendsUs = null
+      ..extKeepUntil = null;
     await p.link?.send({
       't': 'viewerr',
       'ended': true,
@@ -602,7 +610,8 @@ class KvmService {
     for (final id in watchers) {
       peer(id)
         ..watchingUs = false
-        ..extendsUs = null;
+        ..extendsUs = null
+        ..extKeepUntil = null;
       await peer(id).link
           ?.send({'t': 'viewerr', 'error': 'Delningen stoppades på $myName'});
     }
@@ -948,7 +957,8 @@ class KvmService {
     for (final id in ids) {
       peer(id)
         ..watchingUs = false
-        ..extendsUs = null;
+        ..extendsUs = null
+        ..extKeepUntil = null;
       await peer(id).link?.send({'t': 'viewerr', 'error': err});
     }
   }
@@ -964,20 +974,40 @@ class KvmService {
       final e = peer(id).extendsUs!;
       final sig = '${e['w']}x${e['h']}@${e['dpr']}';
       final was = peer(id).extApplied;
-      if (was != null && was != sig && _captures.contains(id)) {
-        await backend.stopCapture(ext: id);
+      if (was != null &&
+          was != sig &&
+          (_captures.contains(id) || _keptDisplays.contains(id))) {
+        if (_captures.remove(id)) await backend.stopCapture(ext: id);
+        _keptDisplays.remove(id);
         await backend.extendStop(id);
-        _captures.remove(id);
       }
       peer(id).extApplied = sig;
     }
+    final now = DateTime.now();
+    bool keep(String id) {
+      final until = peer(id).extKeepUntil;
+      return until != null && now.isBefore(until);
+    }
+
     for (final key in _captures.difference(want).toList()) {
       await backend.stopCapture(ext: key == 'desk' ? null : key);
-      if (key != 'desk') {
+      _captures.remove(key);
+      if (key == 'desk') continue;
+      if (keep(key)) {
+        _keptDisplays.add(key);
+        final left = peer(key).extKeepUntil!.difference(now);
+        Timer(left + const Duration(seconds: 1), () => unawaited(_updateCapture()));
+        _log('${_name(key)} försvann – den extra skärmen sparas en stund');
+      } else {
         await backend.extendStop(key);
         _log('${_name(key)} är inte längre utökad skärm');
       }
-      _captures.remove(key);
+    }
+    for (final key in _keptDisplays.toList()) {
+      if (want.contains(key) || keep(key)) continue;
+      _keptDisplays.remove(key);
+      await backend.extendStop(key);
+      _log('${_name(key)} kom inte tillbaka – den extra skärmen tas bort');
     }
     for (final key in want.difference(_captures)) {
       if (key == 'desk') {
@@ -996,8 +1026,13 @@ class KvmService {
         final w = (e['w'] as num?)?.toInt() ?? 0;
         final h = (e['h'] as num?)?.toInt() ?? 0;
         final dpr = (e['dpr'] as num?)?.toDouble() ?? 1;
+        // Came back to the display kept for it: the same one again.
+        final reuse = _keptDisplays.remove(key);
+        peer(key).extKeepUntil = null;
         var err = w < 200 || h < 200
             ? 'Ogiltig skärmstorlek'
+            : reuse
+            ? null
             : await backend.extendStart(
                 key,
                 w,
@@ -1533,7 +1568,8 @@ class KvmService {
     if (p != null) {
       p
         ..watchingUs = false
-        ..extendsUs = null;
+        ..extendsUs = null
+        ..extKeepUntil = null;
       if (target == peerId || controller == peerId) unawaited(_dropRole());
       unawaited(() async {
         for (final b in p.heldButtons) {
@@ -2223,11 +2259,13 @@ class KvmService {
     // It re-sends 'view' if it still watches.
     await _releaseFrom(id);
     if (p.watchingUs) {
+      if (p.extendsUs != null) {
+        p.extKeepUntil = DateTime.now().add(const Duration(seconds: 90));
+      }
       p
         ..watchingUs = false
         ..extendsUs = null
-        ..extRect = null
-        ..extApplied = null;
+        ..extRect = null;
       unawaited(_updateCapture());
     }
     p.flow.reset();
@@ -2291,10 +2329,12 @@ class KvmService {
       p
         ..link = null
         ..ready = false
+        ..extKeepUntil = p.extendsUs != null
+            ? DateTime.now().add(const Duration(seconds: 90))
+            : p.extKeepUntil
         ..watchingUs = false
         ..extendsUs = null
         ..extRect = null
-        ..extApplied = null
         ..flow.reset();
       _log('anslutningen till ${link.peerName} bröts');
       // The cursor first: never left hidden while cleaning up.

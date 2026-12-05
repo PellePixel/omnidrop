@@ -313,7 +313,8 @@ void InputController::HandleCall(
                   return 0.0;
                 };
                 SizeVirtualSharp(static_cast<DWORD>(num((*wh)[0])),
-                                 static_cast<DWORD>(num((*wh)[1])));
+                                 static_cast<DWORD>(num((*wh)[1])),
+                                 GetBool(a, "sharp", false));
               }
             }
           }
@@ -513,11 +514,21 @@ void InputController::HandleCall(
         fr = wr;
       }
       double tx = GetDouble(a, "x", 0), ty = GetDouble(a, "y", 0);
+      // Its size too, when given (its copy was snapped or resized).
+      const double lw = GetDouble(a, "w", 0), lh = GetDouble(a, "h", 0);
+      double bx = tx + lw, by = ty + lh;
       ToPhysical(&tx, &ty);
+      ToPhysical(&bx, &by);
       const LONG x = static_cast<LONG>(tx) - (fr.left - wr.left);
       const LONG y = static_cast<LONG>(ty) - (fr.top - wr.top);
-      SetWindowPos(hwnd, nullptr, x, y, 0, 0,
-                   SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+      const LONG fw = fr.right - fr.left, fh = fr.bottom - fr.top;
+      const LONG nw = static_cast<LONG>(bx - tx), nh = static_cast<LONG>(by - ty);
+      const bool resize = lw >= 40 && lh >= 40 &&
+                          (std::abs(nw - fw) > 2 || std::abs(nh - fh) > 2);
+      SetWindowPos(hwnd, nullptr, x, y,
+                   resize ? nw + (wr.right - wr.left) - fw : 0,
+                   resize ? nh + (wr.bottom - wr.top) - fh : 0,
+                   (resize ? 0 : SWP_NOSIZE) | SWP_NOZORDER | SWP_NOACTIVATE);
     }
     result->Success();
   } else if (name == "focusWindow") {
@@ -1453,10 +1464,10 @@ bool SetMonitorScale(const std::wstring& gdi, UINT32 percent) {
 
 }  // namespace
 
-void InputController::SizeVirtualSharp(DWORD w, DWORD h) {
+void InputController::SizeVirtualSharp(DWORD w, DWORD h, bool sharp) {
   // Twice the pixels at 200 %: windows dragged there are drawn sharp for a
   // retina screen, and still take the other computer's size in the layout.
-  if (SizeVirtual(w * 2, h * 2)) {
+  if (sharp && SizeVirtual(w * 2, h * 2)) {
     const std::wstring dev = VirtualDeviceW();
     if (!dev.empty() && SetMonitorScale(dev, 200)) {
       RefreshVirtualCache();

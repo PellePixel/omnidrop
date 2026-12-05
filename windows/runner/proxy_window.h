@@ -50,6 +50,11 @@ class ProxyWindows {
     bool moved = false;
     POINT drag_from{0, 0};
     POINT window_from{0, 0};
+    // Being moved or resized by Windows (dragged, snapped, maximized):
+    // updates from the other computer wait, and the result goes there.
+    bool sizing = false;
+    bool applying = false;  // our own SetWindowPos (from the other side)
+    RECT size_from{0, 0, 0, 0};
     std::unique_ptr<H264Decoder> decoder;
     ULONGLONG asked_at = 0;  // when it last asked for a whole picture
     ULONGLONG live_at = 0;   // when the real window was last told to follow
@@ -60,6 +65,12 @@ class ProxyWindows {
   void Pointer(Proxy* p, LPARAM lp);
   void Button(Proxy* p, LPARAM lp, int b, bool down);
   void AskWhole(Proxy* p);
+  // The visible rect (client area) on screen, and telling the other
+  // computer where it is now ([live]: still being dragged).
+  static RECT Visible(HWND hwnd);
+  // Puts the window so its visible rect is [r] (the frame is outside it).
+  static void Place(HWND hwnd, RECT r);
+  void EmitMoved(Proxy* p, bool live);
 
   EmitFn emit_;
   std::function<POINT(POINT)> inside_;

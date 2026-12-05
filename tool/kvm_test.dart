@@ -52,6 +52,7 @@ class FakeBackend implements InputBackend {
     List<List<double>> sizes = const [],
     String name = '',
     String? monitor,
+    bool sharp = false,
   }) async {
     calls.add(
       'setVirtual $enable ${sizes.map((s) => '${s[0].round()}x${s[1].round()}').join(' ')}',
@@ -137,7 +138,13 @@ class FakeBackend implements InputBackend {
   @override
   Future<void> focusWindow(int id) async => calls.add('focusWindow $id');
   @override
-  Future<String?> moveWindow(int id, double x, double y) async {
+  Future<String?> moveWindow(
+    int id,
+    double x,
+    double y, {
+    double? w,
+    double? h,
+  }) async {
     calls.add('moveWindow $id ${x.round()},${y.round()}');
     return null;
   }
@@ -318,9 +325,17 @@ Future<void> main() async {
     'urklipp från PC:n följer med tillbaka',
   );
 
-  // 5. PC → Mac, Ctrl+C → ⌘C.
+  // 5. PC → Mac, Ctrl+C → ⌘C. The Mac is driving the PC just then (left
+  // over from before): the PC's own mouse still goes over, it wins.
+  ma.calls.clear();
+  ma.fire({'t': 'edge', 'x': 1442.0, 'y': 700.0, 'src': 'local'});
+  await until(() => b.role == KvmRole.controlled, 'Macen styr PC:n igen');
   mb.fire({'t': 'edge', 'x': -2.0, 'y': 100.0, 'src': 'local'});
   await until(() => ma.calls.contains('warpTo 1433,519'), 'PC → Mac');
+  await until(
+    () => b.role == KvmRole.controlling && a.role == KvmRole.controlled,
+    'PC:ns egen mus tar över fast Macen styrde den',
+  );
   mb.fire({'t': 'key', 'code': 0x1D, 'd': true});
   await until(() => ma.calls.contains('key 0x37 true'), 'Ctrl blir ⌘');
 

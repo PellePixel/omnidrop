@@ -48,6 +48,7 @@ class FakeBackend implements InputBackend {
     List<List<double>> sizes = const [],
     String name = '',
     String? monitor,
+    bool sharp = false,
   }) async {
     calls.add(
       'setVirtual $enable ${sizes.map((s) => '${s[0].round()}x${s[1].round()}').join(' ')} $name',
@@ -111,7 +112,13 @@ class FakeBackend implements InputBackend {
   @override
   Future<void> focusWindow(int id) async {}
   @override
-  Future<String?> moveWindow(int id, double x, double y) async => null;
+  Future<String?> moveWindow(
+    int id,
+    double x,
+    double y, {
+    double? w,
+    double? h,
+  }) async => null;
   @override
   Future<void> bringBackWindow(int id) async {}
   @override

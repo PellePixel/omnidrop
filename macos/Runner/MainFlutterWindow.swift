@@ -280,9 +280,14 @@ final class InputController {
           id: a["id"] as? Int ?? 0, maxWidth: a["maxWidth"] as? Int ?? 4096,
           codec: a["codec"] as? String, result: result)
       case "moveWindow":
+        let size: CGSize? = {
+          guard let w = a["w"] as? Double, let h = a["h"] as? Double, w >= 40, h >= 40
+          else { return nil }
+          return CGSize(width: w, height: h)
+        }()
         result(self.moveWindow(
           id: a["id"] as? Int ?? 0,
-          to: CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0)))
+          to: CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0), size: size))
       case "bringBackWindow":
         self.bringBackWindow(id: a["id"] as? Int ?? 0)
         result(nil)
@@ -432,6 +437,15 @@ final class InputController {
       if type == .leftMouseDown { draggedOver = false }
       if isMove, onStandIn {
         let at = event.location
+        // Already there before this move: left there by the other computer
+        // (it used a window here), not a crossing. A nudge of our own mouse
+        // must not take over the other computer: back onto our screens.
+        let before = CGPoint(x: at.x - dx, y: at.y - dy)
+        if virtualIDs.contains(where: { CGDisplayBounds($0).contains(before) }) {
+          CGWarpMouseCursorPosition(inside(at))
+          CGAssociateMouseAndMouseCursorPosition(1)
+          return nil
+        }
         if !peerRects.isEmpty {
           enterRemote()
           emit(["t": "edge", "x": at.x, "y": at.y, "src": "local"])
@@ -975,24 +989,47 @@ final class InputController {
   /// Its copy on another computer was dragged: our window [id] goes to the
   /// same place ([to]: top-left, global coordinates).
   /// Returns what happened (for the log).
-  private func moveWindow(id: Int, to: CGPoint) -> String {
+  private func moveWindow(id: Int, to: CGPoint, size want: CGSize? = nil) -> String {
     guard AXIsProcessTrusted() else { return "ingen behörighet (Hjälpmedel)" }
-    guard let (w, size) = axWindow(id: id) else { return "hittade inte fönstret" }
+    guard let (w, current) = axWindow(id: id) else { return "hittade inte fönstret" }
+    var size = current
+    // Its copy was snapped, maximized or resized over there: same size here
+    // (as far as the app allows).
+    if var s = want, abs(s.width - current.width) > 2 || abs(s.height - current.height) > 2,
+      let v = AXValueCreate(.cgSize, &s)
+    {
+      AXUIElementSetAttributeValue(w, kAXSizeAttribute as CFString, v)
+      size = s
+    }
     // Exactly where it was dropped – also across two screens – as long as
     // its title bar can still be grabbed: else onto the nearest screen.
     var p = to
     let probe = CGPoint(x: to.x + min(size.width / 2, 60), y: to.y + 10)
     let screens = virtualScreenRects()
     if let d = screens.first(where: { $0.contains(probe) }) {
-      p.y = max(p.y, d.minY + 25)  // not under the menu bar
+      p.y = max(p.y, d.minY + menuBar(on: d))  // not under a menu bar
     } else if let d = screens.min(by: { dist($0, probe) < dist($1, probe) }) {
       p.x = max(d.minX - size.width + 120, min(p.x, d.maxX - 120))
-      p.y = max(d.minY + 25, min(p.y, d.maxY - 40))
+      p.y = max(d.minY + menuBar(on: d), min(p.y, d.maxY - 40))
     }
     guard let v = AXValueCreate(.cgPoint, &p) else { return "fel" }
     let err = AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, v)
     return err == .success
       ? "flyttat till \(Int(p.x)),\(Int(p.y))" : "gick inte (\(err.rawValue))"
+  }
+
+  /// The height of the menu bar on display [d] (0: none there, e.g. with
+  /// "Displays have separate Spaces" off, on all but the main one).
+  private func menuBar(on d: CGRect) -> CGFloat {
+    let h = NSScreen.screens.first?.frame.height ?? 0
+    for s in NSScreen.screens {
+      let f = s.frame
+      let cg = CGRect(x: f.minX, y: h - f.maxY, width: f.width, height: f.height)
+      if abs(cg.minX - d.minX) < 1 && abs(cg.minY - d.minY) < 1 {
+        return max(0, f.maxY - s.visibleFrame.maxY)
+      }
+    }
+    return 0
   }
 
   private func dist(_ r: CGRect, _ p: CGPoint) -> CGFloat {

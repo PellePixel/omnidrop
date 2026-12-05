@@ -47,11 +47,15 @@ abstract class InputBackend {
   /// macOS: create one virtual display per size in [sizes] ([w, h]), i.e.
   /// one per screen of the other computer. Windows: use [monitor] (from the
   /// virtual display driver) as stand-in, set to the first size if possible.
+  /// [sharp] (Windows): the stand-in runs at twice the pixels and 200 %
+  /// (for a computer with a retina screen: its windows there are drawn
+  /// sharp for it).
   Future<bool> setVirtual({
     required bool enable,
     List<List<double>> sizes = const [],
     String name = '',
     String? monitor,
+    bool sharp = false,
   });
 
   /// Windows: monitors that could be the stand-in
@@ -131,8 +135,15 @@ abstract class InputBackend {
 
   /// Moves our window [id] so its visible frame's top-left is at [x],[y]
   /// (its copy on another computer was dragged there).
+  /// With [w]/[h], also resizes it (its copy was snapped or resized).
   /// Returns what happened, for the log (null: nothing to say).
-  Future<String?> moveWindow(int id, double x, double y) async => null;
+  Future<String?> moveWindow(
+    int id,
+    double x,
+    double y, {
+    double? w,
+    double? h,
+  }) async => null;
 
   /// Brings our window [id] to the front, so typing in its copy on the
   /// other computer goes into it.
@@ -995,7 +1006,15 @@ class KvmService {
           return;
         }
         _log('fönstret flyttas på ${_name(from)}');
-        await link.send({'t': 'wmove', 'id': id, 'x': there[0], 'y': there[1]});
+        // With its size: it may have been snapped, maximized or resized.
+        await link.send({
+          't': 'wmove',
+          'id': id,
+          'x': there[0],
+          'y': there[1],
+          'w': there[2],
+          'h': there[3],
+        });
         // Nothing came of it (an older version, no permission there): the
         // copy goes back to where the window really is.
         Timer(const Duration(seconds: 3), () {
@@ -1058,6 +1077,8 @@ class KvmService {
           id,
           (m['x'] as num).toDouble(),
           (m['y'] as num).toDouble(),
+          w: (m['w'] as num?)?.toDouble(),
+          h: (m['h'] as num?)?.toDouble(),
         );
         if (m['live'] == true) return;
         _log(
@@ -2102,6 +2123,7 @@ class KvmService {
     var key = 'off';
     var sizes = <List<double>>[];
     var label = 'OmniDrop';
+    var sharp = false;
     if (virtualMode) {
       final want = _expectedVirtual();
       if (want.isNotEmpty) {
@@ -2114,7 +2136,9 @@ class KvmService {
             [(tu[2] * s).roundToDouble(), (tu[3] * s).roundToDouble()],
           ];
           label = 'OmniDrop – ${_name(id)}';
-          key = 'mon:$virtualMonitor:$id:${sizes.first}';
+          // Retina Macs: windows dragged there are drawn at 2x for them.
+          sharp = pairs[id]?.os == 'macos';
+          key = 'mon:$virtualMonitor:$id:${sizes.first}:$sharp';
         } else {
           sizes = [
             for (final v in want) [v.$2[2], v.$2[3]],
@@ -2138,6 +2162,7 @@ class KvmService {
           sizes: sizes,
           name: label,
           monitor: virtualMonitor,
+          sharp: sharp,
         );
       } on Object {
         // unsupported here
@@ -2721,6 +2746,20 @@ class KvmService {
             'pekaren lämnar skärmen vid ${x.round()},${y.round()} → '
             '${to == null ? 'ingen' : _name(to)} (roll=${role.name})',
           );
+        }
+        // Being controlled, but our own mouse crossed (someone at this
+        // computer, not the one driving it): ours wins. The driver gets its
+        // cursor back, and ours goes over as usual. (Otherwise our mouse
+        // stays stuck here as long as the other side thinks it drives us.)
+        if (role == KvmRole.controlled && e['src'] == 'local' && to != null) {
+          final ctl = controller;
+          await _releaseHeld();
+          role = KvmRole.idle;
+          controller = null;
+          _log('egna musen tar över från ${_name(ctl)}');
+          await _linkOf(ctl)?.send({'t': 'leave', 'x': x, 'y': y});
+          await _handTo(to, x, y);
+          return;
         }
         if (to == null || role == KvmRole.controlled) {
           await backend.stopRemote(x, y);

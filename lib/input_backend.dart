@@ -136,12 +136,14 @@ class ChannelInputBackend implements InputBackend {
     List<List<double>> sizes = const [],
     String name = '',
     String? monitor,
+    bool sharp = false,
   }) async =>
       await _ch.invokeMethod<bool>('setVirtual', {
         'enable': enable,
         'sizes': sizes,
         'name': name,
         'monitor': monitor,
+        'sharp': sharp,
       }) ??
       false;
 
@@ -301,12 +303,20 @@ class ChannelInputBackend implements InputBackend {
   }
 
   @override
-  Future<String?> moveWindow(int id, double x, double y) async {
+  Future<String?> moveWindow(
+    int id,
+    double x,
+    double y, {
+    double? w,
+    double? h,
+  }) async {
     try {
       return await _ch.invokeMethod<String>('moveWindow', {
         'id': id,
         'x': x,
         'y': y,
+        'w': ?w,
+        'h': ?h,
       });
     } on Object catch (e, st) {
       Health.instance.error('moveWindow: $e', st);
@@ -434,6 +444,7 @@ class NullInputBackend implements InputBackend {
     List<List<double>> sizes = const [],
     String name = '',
     String? monitor,
+    bool sharp = false,
   }) async => false;
   @override
   Future<List<Map<String, dynamic>>> monitors() async => [];
@@ -476,7 +487,13 @@ class NullInputBackend implements InputBackend {
   @override
   Future<void> focusWindow(int id) async {}
   @override
-  Future<String?> moveWindow(int id, double x, double y) async => null;
+  Future<String?> moveWindow(
+    int id,
+    double x,
+    double y, {
+    double? w,
+    double? h,
+  }) async => null;
   @override
   Future<void> bringBackWindow(int id) async {}
   @override

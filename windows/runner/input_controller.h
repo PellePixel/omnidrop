@@ -71,8 +71,9 @@ class InputController {
   // converted to layout units. Crossings at its edge are not: along the
   // border they are where the cursor left our own screen.
   void EmitEdge(POINT p, const char* src, bool inside = false);
-  // Sets the stand-in to [w]x[h] layout units, at 200 % when it can.
-  void SizeVirtualSharp(DWORD w, DWORD h);
+  // Sets the stand-in to [w]x[h] layout units; [sharp]: at 200 % (twice
+  // the pixels) when the driver has that size.
+  void SizeVirtualSharp(DWORD w, DWORD h, bool sharp);
 
   // Return true to swallow the event (it goes to the other computer).
   bool OnRemoteMouse(WPARAM msg, const MSLLHOOKSTRUCT* m);

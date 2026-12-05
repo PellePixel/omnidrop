@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 
+#include <dwmapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -61,9 +62,18 @@ void ProxyWindows::Show(const std::string& key, RECT r,
   }
   auto it = proxies_.find(key);
   if (it != proxies_.end()) {
-    if (!it->second->dragging) {
-      SetWindowPos(it->second->hwnd, nullptr, r.left, r.top, w, h,
-                   SWP_NOZORDER | SWP_NOACTIVATE);
+    Proxy* q = it->second.get();
+    const RECT now = Visible(q->hwnd);
+    const bool same = std::abs(now.left - r.left) <= 1 &&
+                      std::abs(now.top - r.top) <= 1 &&
+                      std::abs((now.right - now.left) - w) <= 1 &&
+                      std::abs((now.bottom - now.top) - h) <= 1;
+    // Not while Windows moves it, and not out of a maximized state.
+    if (!q->dragging && !q->sizing && !same && !IsZoomed(q->hwnd) &&
+        !IsIconic(q->hwnd)) {
+      q->applying = true;
+      Place(q->hwnd, RECT{r.left, r.top, r.left + w, r.top + h});
+      q->applying = false;
     }
     SetWindowTextW(it->second->hwnd, title.c_str());
     return;
@@ -72,10 +82,24 @@ void ProxyWindows::Show(const std::string& key, RECT r,
   auto p = std::make_unique<Proxy>();
   p->owner = this;
   p->key = key;
-  p->hwnd = CreateWindowExW(WS_EX_APPWINDOW, kClass, title.c_str(), WS_POPUP,
-                            r.left, r.top, w, h, nullptr, nullptr,
-                            GetModuleHandleW(nullptr), p.get());
+  // A normal sizable window whose frame is all picture (WM_NCCALCSIZE):
+  // Windows then snaps, maximizes and arranges it like any other (drag to
+  // an edge, Win+arrows, snap layouts), and the real window follows.
+  p->hwnd = CreateWindowExW(
+      WS_EX_APPWINDOW, kClass, title.c_str(),
+      WS_POPUP | WS_THICKFRAME | WS_CAPTION | WS_SYSMENU | WS_MAXIMIZEBOX |
+          WS_MINIMIZEBOX,
+      r.left, r.top, w, h, nullptr, nullptr, GetModuleHandleW(nullptr),
+      p.get());
   if (!p->hwnd) return;
+  const MARGINS shadow{0, 0, 0, 1};
+  DwmExtendFrameIntoClientArea(p->hwnd, &shadow);
+  p->applying = true;
+  SetWindowPos(p->hwnd, nullptr, 0, 0, 0, 0,
+               SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE |
+                   SWP_FRAMECHANGED);
+  Place(p->hwnd, RECT{r.left, r.top, r.left + w, r.top + h});
+  p->applying = false;
   ShowWindow(p->hwnd, SW_SHOWNOACTIVATE);
   proxies_[key] = std::move(p);
 }
@@ -91,6 +115,43 @@ void ProxyWindows::AskWhole(Proxy* p) {
   emit_(EncodableMap{{EncodableValue("t"), EncodableValue("wev")},
                      {EncodableValue("key"), EncodableValue(p->key)},
                      {EncodableValue("k"), EncodableValue("whole")}});
+}
+
+RECT ProxyWindows::Visible(HWND hwnd) {
+  RECT c{0, 0, 0, 0};
+  GetClientRect(hwnd, &c);
+  POINT tl{c.left, c.top}, br{c.right, c.bottom};
+  ClientToScreen(hwnd, &tl);
+  ClientToScreen(hwnd, &br);
+  return RECT{tl.x, tl.y, br.x, br.y};
+}
+
+void ProxyWindows::Place(HWND hwnd, RECT r) {
+  RECT wr{};
+  GetWindowRect(hwnd, &wr);
+  const RECT v = Visible(hwnd);
+  const LONG dl = v.left - wr.left, dt = v.top - wr.top;
+  const LONG dr = wr.right - v.right, db = wr.bottom - v.bottom;
+  SetWindowPos(hwnd, nullptr, r.left - dl, r.top - dt,
+               (r.right - r.left) + dl + dr, (r.bottom - r.top) + dt + db,
+               SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void ProxyWindows::EmitMoved(Proxy* p, bool live) {
+  const RECT wr = Visible(p->hwnd);
+  double lx = wr.left, ly = wr.top;
+  if (to_layout_) to_layout_(&lx, &ly);
+  EncodableMap e{
+      {EncodableValue("t"), EncodableValue("wev")},
+      {EncodableValue("key"), EncodableValue(p->key)},
+      {EncodableValue("k"), EncodableValue("moved")},
+      {EncodableValue("rect"),
+       EncodableValue(EncodableList{
+           EncodableValue(lx), EncodableValue(ly),
+           EncodableValue(static_cast<double>(wr.right - wr.left)),
+           EncodableValue(static_cast<double>(wr.bottom - wr.top))})}};
+  if (live) e[EncodableValue("live")] = EncodableValue(true);
+  emit_(std::move(e));
 }
 
 void ProxyWindows::Frame(const std::string& key,
@@ -263,85 +324,13 @@ LRESULT ProxyWindows::Handle(Proxy* p, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEACTIVATE:
       return MA_ACTIVATE;
     case WM_MOUSEMOVE:
-      if (p->dragging) {
-        POINT m;
-        GetCursorPos(&m);
-        if (std::abs(m.x - p->drag_from.x) > 3 ||
-            std::abs(m.y - p->drag_from.y) > 3) {
-          p->moved = true;
-        }
-        if (p->moved) {
-          SetWindowPos(hwnd, nullptr, p->window_from.x + m.x - p->drag_from.x,
-                       p->window_from.y + m.y - p->drag_from.y, 0, 0,
-                       SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-          // The real window follows along (30 times a second), so it shows
-          // on its own computer as soon as it gets there, not on release.
-          const ULONGLONG now = GetTickCount64();
-          if (now - p->live_at >= 33) {
-            p->live_at = now;
-            RECT wr;
-            GetWindowRect(hwnd, &wr);
-            double lx = wr.left, ly = wr.top;
-            if (to_layout_) to_layout_(&lx, &ly);
-            emit_(EncodableMap{
-                {EncodableValue("t"), EncodableValue("wev")},
-                {EncodableValue("key"), EncodableValue(p->key)},
-                {EncodableValue("k"), EncodableValue("moved")},
-                {EncodableValue("live"), EncodableValue(true)},
-                {EncodableValue("rect"),
-                 EncodableValue(EncodableList{
-                     EncodableValue(lx), EncodableValue(ly),
-                     EncodableValue(static_cast<double>(wr.right - wr.left)),
-                     EncodableValue(
-                         static_cast<double>(wr.bottom - wr.top))})}});
-          }
-        }
-        return 0;
-      }
       Pointer(p, lp);
       return 0;
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK:
-      if (GET_Y_LPARAM(lp) < 32) {  // the title bar strip
-        // A drag moves the window (here, and the real one over there when
-        // dropped); a click without moving still goes over (tabs).
-        RECT wr;
-        GetWindowRect(hwnd, &wr);
-        GetCursorPos(&p->drag_from);
-        p->window_from = POINT{wr.left, wr.top};
-        p->dragging = true;
-        p->moved = false;
-        SetCapture(hwnd);
-        return 0;
-      }
       Button(p, lp, 0, true);
       return 0;
     case WM_LBUTTONUP:
-      if (p->dragging) {
-        p->dragging = false;
-        ReleaseCapture();
-        if (p->moved) {
-          // Where it was dropped – maybe back on its own computer's
-          // stand-in screen: that computer moves the real window there.
-          RECT wr;
-          GetWindowRect(hwnd, &wr);
-          double lx = wr.left, ly = wr.top;
-          if (to_layout_) to_layout_(&lx, &ly);
-          emit_(EncodableMap{
-              {EncodableValue("t"), EncodableValue("wev")},
-              {EncodableValue("key"), EncodableValue(p->key)},
-              {EncodableValue("k"), EncodableValue("moved")},
-              {EncodableValue("rect"),
-               EncodableValue(EncodableList{
-                   EncodableValue(lx), EncodableValue(ly),
-                   EncodableValue(static_cast<double>(wr.right - wr.left)),
-                   EncodableValue(static_cast<double>(wr.bottom - wr.top))})}});
-        } else {
-          Button(p, lp, 0, true);
-          Button(p, lp, 0, false);
-        }
-        return 0;
-      }
       Button(p, lp, 0, false);
       return 0;
     case WM_RBUTTONDOWN:
@@ -392,6 +381,103 @@ LRESULT ProxyWindows::Handle(Proxy* p, UINT msg, WPARAM wp, LPARAM lp) {
                          {EncodableValue("d"), EncodableValue(down)}});
       return 0;
     }
+    // ---- a window like any other for Windows (snap, maximize, resize)
+    case WM_NCCALCSIZE:
+      if (wp) {
+        // The picture covers the top too (no title bar of ours); the side
+        // and bottom frame stays, invisible, for resizing.
+        auto* nc = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
+        const LONG top = nc->rgrc[0].top;
+        DefWindowProcW(hwnd, msg, wp, lp);
+        nc->rgrc[0].top = top;
+        if (IsZoomed(hwnd)) {
+          // Maximized, it hangs over the screen edge by its frame.
+          const UINT dpi = GetDpiForWindow(hwnd);
+          nc->rgrc[0].top += GetSystemMetricsForDpi(SM_CYFRAME, dpi) +
+                             GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+        }
+        return 0;
+      }
+      break;
+    case WM_NCACTIVATE:
+      return DefWindowProcW(hwnd, msg, wp, -1);  // no frame painting
+    case WM_NCHITTEST: {
+      const LRESULT hit = DefWindowProcW(hwnd, msg, wp, lp);
+      if (hit != HTCLIENT) return hit;  // the invisible side/bottom frame
+      const POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+      const RECT v = Visible(hwnd);
+      if (!IsZoomed(hwnd) && pt.y < v.top + 5) {
+        return pt.x < v.left + 16    ? HTTOPLEFT
+               : pt.x >= v.right - 16 ? HTTOPRIGHT
+                                      : HTTOP;
+      }
+      // Its title bar strip: dragged by Windows (with snapping).
+      if (pt.y < v.top + 32) return HTCAPTION;
+      return HTCLIENT;
+    }
+    case WM_NCMOUSEMOVE: {
+      POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+      ScreenToClient(hwnd, &pt);
+      Pointer(p, MAKELPARAM(pt.x, pt.y));
+      break;
+    }
+    case WM_NCLBUTTONDOWN:
+      if (wp == HTCAPTION) {
+        // Windows' own move loop (returns on release). Nothing moved: it
+        // was a click on the title bar (a tab): that goes over.
+        const RECT before = Visible(hwnd);
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        DefWindowProcW(hwnd, msg, wp, lp);
+        const RECT after = Visible(hwnd);
+        if (EqualRect(&before, &after) && !IsZoomed(hwnd)) {
+          ScreenToClient(hwnd, &pt);
+          const LPARAM cl = MAKELPARAM(pt.x, pt.y);
+          Button(p, cl, 0, true);
+          Button(p, cl, 0, false);
+        }
+        return 0;
+      }
+      break;
+    case WM_ENTERSIZEMOVE:
+      p->sizing = true;
+      p->size_from = Visible(hwnd);
+      return 0;
+    case WM_EXITSIZEMOVE: {
+      p->sizing = false;
+      KillTimer(hwnd, 1);
+      const RECT v = Visible(hwnd);
+      // Where it was dropped (maybe back on its own computer's stand-in)
+      // and its size: the real window gets the same.
+      if (!EqualRect(&v, &p->size_from)) EmitMoved(p, false);
+      return 0;
+    }
+    case WM_WINDOWPOSCHANGED: {
+      const auto* pos = reinterpret_cast<const WINDOWPOS*>(lp);
+      const bool changed = (pos->flags & (SWP_NOMOVE | SWP_NOSIZE)) !=
+                           (SWP_NOMOVE | SWP_NOSIZE);
+      if (changed && !p->applying && !IsIconic(hwnd)) {
+        if (p->sizing) {
+          // Being dragged: the real window follows (30 times a second).
+          const ULONGLONG now = GetTickCount64();
+          if (now - p->live_at >= 33) {
+            p->live_at = now;
+            EmitMoved(p, true);
+          }
+        } else {
+          // Snapped, maximized or arranged by Windows: once it settles.
+          SetTimer(hwnd, 1, 150, nullptr);
+        }
+      }
+      if (changed) InvalidateRect(hwnd, nullptr, FALSE);
+      break;
+    }
+    case WM_TIMER:
+      if (wp == 1) {
+        KillTimer(hwnd, 1);
+        if (!p->sizing) EmitMoved(p, false);
+        return 0;
+      }
+      break;
     case WM_CLOSE:
       return 0;  // closed from the other computer, not here
   }

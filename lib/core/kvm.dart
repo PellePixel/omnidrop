@@ -1567,11 +1567,11 @@ class KvmService {
     _evSub = backend.events.listen(_onLocalEvent);
     await _ensureNative();
     _timer = Timer.periodic(const Duration(seconds: 2), (_) => _tick());
-    // Every 50 ms while a shared window is moving (it follows the mouse
-    // smoothly over there), else every 250 ms.
-    _winTimer = Timer.periodic(const Duration(milliseconds: 50), (_) {
+    // 60 times a second while a shared window is moving (its copy over
+    // there follows the mouse smoothly), else 4 times a second.
+    _winTimer = Timer.periodic(const Duration(milliseconds: 16), (_) {
       _winTick++;
-      if (_winTick % 5 == 0 || DateTime.now().isBefore(_winFastUntil)) {
+      if (_winTick % 15 == 0 || DateTime.now().isBefore(_winFastUntil)) {
         unawaited(_scanWindows());
       }
     });

@@ -1074,7 +1074,7 @@ final class InputController {
     if let p = proxies[key] {
       // Being dragged here: it follows the mouse, not the (later) updates.
       if p.frame != frame, !((p.contentView as? ProxyView)?.dragging ?? false) {
-        p.setFrame(frame, display: true)
+        p.setFrame(frame, display: false)  // same picture, just moved
         p.orderFrontRegardless()  // being moved over there: keep it on top
       }
       p.title = title

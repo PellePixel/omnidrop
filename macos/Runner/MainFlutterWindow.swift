@@ -880,8 +880,11 @@ final class InputController {
         let r = CGRect(dictionaryRepresentation: bd as CFDictionary),
         r.width > 40, r.height > 40
       else { continue }
-      let mid = CGPoint(x: r.midX, y: r.midY)
-      guard stands.contains(where: { $0.contains(mid) }) else { continue }
+      // Partly on a stand-in is enough (a corner dragged over shows there).
+      guard stands.contains(where: {
+        let i = $0.intersection(r)
+        return !i.isNull && i.width >= 32 && i.height >= 32
+      }) else { continue }
       let title = (w[kCGWindowName as String] as? String).flatMap { $0.isEmpty ? nil : $0 }
         ?? (w[kCGWindowOwnerName as String] as? String) ?? ""
       out.append(["id": num, "rect": [r.minX, r.minY, r.width, r.height], "title": title])

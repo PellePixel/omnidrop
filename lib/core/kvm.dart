@@ -745,6 +745,23 @@ class KvmService {
     ];
   }
 
+  /// The middle of the biggest part of [r] that lies on a stand-in display.
+  List<double>? _biggestPart(List<double> r) {
+    List<double>? best;
+    var area = 0.0;
+    for (final v in virtualScreens) {
+      final l = max(r[0], v[0]), t = max(r[1], v[1]);
+      final rr = min(r[0] + r[2], v[0] + v[2]);
+      final b = min(r[1] + r[3], v[1] + v[3]);
+      if (rr - l < 32 || b - t < 32) continue;
+      if ((rr - l) * (b - t) > area) {
+        area = (rr - l) * (b - t);
+        best = [(l + rr) / 2, (t + b) / 2];
+      }
+    }
+    return best;
+  }
+
   Future<void> _scanWindows() async {
     if (_scanBusy) return;
     _scanBusy = true;
@@ -758,7 +775,10 @@ class KvmService {
         final local = [
           for (final v in w['rect'] as List) (v as num).toDouble(),
         ];
-        final to = _peerAt(local[0] + local[2] / 2, local[1] + local[3] / 2);
+        // The computer whose stand-in holds the biggest part of it (a
+        // corner dragged over already shows there).
+        final at = _biggestPart(local);
+        final to = at == null ? null : _peerAt(at[0], at[1]);
         if (to == null || !peer(to).connected) continue;
         final failed = _captureFailedAt[id];
         if (failed != null &&
@@ -780,7 +800,11 @@ class KvmService {
               ?.send({'t': 'win', 'id': id, 'rect': remote, 'title': title});
           final err = await _startWindowCapture(id);
           if (err == null) {
-            _log('fönstret "$title" visas på ${_name(to)}');
+            final video = peer(to).video.contains('h264');
+            _log(
+              'fönstret "$title" visas på ${_name(to)}'
+              '${video ? ' (video)' : ' (JPEG)'}',
+            );
           } else {
             // Not again for a while (no window flashing on the other side
             // four times a second), and not an empty window there.

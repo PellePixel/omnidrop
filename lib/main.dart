@@ -905,6 +905,10 @@ class _TransferCard extends StatelessWidget {
         sub = t.direction == Direction.send
             ? 'Väntar på att ${t.peerName} accepterar…'
             : 'Väntar på ditt svar…';
+      case TransferStatus.running when t.retrying != null:
+        sub =
+            '${fmtBytes(t.bytesDone)} av ${fmtBytes(t.totalBytes)} · '
+            'anslutningen bröts, fortsätter strax (${t.retrying})';
       case TransferStatus.running:
         final sp = t.speed;
         final eta = sp > 0 ? (t.totalBytes - t.bytesDone) / sp : 0;

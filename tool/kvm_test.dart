@@ -666,6 +666,28 @@ Future<void> main() async {
     () => mb.calls.contains('proxyFrame aaa|42 5 h264 [800, 600]'),
     'videobilden av fönstret kommer fram',
   );
+  // Dragged back so only a corner is still over there: it stays shown
+  // there (that corner shows on the PC, the rest here).
+  ma.windows = [
+    {
+      'id': 42,
+      'rect': [pr[0] - 300, pr[1] + 1037, 400.0, 300.0],
+      'title': 'Anteckningar',
+    },
+  ];
+  await Future<void>.delayed(const Duration(milliseconds: 1600));
+  check(
+    !mb.calls.contains('proxyClose aaa|42'),
+    'ett hörn kvar på PC:n räcker för att fönstret visas där',
+  );
+  ma.windows = [
+    {
+      'id': 42,
+      'rect': [pr[0] + 10, pr[1] + 1037, 400.0, 300.0],
+      'title': 'Anteckningar',
+    },
+  ];
+  await Future<void>.delayed(const Duration(milliseconds: 700));
   mb.fire({'t': 'wev', 'key': 'aaa|42', 'k': 'ptr', 'fx': 0.5, 'fy': 0.5});
   mb.fire({'t': 'wev', 'key': 'aaa|42', 'k': 'btn', 'b': 0, 'd': true});
   final px = (pr[0] + 10 + 0.5 * 399).round(),

@@ -55,6 +55,9 @@ class Transfer {
   TransferStatus status = TransferStatus.waiting;
   String? error;
   String? savedTo;
+
+  /// The connection broke and it is trying again (continues where it was).
+  String? retrying;
   final _sw = Stopwatch();
   final _samples = <(int, int)>[]; // (ms, bytes) for moving speed average
 
@@ -98,6 +101,7 @@ class Transfer {
     }
     status = s;
     error = err;
+    retrying = null;
     _sw.stop();
   }
 
@@ -141,6 +145,10 @@ class Node {
 
   ServerSocket? _server;
   final _incoming = <String, _Incoming>{};
+
+  /// Transfers accepted here (sender|tid): one coming back after a broken
+  /// connection isn't asked about again.
+  final _accepted = <String>{};
 
   /// Partial-file keys of transfers being received right now.
   final _receiving = <String>{};
@@ -291,17 +299,31 @@ class Node {
       peerName: m['name'] as String? ?? 'Okänd',
       files: files,
     );
+    final key = '${m['from']}|${m['tid']}';
+    // The same transfer again after its connection broke: it continues in
+    // the same row, without asking again.
+    final again = m['resume'] == true && _accepted.contains(key);
+    if (again) {
+      final i = transfers.indexWhere(
+        (o) => o.id == t.id && o.direction == Direction.receive,
+      );
+      if (i >= 0) {
+        final old = transfers.removeAt(i);
+        old.status = TransferStatus.cancelled; // not shown any more
+      }
+    }
     transfers.insert(0, t);
     _notify();
 
     bool ok;
     try {
-      ok = await onOffer(
-        IncomingOffer(t, m['from'] as String, s.remoteAddress),
-      );
+      ok =
+          again ||
+          await onOffer(IncomingOffer(t, m['from'] as String, s.remoteAddress));
     } on Object {
       ok = false;
     }
+    if (ok) _accepted.add(key);
     if (!ok) {
       t._finish(TransferStatus.declined);
       writeFrame(s, {'type': 'answer', 'accept': false});
@@ -385,9 +407,12 @@ class Node {
     return t;
   }
 
+  /// Wi-Fi drops out now and then (a router on a radar channel goes quiet
+  /// for up to a minute): a broken transfer tries again by itself and
+  /// continues where it was, for a few minutes before it gives up.
   Future<void> _runSend(Transfer t, InternetAddress host, int port) async {
-    final sockets = <Socket>[];
     var cancelled = false;
+    final sockets = <Socket>[];
     t._cancel = () {
       cancelled = true;
       for (final s in sockets) {
@@ -396,6 +421,40 @@ class Node {
       t._finish(TransferStatus.cancelled);
       _notify();
     };
+    final giveUp = DateTime.now().add(const Duration(minutes: 5));
+    for (var attempt = 0; ; attempt++) {
+      final err = await _sendOnce(
+        t,
+        host,
+        port,
+        sockets,
+        () => cancelled,
+        resume: attempt > 0,
+      );
+      if (err == null || cancelled) break;
+      if (DateTime.now().isAfter(giveUp)) {
+        t._finish(TransferStatus.failed, err);
+        break;
+      }
+      t.retrying = '$err – försöker igen';
+      _notify();
+      await Future<void>.delayed(Duration(seconds: min(2 + attempt * 2, 10)));
+      if (cancelled) break;
+    }
+    _notify();
+  }
+
+  /// One go. Null: finished (done, declined, failed for good); else why
+  /// the connection broke (worth another try).
+  Future<String?> _sendOnce(
+    Transfer t,
+    InternetAddress host,
+    int port,
+    List<Socket> sockets,
+    bool Function() isCancelled, {
+    required bool resume,
+  }) async {
+    sockets.clear();
     try {
       final ctrl = await Socket.connect(
         host,
@@ -411,9 +470,17 @@ class Node {
         'tid': t.id,
         'from': id,
         'name': name,
+        'resume': resume, // accepted before: no need to ask again
         'files': [for (final f in t.files) f.toJson()],
       });
-      final ans = await cr.readFrame();
+      final ans = await cr.readFrame().timeout(
+        // A person may be answering the first time; a resume is automatic.
+        resume ? const Duration(seconds: 20) : const Duration(minutes: 10),
+      );
+      if (ans == null && resume) {
+        ctrl.destroy();
+        return 'Mottagaren svarade inte';
+      }
       if (ans == null || ans['accept'] != true) {
         t._finish(
           ans == null
@@ -426,9 +493,11 @@ class Node {
         );
         ctrl.destroy();
         _notify();
-        return;
+        return null;
       }
       // Build the work queue, skipping chunks the receiver already has.
+      t.bytesDone = 0;
+      t.retrying = null;
       final have = (ans['have'] as List)
           .map((e) => (e as List).cast<int>().toSet())
           .toList();
@@ -483,7 +552,7 @@ class Node {
         RandomAccessFile? raf;
         var rafFor = -1;
         try {
-          while (!cancelled && next < queue.length) {
+          while (!isCancelled() && next < queue.length) {
             final (fi, ci) = queue[next++];
             final f = t.files[fi];
             if (rafFor != fi) {
@@ -508,15 +577,15 @@ class Node {
         }
       }
 
-      // Nothing moving for a minute (the receiver went to sleep, Wi-Fi
-      // gone): TCP would wait for ages, so give up.
+      // Nothing moving for 20 s (Wi-Fi gone, the receiver asleep): TCP
+      // would wait for ages; start over instead (it continues).
       var lastBytes = t.bytesDone;
       var still = 0;
       final watchdog = Timer.periodic(const Duration(seconds: 5), (_) {
         if (t.bytesDone != lastBytes) {
           lastBytes = t.bytesDone;
           still = 0;
-        } else if (++still >= 12) {
+        } else if (++still >= 4) {
           for (final s in sockets) {
             s.destroy();
           }
@@ -538,13 +607,14 @@ class Node {
       ctrl.destroy();
       t.bytesDone = t.totalBytes;
       t._finish(TransferStatus.done);
+      return null;
     } on Object catch (e) {
       for (final s in sockets) {
         s.destroy();
       }
-      if (!cancelled) t._finish(TransferStatus.failed, _errText(e));
+      if (isCancelled()) return null;
+      return _errText(e);
     }
-    _notify();
   }
 }
 

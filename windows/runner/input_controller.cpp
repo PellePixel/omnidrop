@@ -1514,8 +1514,12 @@ BOOL CALLBACK ScanWindow(HWND hwnd, LPARAM data) {
     GetWindowRect(hwnd, &r);
   }
   if (r.right - r.left < 40 || r.bottom - r.top < 40) return TRUE;
-  const POINT mid{(r.left + r.right) / 2, (r.top + r.bottom) / 2};
-  if (!PtInRect(&s->stand, mid)) return TRUE;
+  // Partly on the stand-in is enough (a corner dragged over shows there).
+  RECT both;
+  if (!IntersectRect(&both, &s->stand, &r) || both.right - both.left < 32 ||
+      both.bottom - both.top < 32) {
+    return TRUE;
+  }
   wchar_t title[256] = {0};
   GetWindowTextW(hwnd, title, 256);
   s->out.push_back(EncodableValue(EncodableMap{

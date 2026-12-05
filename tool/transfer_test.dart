@@ -108,6 +108,86 @@ Future<void> main() async {
     check(open == 0, 'inga anslutningar läcker ($open öppna)');
   }
 
+  // 5. The connection breaks in the middle (Wi-Fi gone for a moment): it
+  // continues by itself where it was, without asking the receiver again.
+  var asked = 0;
+  final dst2 = Directory('${tmp.path}/dst2')..createSync();
+  final r2 = Node(
+    id: 'ccc',
+    name: 'C',
+    downloadDir: dst2.path,
+    onOffer: (_) async {
+      asked++;
+      return true;
+    },
+    port: 0,
+  );
+  await r2.start();
+  final big = File('${src.path}/big.bin');
+  final bytes = List<int>.generate(24 << 20, (i) => (i * 31) & 0xFF);
+  big.writeAsBytesSync(bytes);
+  // A relay that cuts every connection once 6 MB went through, then
+  // refuses for 3 s.
+  var through = 0;
+  var cut = false;
+  var down = false;
+  final live = <Socket>[];
+  final relay = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+  relay.listen((c) async {
+    if (down) {
+      c.destroy();
+      return;
+    }
+    final up = await Socket.connect(InternetAddress.loopbackIPv4, r2.port);
+    live
+      ..add(c)
+      ..add(up);
+    c.listen(
+      (d) {
+        through += d.length;
+        up.add(d);
+        if (!cut && through > 6 << 20) {
+          cut = true;
+          down = true;
+          for (final x in live) {
+            x.destroy();
+          }
+          Future<void>.delayed(const Duration(seconds: 3), () => down = false);
+        }
+      },
+      onDone: up.destroy,
+      onError: (_) => up.destroy(),
+    );
+    up.listen(c.add, onDone: c.destroy, onError: (_) => c.destroy());
+  });
+  final t5 = s.send(InternetAddress.loopbackIPv4, relay.port, [
+    FileEntry(relPath: 'big.bin', size: bytes.length, localPath: big.path),
+  ]);
+  var sawRetry = false;
+  final until = DateTime.now().add(const Duration(seconds: 60));
+  while ((t5.status == TransferStatus.waiting ||
+          t5.status == TransferStatus.running) &&
+      DateTime.now().isBefore(until)) {
+    if (t5.retrying != null) sawRetry = true;
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+  }
+  await Future<void>.delayed(const Duration(milliseconds: 300));
+  check(cut, 'anslutningen bröts mitt i');
+  check(sawRetry, 'den försöker igen av sig själv');
+  check(t5.status == TransferStatus.done, 'och blir klar (${t5.error ?? ''})');
+  final got = File('${dst2.path}/big.bin');
+  check(
+    got.existsSync() && got.lengthSync() == bytes.length,
+    'hela filen kom fram',
+  );
+  check(asked == 1, 'mottagaren tillfrågades bara en gång ($asked)');
+  check(
+    r2.transfers.where((x) => x.id == t5.id).length == 1,
+    'en rad hos mottagaren, inte en per försök',
+  );
+  await relay.close();
+  await r2.stop();
+
   await s.stop();
   await r.stop();
   await tmp.delete(recursive: true);

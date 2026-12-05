@@ -1245,8 +1245,14 @@ std::vector<RECT> InputController::Monitors() const {
     for (const auto& kv : ext_devices_) ext.insert(kv.second);
   }
   // Our own screens: not the stand-in, not extra screens shown on phones.
+  // A virtual-display-driver monitor never is (also before Dart has said
+  // which one is the stand-in: right after starting, it would otherwise
+  // count as ours and make this computer look much bigger to the others).
   for (const auto& m : AllMonitors()) {
     const std::string d = Utf8(m.device.c_str());
+    if (AdapterOf(m.device).find("Virtual Display") != std::string::npos) {
+      continue;
+    }
     if ((dev.empty() || d != dev) && ext.count(d) == 0) {
       out.push_back(m.rect);
     }

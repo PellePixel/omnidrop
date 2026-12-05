@@ -1,5 +1,7 @@
 #include "vdd_installer.h"
 
+#include <algorithm>
+
 // clang-format off
 #include <setupapi.h>
 #include <devguid.h>
@@ -57,14 +59,24 @@ void WriteSettings(int width, int height) {
   CreateDirectoryW(kSettingsDir, nullptr);
   std::wstring path = std::wstring(kSettingsDir) + L"\\vdd_settings.xml";
   std::vector<std::pair<int, int>> sizes;
-  if (width >= 640 && height >= 480) sizes.push_back({width, height});
+  if (width >= 640 && height >= 480) {
+    sizes.push_back({width, height});
+    // Twice that, run at 200 %: windows shown on a retina screen are sharp.
+    sizes.push_back({width * 2, height * 2});
+  }
   for (auto s : std::vector<std::pair<int, int>>{{1280, 800},
                                                  {1440, 900},
                                                  {1512, 982},
                                                  {1728, 1117},
                                                  {1920, 1080},
-                                                 {2560, 1440}}) {
-    if (s.first != width || s.second != height) sizes.push_back(s);
+                                                 {2560, 1440},
+                                                 {2560, 1600},
+                                                 {2880, 1800},
+                                                 {3024, 1964},
+                                                 {3456, 2234}}) {
+    if (std::find(sizes.begin(), sizes.end(), s) == sizes.end()) {
+      sizes.push_back(s);
+    }
   }
   std::ostringstream x;
   x << "<?xml version='1.0' encoding='utf-8'?>\n"

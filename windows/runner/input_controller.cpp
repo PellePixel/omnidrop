@@ -278,11 +278,18 @@ void InputController::HandleCall(
     EncodableList list;
     RECT r;
     if (VirtualRect(&r)) {
+      RefreshVirtualCache();
+      // In layout units: at 200 % it stands for the same size.
+      double s = 1.0;
+      {
+        std::lock_guard<std::mutex> lock(vr_mu_);
+        s = vr_scale_;
+      }
       list.push_back(EncodableValue(EncodableList{
           EncodableValue(static_cast<double>(r.left)),
           EncodableValue(static_cast<double>(r.top)),
-          EncodableValue(static_cast<double>(r.right - r.left)),
-          EncodableValue(static_cast<double>(r.bottom - r.top))}));
+          EncodableValue(std::round((r.right - r.left) / s)),
+          EncodableValue(std::round((r.bottom - r.top) / s))}));
     }
     result->Success(EncodableValue(list));
   } else if (name == "setVirtual") {
@@ -305,8 +312,8 @@ void InputController::HandleCall(
                   if (auto n = std::get_if<int32_t>(&x)) return double(*n);
                   return 0.0;
                 };
-                SizeVirtual(static_cast<DWORD>(num((*wh)[0])),
-                            static_cast<DWORD>(num((*wh)[1])));
+                SizeVirtualSharp(static_cast<DWORD>(num((*wh)[0])),
+                                 static_cast<DWORD>(num((*wh)[1])));
               }
             }
           }
@@ -505,8 +512,10 @@ void InputController::HandleCall(
                                        sizeof(fr)))) {
         fr = wr;
       }
-      const LONG x = static_cast<LONG>(GetDouble(a, "x", 0)) - (fr.left - wr.left);
-      const LONG y = static_cast<LONG>(GetDouble(a, "y", 0)) - (fr.top - wr.top);
+      double tx = GetDouble(a, "x", 0), ty = GetDouble(a, "y", 0);
+      ToPhysical(&tx, &ty);
+      const LONG x = static_cast<LONG>(tx) - (fr.left - wr.left);
+      const LONG y = static_cast<LONG>(ty) - (fr.top - wr.top);
       SetWindowPos(hwnd, nullptr, x, y, 0, 0,
                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
@@ -586,7 +595,9 @@ void InputController::HandleCall(
     if (!proxies_) {
       proxies_ = std::make_unique<ProxyWindows>(
           [this](EncodableMap e) { Emit(std::move(e)); },
-          [this](POINT p) { return Inside(p, 16); });
+          [this](POINT p) { return Inside(p, 16); },
+          [this](double* x, double* y) { ToLayout(x, y); },
+          [this](double* x, double* y) { ToPhysical(x, y); });
     }
     const std::string key = GetString(a, "key", "");
     if (name == "proxyClose") {
@@ -779,9 +790,60 @@ bool InputController::CachedVirtualRect(RECT* out) const {
 void InputController::RefreshVirtualCache() {
   RECT r;
   const bool ok = VirtualRect(&r);
+  double s = 1.0;
+  if (ok) {
+    UINT dx = 96, dy = 96;
+    HMONITOR mon = MonitorFromPoint(POINT{r.left + 1, r.top + 1},
+                                    MONITOR_DEFAULTTONULL);
+    if (mon && SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dx, &dy))) {
+      s = std::max(1.0, dx / 96.0);
+    }
+  }
   std::lock_guard<std::mutex> lock(vr_mu_);
   vr_valid_ = ok;
   if (ok) vr_cache_ = r;
+  vr_scale_ = s;
+}
+
+void InputController::ToLayout(double* x, double* y) const {
+  RECT vr;
+  double s;
+  {
+    std::lock_guard<std::mutex> lock(vr_mu_);
+    if (!vr_valid_ || vr_scale_ < 1.01) return;
+    vr = vr_cache_;
+    s = vr_scale_;
+  }
+  if (*x >= vr.left && *x < vr.right && *y >= vr.top && *y < vr.bottom) {
+    *x = vr.left + (*x - vr.left) / s;
+    *y = vr.top + (*y - vr.top) / s;
+  }
+}
+
+void InputController::ToPhysical(double* x, double* y) const {
+  RECT vr;
+  double s;
+  {
+    std::lock_guard<std::mutex> lock(vr_mu_);
+    if (!vr_valid_ || vr_scale_ < 1.01) return;
+    vr = vr_cache_;
+    s = vr_scale_;
+  }
+  const double r = vr.left + (vr.right - vr.left) / s;
+  const double b = vr.top + (vr.bottom - vr.top) / s;
+  if (*x >= vr.left && *x < r && *y >= vr.top && *y < b) {
+    *x = vr.left + (*x - vr.left) * s;
+    *y = vr.top + (*y - vr.top) * s;
+  }
+}
+
+void InputController::EmitEdge(POINT p, const char* src) {
+  double x = p.x, y = p.y;
+  ToLayout(&x, &y);
+  Emit(EncodableMap{{EncodableValue("t"), EncodableValue("edge")},
+                    {EncodableValue("x"), EncodableValue(x)},
+                    {EncodableValue("y"), EncodableValue(y)},
+                    {EncodableValue("src"), EncodableValue(src)}});
 }
 
 void InputController::DrainEvents() {
@@ -821,10 +883,7 @@ void InputController::OnRawInput(LPARAM lparam) {
     // Dragging onto the stand-in monitor: the mouse hook lets it through.
     if (lbutton_ && CachedVirtualRect(&vr) && PtInRect(&vr, q)) return;
     if (!EnterRemote(p)) return;
-    Emit(EncodableMap{{EncodableValue("t"), EncodableValue("edge")},
-                      {EncodableValue("x"), EncodableValue(double(q.x))},
-                      {EncodableValue("y"), EncodableValue(double(q.y))},
-                      {EncodableValue("src"), EncodableValue("local")}});
+    EmitEdge(q, "local");
   }
 }
 
@@ -901,13 +960,7 @@ VOID CALLBACK InputController::FollowDrop(HWND, UINT, UINT_PTR id, DWORD) {
   if (!g_instance || g_instance->remote_) return;
   const POINT at = g_instance->follow_at_;
   POINT cur = at;
-  if (g_instance->EnterRemote(cur)) {
-    g_instance->Emit(
-        EncodableMap{{EncodableValue("t"), EncodableValue("edge")},
-                     {EncodableValue("x"), EncodableValue(double(at.x))},
-                     {EncodableValue("y"), EncodableValue(double(at.y))},
-                     {EncodableValue("src"), EncodableValue("local")}});
-  }
+  if (g_instance->EnterRemote(cur)) g_instance->EmitEdge(at, "local");
 }
 
 LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,
@@ -979,11 +1032,9 @@ LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,
         return 1;
       }
       if (g_instance->armed_) {
-        if (g_instance->EnterRemote(cur)) g_instance->Emit(
-            EncodableMap{{EncodableValue("t"), EncodableValue("edge")},
-                         {EncodableValue("x"), EncodableValue(double(m->pt.x))},
-                         {EncodableValue("y"), EncodableValue(double(m->pt.y))},
-                         {EncodableValue("src"), EncodableValue("local")}});
+        if (g_instance->EnterRemote(cur)) {
+          g_instance->EmitEdge(m->pt, "local");
+        }
       }
       return 1;  // the cursor never stays on the stand-in monitor
     }
@@ -1271,7 +1322,11 @@ bool InputController::EdgePush(POINT p, double dx, double dy,
   if (dy > 0) probes[n++] = POINT{p.x, p.y + 2};
   if (dy < 0) probes[n++] = POINT{p.x, p.y - 2};
   for (int i = 0; i < n; i++) {
-    if (!OnScreen(probes[i]) && InPeer(probes[i])) {
+    double lx = probes[i].x, ly = probes[i].y;
+    ToLayout(&lx, &ly);
+    const POINT lp{static_cast<LONG>(std::floor(lx)),
+                   static_cast<LONG>(std::floor(ly))};
+    if (!OnScreen(probes[i]) && InPeer(lp)) {
       *enter = probes[i];
       return true;
     }
@@ -1327,6 +1382,89 @@ bool InputController::SizeVirtual(DWORD w, DWORD h) {
     dm.dmSize = sizeof(dm);
   }
   return false;
+}
+
+namespace {
+
+// Windows' per-monitor scale (Settings > Display > Scale) has no public
+// API: this is the one Settings itself uses (DisplayConfig types -3/-4,
+// steps relative to the recommended scale).
+struct DpiScaleGet {
+  DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+  INT32 min_rel;
+  INT32 cur_rel;
+  INT32 max_rel;
+};
+struct DpiScaleSet {
+  DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+  INT32 rel;
+};
+const UINT32 kDpiSteps[] = {100, 125, 150, 175, 200, 225,
+                            250, 300, 350, 400, 450, 500};
+
+bool SetMonitorScale(const std::wstring& gdi, UINT32 percent) {
+  int want = -1;
+  for (int i = 0; i < 12; i++) {
+    if (kDpiSteps[i] == percent) want = i;
+  }
+  UINT32 np = 0, nm = 0;
+  if (want < 0 || GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np,
+                                              &nm) != ERROR_SUCCESS) {
+    return false;
+  }
+  std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);
+  std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
+  if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm,
+                         modes.data(), nullptr) != ERROR_SUCCESS) {
+    return false;
+  }
+  for (UINT32 i = 0; i < np; i++) {
+    const auto& src = paths[i].sourceInfo;
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME name{};
+    name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+    name.header.size = sizeof(name);
+    name.header.adapterId = src.adapterId;
+    name.header.id = src.id;
+    if (DisplayConfigGetDeviceInfo(&name.header) != ERROR_SUCCESS ||
+        gdi != name.viewGdiDeviceName) {
+      continue;
+    }
+    DpiScaleGet g{};
+    g.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-3);
+    g.header.size = sizeof(g);
+    g.header.adapterId = src.adapterId;
+    g.header.id = src.id;
+    if (DisplayConfigGetDeviceInfo(&g.header) != ERROR_SUCCESS) return false;
+    const int rel = want - std::abs(g.min_rel);
+    if (rel < g.min_rel || rel > g.max_rel) return false;
+    if (rel == g.cur_rel) return true;
+    DpiScaleSet st{};
+    st.header.type = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-4);
+    st.header.size = sizeof(st);
+    st.header.adapterId = src.adapterId;
+    st.header.id = src.id;
+    st.rel = rel;
+    return DisplayConfigSetDeviceInfo(&st.header) == ERROR_SUCCESS;
+  }
+  return false;
+}
+
+}  // namespace
+
+void InputController::SizeVirtualSharp(DWORD w, DWORD h) {
+  // Twice the pixels at 200 %: windows dragged there are drawn sharp for a
+  // retina screen, and still take the other computer's size in the layout.
+  if (SizeVirtual(w * 2, h * 2)) {
+    const std::wstring dev = VirtualDeviceW();
+    if (!dev.empty() && SetMonitorScale(dev, 200)) {
+      RefreshVirtualCache();
+      return;
+    }
+  }
+  SizeVirtual(w, h);
+  const std::wstring dev = VirtualDeviceW();
+  if (!dev.empty()) SetMonitorScale(dev, 100);
+  RefreshVirtualCache();
 }
 
 // ------------------------------------------------------------ extended screen
@@ -1460,12 +1598,7 @@ void InputController::InjectMove(double dx, double dy) {
     p = ClampToMonitors(p);
     // Pushed off our screens: the computer with the mouse decides where the
     // cursor goes (back, on to another computer, or stays here).
-    {
-      Emit(EncodableMap{{EncodableValue("t"), EncodableValue("edge")},
-                        {EncodableValue("x"), EncodableValue(double(want.x))},
-                        {EncodableValue("y"), EncodableValue(double(want.y))},
-                        {EncodableValue("src"), EncodableValue("inject")}});
-    }
+    EmitEdge(want, "inject");
   }
   // Absolute coordinates are relative to the whole virtual desktop.
   RECT u;
@@ -1493,6 +1626,7 @@ namespace {
 
 struct WindowScan {
   RECT stand;
+  double scale;  // the stand-in's DPI scale: its pixels per layout unit
   DWORD me;
   EncodableList out;
 };
@@ -1522,15 +1656,32 @@ BOOL CALLBACK ScanWindow(HWND hwnd, LPARAM data) {
   }
   wchar_t title[256] = {0};
   GetWindowTextW(hwnd, title, 256);
+  // In layout units: a window on a 200 % stand-in is twice its size in
+  // pixels (drawn sharp), the same size for the computer it stands for.
+  double x = r.left, y = r.top;
+  double w = r.right - r.left, h = r.bottom - r.top;
+  if (s->scale > 1.01) {
+    MONITORINFO mi{sizeof(mi)};
+    const bool on_stand =
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                        &mi) &&
+        EqualRect(&mi.rcMonitor, &s->stand);
+    if (on_stand) {
+      w /= s->scale;
+      h /= s->scale;
+    }
+    if (x >= s->stand.left && x < s->stand.right && y >= s->stand.top &&
+        y < s->stand.bottom) {
+      x = s->stand.left + (x - s->stand.left) / s->scale;
+      y = s->stand.top + (y - s->stand.top) / s->scale;
+    }
+  }
   s->out.push_back(EncodableValue(EncodableMap{
       {EncodableValue("id"),
        EncodableValue(static_cast<int64_t>(reinterpret_cast<intptr_t>(hwnd)))},
       {EncodableValue("rect"),
-       EncodableValue(EncodableList{
-           EncodableValue(static_cast<double>(r.left)),
-           EncodableValue(static_cast<double>(r.top)),
-           EncodableValue(static_cast<double>(r.right - r.left)),
-           EncodableValue(static_cast<double>(r.bottom - r.top))})},
+       EncodableValue(EncodableList{EncodableValue(x), EncodableValue(y),
+                                    EncodableValue(w), EncodableValue(h)})},
       {EncodableValue("title"), EncodableValue(Utf8(title))}}));
   return TRUE;
 }
@@ -1542,12 +1693,17 @@ BOOL CALLBACK ScanWindow(HWND hwnd, LPARAM data) {
 EncodableList InputController::StandInWindows() const {
   WindowScan s{};
   if (!VirtualRect(&s.stand)) return EncodableList();
+  {
+    std::lock_guard<std::mutex> lock(vr_mu_);
+    s.scale = vr_valid_ && EqualRect(&vr_cache_, &s.stand) ? vr_scale_ : 1.0;
+  }
   s.me = GetCurrentProcessId();
   EnumWindows(ScanWindow, reinterpret_cast<LPARAM>(&s));
   return s.out;
 }
 
 void InputController::InjectPoint(double x, double y, bool anywhere) {
+  ToPhysical(&x, &y);
   const POINT want{static_cast<LONG>(std::lround(x)),
                    static_cast<LONG>(std::lround(y))};
   const POINT p = anywhere ? want : ClampToMonitors(want);

@@ -21,7 +21,11 @@ class ProxyWindows {
  public:
   using EmitFn = std::function<void(flutter::EncodableMap)>;
   // [inside]: the nearest point on our own (visible) screens.
-  ProxyWindows(EmitFn emit, std::function<POINT(POINT)> inside);
+  // [to_layout]/[to_physical]: a point between Dart's layout units and our
+  // pixels (they differ on a 200 % stand-in monitor).
+  using ConvertFn = std::function<void(double*, double*)>;
+  ProxyWindows(EmitFn emit, std::function<POINT(POINT)> inside,
+               ConvertFn to_layout, ConvertFn to_physical);
   ~ProxyWindows();
 
   void Show(const std::string& key, RECT r, const std::wstring& title);
@@ -59,6 +63,8 @@ class ProxyWindows {
 
   EmitFn emit_;
   std::function<POINT(POINT)> inside_;
+  ConvertFn to_layout_;
+  ConvertFn to_physical_;
   IWICImagingFactory* wic_ = nullptr;
   std::map<std::string, std::unique_ptr<Proxy>> proxies_;
 };

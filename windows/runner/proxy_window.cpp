@@ -31,8 +31,12 @@ void RegisterOnce(WNDPROC proc) {
 
 }  // namespace
 
-ProxyWindows::ProxyWindows(EmitFn emit, std::function<POINT(POINT)> inside)
-    : emit_(std::move(emit)), inside_(std::move(inside)) {
+ProxyWindows::ProxyWindows(EmitFn emit, std::function<POINT(POINT)> inside,
+                           ConvertFn to_layout, ConvertFn to_physical)
+    : emit_(std::move(emit)),
+      inside_(std::move(inside)),
+      to_layout_(std::move(to_layout)),
+      to_physical_(std::move(to_physical)) {
   CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                    IID_PPV_ARGS(&wic_));
 }
@@ -49,6 +53,12 @@ void ProxyWindows::Show(const std::string& key, RECT r,
                         const std::wstring& title) {
   const int w = std::max<LONG>(r.right - r.left, 1);
   const int h = std::max<LONG>(r.bottom - r.top, 1);
+  if (to_physical_) {
+    double x = r.left, y = r.top;
+    to_physical_(&x, &y);
+    r.left = static_cast<LONG>(x);
+    r.top = static_cast<LONG>(y);
+  }
   auto it = proxies_.find(key);
   if (it != proxies_.end()) {
     if (!it->second->dragging) {
@@ -271,6 +281,8 @@ LRESULT ProxyWindows::Handle(Proxy* p, UINT msg, WPARAM wp, LPARAM lp) {
             p->live_at = now;
             RECT wr;
             GetWindowRect(hwnd, &wr);
+            double lx = wr.left, ly = wr.top;
+            if (to_layout_) to_layout_(&lx, &ly);
             emit_(EncodableMap{
                 {EncodableValue("t"), EncodableValue("wev")},
                 {EncodableValue("key"), EncodableValue(p->key)},
@@ -278,8 +290,7 @@ LRESULT ProxyWindows::Handle(Proxy* p, UINT msg, WPARAM wp, LPARAM lp) {
                 {EncodableValue("live"), EncodableValue(true)},
                 {EncodableValue("rect"),
                  EncodableValue(EncodableList{
-                     EncodableValue(static_cast<double>(wr.left)),
-                     EncodableValue(static_cast<double>(wr.top)),
+                     EncodableValue(lx), EncodableValue(ly),
                      EncodableValue(static_cast<double>(wr.right - wr.left)),
                      EncodableValue(
                          static_cast<double>(wr.bottom - wr.top))})}});
@@ -314,14 +325,15 @@ LRESULT ProxyWindows::Handle(Proxy* p, UINT msg, WPARAM wp, LPARAM lp) {
           // stand-in screen: that computer moves the real window there.
           RECT wr;
           GetWindowRect(hwnd, &wr);
+          double lx = wr.left, ly = wr.top;
+          if (to_layout_) to_layout_(&lx, &ly);
           emit_(EncodableMap{
               {EncodableValue("t"), EncodableValue("wev")},
               {EncodableValue("key"), EncodableValue(p->key)},
               {EncodableValue("k"), EncodableValue("moved")},
               {EncodableValue("rect"),
                EncodableValue(EncodableList{
-                   EncodableValue(static_cast<double>(wr.left)),
-                   EncodableValue(static_cast<double>(wr.top)),
+                   EncodableValue(lx), EncodableValue(ly),
                    EncodableValue(static_cast<double>(wr.right - wr.left)),
                    EncodableValue(static_cast<double>(wr.bottom - wr.top))})}});
         } else {

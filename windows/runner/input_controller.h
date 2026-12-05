@@ -61,6 +61,15 @@ class InputController {
   // cheap or Windows silently removes it.
   bool CachedVirtualRect(RECT* out) const;
   void RefreshVirtualCache();
+  // The stand-in monitor may run at 200 % (twice the other computer's
+  // pixels, so windows there are drawn sharp for its retina screen). Dart
+  // works in "layout" units, where it is the other computer's size: these
+  // convert a point between that and our physical pixels.
+  void ToLayout(double* x, double* y) const;
+  void ToPhysical(double* x, double* y) const;
+  void EmitEdge(POINT physical, const char* src);
+  // Sets the stand-in to [w]x[h] layout units, at 200 % when it can.
+  void SizeVirtualSharp(DWORD w, DWORD h);
 
   // Return true to swallow the event (it goes to the other computer).
   bool OnRemoteMouse(WPARAM msg, const MSLLHOOKSTRUCT* m);
@@ -148,6 +157,7 @@ class InputController {
   mutable std::mutex vr_mu_;
   RECT vr_cache_{0, 0, 0, 0};
   bool vr_valid_ = false;
+  double vr_scale_ = 1.0;  // the stand-in's DPI scale (1 or 2)
   std::mutex remote_mu_;  // EnterRemote / StopRemote one at a time
   std::atomic<bool> ensuring_{false};
   std::vector<ULONGLONG> ensure_times_;

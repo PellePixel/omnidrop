@@ -277,7 +277,7 @@ final class InputController {
         result(["h264"])
       case "startWindowCapture":
         self.startWindowCapture(
-          id: a["id"] as? Int ?? 0, maxWidth: a["maxWidth"] as? Int ?? 2560,
+          id: a["id"] as? Int ?? 0, maxWidth: a["maxWidth"] as? Int ?? 4096,
           codec: a["codec"] as? String, result: result)
       case "moveWindow":
         result(self.moveWindow(
@@ -611,8 +611,11 @@ final class InputController {
       let desc = CGVirtualDisplayDescriptor()
       desc.queue = DispatchQueue.main
       desc.name = sizes.count > 1 ? "\(name) (\(i + 1))" : name
-      desc.maxPixelsWide = UInt32(w)
-      desc.maxPixelsHigh = UInt32(h)
+      // Retina (twice the pixels, same size in points): windows dragged
+      // over are drawn at 2x, so their text is as crisp on the other
+      // computer as its own (macOS text at 1x looks soft next to Windows').
+      desc.maxPixelsWide = UInt32(w * 2)
+      desc.maxPixelsHigh = UInt32(h * 2)
       // ~96 dpi so macOS draws it at a sensible size in Settings.
       desc.sizeInMillimeters = CGSize(width: Double(w) * 0.2646, height: Double(h) * 0.2646)
       desc.vendorID = 0x4F44
@@ -620,14 +623,48 @@ final class InputController {
       desc.serialNum = UInt32(i + 1)
       desc.terminationHandler = { _, _ in }
       let settings = CGVirtualDisplaySettings()
-      settings.hiDPI = 0
-      settings.modes = [CGVirtualDisplayMode(width: UInt32(w), height: UInt32(h), refreshRate: 30)]
+      settings.hiDPI = 1
+      settings.modes = [
+        CGVirtualDisplayMode(width: UInt32(w * 2), height: UInt32(h * 2), refreshRate: 30),
+        CGVirtualDisplayMode(width: UInt32(w), height: UInt32(h), refreshRate: 30),
+      ]
       guard let d = CGVirtualDisplay(descriptor: desc), d.apply(settings) else { continue }
       virtualDisplays.append(d)
       virtualIDs.append(d.displayID)
+
     }
     ensureRealMain()
+    // The sharp mode (all the pixels, drawn at half size) can only be set
+    // once the display is up: a moment later, then windows shown on the
+    // other computer are captured again at the new sharpness.
+    for delay in [0.3, 1.0, 2.5] {
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+        self?.sharpenStandIns()
+      }
+    }
     return !virtualIDs.isEmpty
+  }
+
+  private func sharpenStandIns() {
+    let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+    var changed = false
+    for id in virtualIDs {
+      let b = CGDisplayBounds(id)
+      guard let cur = CGDisplayCopyDisplayMode(id), cur.pixelWidth < Int(b.width) * 2,
+        let modes = CGDisplayCopyAllDisplayModes(id, opts) as? [CGDisplayMode],
+        let m = modes.first(where: {
+          $0.width == Int(b.width) && $0.height == Int(b.height)
+            && $0.pixelWidth == Int(b.width) * 2
+        }),
+        CGDisplaySetDisplayMode(id, m, nil) == .success
+      else { continue }
+      changed = true
+    }
+    if changed {
+      for key in streamers.keys where key.hasPrefix("w") {
+        emit(["t": "captureStopped", "id": key])
+      }
+    }
   }
 
   /// Extended screen: an extra display the size of the other device's

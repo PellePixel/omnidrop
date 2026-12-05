@@ -275,7 +275,7 @@ class ChannelInputBackend implements InputBackend {
   @override
   Future<String?> startWindowCapture(
     int id, {
-    int maxWidth = 2560,
+    int maxWidth = 4096,
     String? codec,
   }) async {
     try {

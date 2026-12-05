@@ -116,7 +116,7 @@ abstract class InputBackend {
   /// {v: codec, key: whole picture, pw, ph}, else as JPEG as usual.
   Future<String?> startWindowCapture(
     int id, {
-    int maxWidth = 2560,
+    int maxWidth = 4096,
     String? codec,
   }) async => 'stöds inte';
 

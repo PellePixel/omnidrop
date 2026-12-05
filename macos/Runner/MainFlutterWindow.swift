@@ -938,16 +938,16 @@ final class InputController {
   private func moveWindow(id: Int, to: CGPoint) -> String {
     guard AXIsProcessTrusted() else { return "ingen behörighet (Hjälpmedel)" }
     guard let (w, size) = axWindow(id: id) else { return "hittade inte fönstret" }
-    // Whole on a screen: not hanging off its bottom or right edge, the
-    // title bar below the top (where it was dropped, as far as it fits).
+    // Exactly where it was dropped – also across two screens – as long as
+    // its title bar can still be grabbed: else onto the nearest screen.
     var p = to
-    let probe = CGPoint(x: to.x + min(size.width / 2, 40), y: to.y + 10)
-    let screens = displays() + (virtualScreenRects())
-    if let d = screens.first(where: { $0.contains(probe) })
-      ?? screens.min(by: { dist($0, probe) < dist($1, probe) })
-    {
-      p.x = max(d.minX, min(p.x, d.maxX - min(size.width, d.width)))
-      p.y = max(d.minY + 25, min(p.y, d.maxY - min(size.height, d.height - 25)))
+    let probe = CGPoint(x: to.x + min(size.width / 2, 60), y: to.y + 10)
+    let screens = virtualScreenRects()
+    if let d = screens.first(where: { $0.contains(probe) }) {
+      p.y = max(p.y, d.minY + 25)  // not under the menu bar
+    } else if let d = screens.min(by: { dist($0, probe) < dist($1, probe) }) {
+      p.x = max(d.minX - size.width + 120, min(p.x, d.maxX - 120))
+      p.y = max(d.minY + 25, min(p.y, d.maxY - 40))
     }
     guard let v = AXValueCreate(.cgPoint, &p) else { return "fel" }
     let err = AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, v)

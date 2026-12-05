@@ -108,6 +108,12 @@ func CGSSetConnectionProperty(
 
 /// Captures the local mouse/keyboard when the cursor leaves the screen
 /// towards the other computer, and injects input coming from it.
+/// The window number of an Accessibility window element (private API,
+/// stable for years; used by every window manager).
+@_silgen_name("_AXUIElementGetWindow")
+func _AXUIElementGetWindow(_ element: AXUIElement, _ wid: UnsafeMutablePointer<CGWindowID>)
+  -> AXError
+
 final class InputController {
   static let magic: Int64 = 0x4F4D_4E49  // marks events we posted ourselves
 
@@ -274,10 +280,9 @@ final class InputController {
           id: a["id"] as? Int ?? 0, maxWidth: a["maxWidth"] as? Int ?? 2560,
           codec: a["codec"] as? String, result: result)
       case "moveWindow":
-        self.moveWindow(
+        result(self.moveWindow(
           id: a["id"] as? Int ?? 0,
-          to: CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0))
-        result(nil)
+          to: CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0)))
       case "bringBackWindow":
         self.bringBackWindow(id: a["id"] as? Int ?? 0)
         result(nil)
@@ -929,12 +934,38 @@ final class InputController {
 
   /// Its copy on another computer was dragged: our window [id] goes to the
   /// same place ([to]: top-left, global coordinates).
-  private func moveWindow(id: Int, to: CGPoint) {
-    guard let (w, _) = axWindow(id: id) else { return }
+  /// Returns what happened (for the log).
+  private func moveWindow(id: Int, to: CGPoint) -> String {
+    guard AXIsProcessTrusted() else { return "ingen behörighet (Hjälpmedel)" }
+    guard let (w, size) = axWindow(id: id) else { return "hittade inte fönstret" }
+    // Whole on a screen: not hanging off its bottom or right edge, the
+    // title bar below the top (where it was dropped, as far as it fits).
     var p = to
-    if let v = AXValueCreate(.cgPoint, &p) {
-      AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, v)
+    let probe = CGPoint(x: to.x + min(size.width / 2, 40), y: to.y + 10)
+    let screens = displays() + (virtualScreenRects())
+    if let d = screens.first(where: { $0.contains(probe) })
+      ?? screens.min(by: { dist($0, probe) < dist($1, probe) })
+    {
+      p.x = max(d.minX, min(p.x, d.maxX - min(size.width, d.width)))
+      p.y = max(d.minY + 25, min(p.y, d.maxY - min(size.height, d.height - 25)))
     }
+    guard let v = AXValueCreate(.cgPoint, &p) else { return "fel" }
+    let err = AXUIElementSetAttributeValue(w, kAXPositionAttribute as CFString, v)
+    return err == .success
+      ? "flyttat till \(Int(p.x)),\(Int(p.y))" : "gick inte (\(err.rawValue))"
+  }
+
+  private func dist(_ r: CGRect, _ p: CGPoint) -> CGFloat {
+    let dx = max(r.minX - p.x, 0, p.x - r.maxX), dy = max(r.minY - p.y, 0, p.y - r.maxY)
+    return dx * dx + dy * dy
+  }
+
+  /// Every active display, the stand-ins included.
+  private func virtualScreenRects() -> [CGRect] {
+    var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+    var n: UInt32 = 0
+    CGGetActiveDisplayList(16, &ids, &n)
+    return ids.prefix(Int(n)).map { CGDisplayBounds($0) }
   }
 
   /// The Accessibility element of window [id] (matched by its frame).
@@ -951,6 +982,20 @@ final class InputController {
     guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
       let windows = value as? [AXUIElement]
     else { return nil }
+    // By its window number (exact), else by where it is.
+    for w in windows {
+      var wid: CGWindowID = 0
+      if _AXUIElementGetWindow(w, &wid) == .success, Int(wid) == id {
+        var sv: CFTypeRef?
+        var size = r.size
+        if AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &sv) == .success,
+          let sAX = sv
+        {
+          AXValueGetValue(sAX as! AXValue, .cgSize, &size)
+        }
+        return (w, size)
+      }
+    }
     for w in windows {
       var pos = CGPoint.zero, size = CGSize.zero
       var pv: CFTypeRef?, sv: CFTypeRef?

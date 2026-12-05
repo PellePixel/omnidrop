@@ -131,7 +131,8 @@ abstract class InputBackend {
 
   /// Moves our window [id] so its visible frame's top-left is at [x],[y]
   /// (its copy on another computer was dragged there).
-  Future<void> moveWindow(int id, double x, double y) async {}
+  /// Returns what happened, for the log (null: nothing to say).
+  Future<String?> moveWindow(int id, double x, double y) async => null;
 
   /// Brings our window [id] to the front, so typing in its copy on the
   /// other computer goes into it.
@@ -1018,10 +1019,14 @@ class KvmService {
       case 'wmove':
         if (shared[id]?.peer != from) return;
         _winFast();
-        await backend.moveWindow(
+        final how = await backend.moveWindow(
           id,
           (m['x'] as num).toDouble(),
           (m['y'] as num).toDouble(),
+        );
+        _log(
+          'fönstret "${shared[id]?.title}" flyttas dit ${_name(from)} '
+          'släppte det: ${how ?? 'klart'}',
         );
       case 'wack':
         if (shared[id]?.peer != from) return;

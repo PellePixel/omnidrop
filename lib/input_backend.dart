@@ -301,11 +301,16 @@ class ChannelInputBackend implements InputBackend {
   }
 
   @override
-  Future<void> moveWindow(int id, double x, double y) async {
+  Future<String?> moveWindow(int id, double x, double y) async {
     try {
-      await _ch.invokeMethod('moveWindow', {'id': id, 'x': x, 'y': y});
+      return await _ch.invokeMethod<String>('moveWindow', {
+        'id': id,
+        'x': x,
+        'y': y,
+      });
     } on Object catch (e, st) {
       Health.instance.error('moveWindow: $e', st);
+      return '$e';
     }
   }
 
@@ -471,7 +476,7 @@ class NullInputBackend implements InputBackend {
   @override
   Future<void> focusWindow(int id) async {}
   @override
-  Future<void> moveWindow(int id, double x, double y) async {}
+  Future<String?> moveWindow(int id, double x, double y) async => null;
   @override
   Future<void> bringBackWindow(int id) async {}
   @override

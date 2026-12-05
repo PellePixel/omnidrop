@@ -111,7 +111,7 @@ class FakeBackend implements InputBackend {
   @override
   Future<void> focusWindow(int id) async {}
   @override
-  Future<void> moveWindow(int id, double x, double y) async {}
+  Future<String?> moveWindow(int id, double x, double y) async => null;
   @override
   Future<void> bringBackWindow(int id) async {}
   @override

@@ -9,6 +9,7 @@
 
 struct IMFTransform;
 struct ICodecAPI;
+struct IMFSample;
 
 // H.264 for shared windows (Media Foundation). The stream is an Annex B
 // byte stream, BT.709 video range, with SPS/PPS before every whole picture,

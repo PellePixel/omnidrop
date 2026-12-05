@@ -1,4 +1,5 @@
 #include "proxy_window.h"
+#include "utils.h"
 
 #include <cstdlib>
 
@@ -479,7 +480,11 @@ LRESULT ProxyWindows::Handle(Proxy* p, UINT msg, WPARAM wp, LPARAM lp) {
       }
       break;
     case WM_CLOSE:
+      ExitTrace("proxy WM_CLOSE (ignored)");
       return 0;  // closed from the other computer, not here
+    case WM_DESTROY:
+      ExitTrace("proxy WM_DESTROY");
+      break;
   }
   return DefWindowProcW(hwnd, msg, wp, lp);
 }

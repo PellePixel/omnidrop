@@ -6,7 +6,10 @@
 #include "utils.h"
 #include "vdd_installer.h"
 
+#include <csignal>
 #include <cstdio>
+#include <cstdlib>
+#include <exception>
 
 namespace {
 
@@ -90,11 +93,18 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   window.SetQuitOnClose(true);
 
   ::MSG msg;
+  std::atexit([] { ExitTrace("atexit (exit() called)"); });
+  std::set_terminate([] {
+    ExitTrace("std::terminate");
+    std::abort();
+  });
+  signal(SIGABRT, [](int) { ExitTrace("abort"); });
   while (::GetMessage(&msg, nullptr, 0, 0)) {
     ::TranslateMessage(&msg);
     ::DispatchMessage(&msg);
   }
 
   ::CoUninitialize();
+  ExitTrace("message loop ended (WM_QUIT)");
   return EXIT_SUCCESS;
 }

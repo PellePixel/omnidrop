@@ -67,7 +67,10 @@ class InputController {
   // convert a point between that and our physical pixels.
   void ToLayout(double* x, double* y) const;
   void ToPhysical(double* x, double* y) const;
-  void EmitEdge(POINT physical, const char* src);
+  // [inside]: a point well inside the stand-in (a window dropped there),
+  // converted to layout units. Crossings at its edge are not: along the
+  // border they are where the cursor left our own screen.
+  void EmitEdge(POINT p, const char* src, bool inside = false);
   // Sets the stand-in to [w]x[h] layout units, at 200 % when it can.
   void SizeVirtualSharp(DWORD w, DWORD h);
 

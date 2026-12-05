@@ -837,9 +837,9 @@ void InputController::ToPhysical(double* x, double* y) const {
   }
 }
 
-void InputController::EmitEdge(POINT p, const char* src) {
+void InputController::EmitEdge(POINT p, const char* src, bool inside) {
   double x = p.x, y = p.y;
-  ToLayout(&x, &y);
+  if (inside) ToLayout(&x, &y);
   Emit(EncodableMap{{EncodableValue("t"), EncodableValue("edge")},
                     {EncodableValue("x"), EncodableValue(x)},
                     {EncodableValue("y"), EncodableValue(y)},
@@ -960,7 +960,7 @@ VOID CALLBACK InputController::FollowDrop(HWND, UINT, UINT_PTR id, DWORD) {
   if (!g_instance || g_instance->remote_) return;
   const POINT at = g_instance->follow_at_;
   POINT cur = at;
-  if (g_instance->EnterRemote(cur)) g_instance->EmitEdge(at, "local");
+  if (g_instance->EnterRemote(cur)) g_instance->EmitEdge(at, "local", true);
 }
 
 LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,
@@ -1322,11 +1322,7 @@ bool InputController::EdgePush(POINT p, double dx, double dy,
   if (dy > 0) probes[n++] = POINT{p.x, p.y + 2};
   if (dy < 0) probes[n++] = POINT{p.x, p.y - 2};
   for (int i = 0; i < n; i++) {
-    double lx = probes[i].x, ly = probes[i].y;
-    ToLayout(&lx, &ly);
-    const POINT lp{static_cast<LONG>(std::floor(lx)),
-                   static_cast<LONG>(std::floor(ly))};
-    if (!OnScreen(probes[i]) && InPeer(lp)) {
+    if (!OnScreen(probes[i]) && InPeer(probes[i])) {
       *enter = probes[i];
       return true;
     }

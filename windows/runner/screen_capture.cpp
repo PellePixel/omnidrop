@@ -141,9 +141,10 @@ void ScreenCapture::Run(int max_width, int fps) {
   auto encode = [&](const uint8_t* px, int w, int h, int stride, bool key,
                     RECT area) -> bool {
     const float q = quality_;
-    // About 0.1 bit per pixel at 30 pictures a second.
+    // About 0.25 bit per pixel at 30 pictures a second (text needs it),
+    // at least 8 Mbit/s.
     const int rate = static_cast<int>(std::min(
-        40e6, std::max(2e6, static_cast<double>(w) * h * 30 * 0.1 * q / 0.8)));
+        60e6, std::max(8e6, static_cast<double>(w) * h * 30 * 0.25 * q / 0.8)));
     if (!encoder.ready() || encoder.width() != w || encoder.height() != h) {
       if (!encoder.Init(w, h, rate)) return false;
       key = true;
@@ -294,9 +295,9 @@ void ScreenCapture::Run(int max_width, int fps) {
         }
       } else if (video) {
         // Still: the same picture again a few times, each one sharper.
-        if (sharpened < 3 && previous.size() == bytes &&
+        if (sharpened < 5 && previous.size() == bytes &&
             now - last_lossy >
-                std::chrono::milliseconds(250 + 150 * sharpened)) {
+                std::chrono::milliseconds(250 + 120 * sharpened)) {
           sharpened++;
           if (!encode(px, w, h, static_cast<int>(row), false, u)) {
             video = false;

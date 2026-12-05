@@ -1424,7 +1424,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         if stopped || pending || lastPB == nil { return nil }
         if !wantKey {
           let still = Date().timeIntervalSince(lastLossy)
-          guard sharpened < 3, still > 0.25 + 0.15 * Double(sharpened) else { return nil }
+          guard sharpened < 5, still > 0.25 + 0.12 * Double(sharpened) else { return nil }
           again = true
         }
         pending = true
@@ -1636,9 +1636,9 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
   private func encodeVideo(_ pb: CVPixelBuffer, again: Bool) {
     let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
     let q = locked { quality }
-    // About 0.1 bit per pixel at 30 pictures a second: sharp text, and
-    // a still picture costs almost nothing.
-    let rate = min(40_000_000, max(2_000_000, Int(Double(w * h) * 30 * 0.1 * q / 0.8)))
+    // About 0.25 bit per pixel at 30 pictures a second (text needs it;
+    // a still picture costs almost nothing anyway), at least 8 Mbit/s.
+    let rate = min(60_000_000, max(8_000_000, Int(Double(w * h) * 30 * 0.25 * q / 0.8)))
     var fresh = false
     if encoder == nil || encoder!.width != w || encoder!.height != h {
       encoder = H264Encoder(width: w, height: h, bitrate: rate)
@@ -1832,6 +1832,17 @@ final class ProxyView: NSView {
       if abs(m.x - dragFrom.x) > 3 || abs(m.y - dragFrom.y) > 3 { moved = true }
       if moved {
         w.setFrameOrigin(NSPoint(x: windowFrom.x + m.x - dragFrom.x, y: windowFrom.y + m.y - dragFrom.y))
+        // The real window follows along (30 times a second), so it shows
+        // on its own computer as soon as it gets there, not on release.
+        if Date().timeIntervalSince(liveAt) > 0.033 {
+          liveAt = Date()
+          let f = w.frame
+          let h = NSScreen.screens.first?.frame.height ?? 0
+          emit([
+            "t": "wev", "key": key, "k": "moved", "live": true,
+            "rect": [f.minX, h - f.maxY, f.width, f.height],
+          ])
+        }
       }
       return
     }
@@ -1842,6 +1853,7 @@ final class ProxyView: NSView {
   /// Dragged by its title bar: moves right here with the mouse.
   private(set) var dragging = false
   private var moved = false
+  private var liveAt = Date.distantPast
   private var dragFrom = NSPoint.zero
   private var windowFrom = NSPoint.zero
 

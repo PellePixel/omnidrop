@@ -264,6 +264,26 @@ LRESULT ProxyWindows::Handle(Proxy* p, UINT msg, WPARAM wp, LPARAM lp) {
           SetWindowPos(hwnd, nullptr, p->window_from.x + m.x - p->drag_from.x,
                        p->window_from.y + m.y - p->drag_from.y, 0, 0,
                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+          // The real window follows along (30 times a second), so it shows
+          // on its own computer as soon as it gets there, not on release.
+          const ULONGLONG now = GetTickCount64();
+          if (now - p->live_at >= 33) {
+            p->live_at = now;
+            RECT wr;
+            GetWindowRect(hwnd, &wr);
+            emit_(EncodableMap{
+                {EncodableValue("t"), EncodableValue("wev")},
+                {EncodableValue("key"), EncodableValue(p->key)},
+                {EncodableValue("k"), EncodableValue("moved")},
+                {EncodableValue("live"), EncodableValue(true)},
+                {EncodableValue("rect"),
+                 EncodableValue(EncodableList{
+                     EncodableValue(static_cast<double>(wr.left)),
+                     EncodableValue(static_cast<double>(wr.top)),
+                     EncodableValue(static_cast<double>(wr.right - wr.left)),
+                     EncodableValue(
+                         static_cast<double>(wr.bottom - wr.top))})}});
+          }
         }
         return 0;
       }

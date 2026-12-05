@@ -983,6 +983,17 @@ class KvmService {
         // stand-in for that computer). Its updates then move the copy.
         final r = [for (final v in e['rect'] as List) (v as num).toDouble()];
         final there = _toPeerRect(from, r);
+        // While being dragged ([live]) the real window follows along.
+        if (e['live'] == true) {
+          await link.send({
+            't': 'wmove',
+            'id': id,
+            'x': there[0],
+            'y': there[1],
+            'live': true,
+          });
+          return;
+        }
         _log('fönstret flyttas på ${_name(from)}');
         await link.send({'t': 'wmove', 'id': id, 'x': there[0], 'y': there[1]});
         // Nothing came of it (an older version, no permission there): the
@@ -1048,6 +1059,7 @@ class KvmService {
           (m['x'] as num).toDouble(),
           (m['y'] as num).toDouble(),
         );
+        if (m['live'] == true) return;
         _log(
           'fönstret "${shared[id]?.title}" flyttas dit ${_name(from)} '
           'släppte det: ${how ?? 'klart'}',

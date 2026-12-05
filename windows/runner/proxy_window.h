@@ -48,6 +48,7 @@ class ProxyWindows {
     POINT window_from{0, 0};
     std::unique_ptr<H264Decoder> decoder;
     ULONGLONG asked_at = 0;  // when it last asked for a whole picture
+    ULONGLONG live_at = 0;   // when the real window was last told to follow
   };
 
   static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);

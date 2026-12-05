@@ -205,6 +205,7 @@ De skickas bara medan minst en app har lov, och innehåller aldrig filinnehåll:
 | `se.omnidrop.devices` | `devices` [{`id` String, `name` String, `os` String, `paired` Bool, `connected` Bool}] |
 | `se.omnidrop.transfer` | `id`, `title`, `direction` ("send"/"receive"), `device` String; `bytesDone`, `totalBytes` Int; `progress` Double 0–1; `status` ("waiting", "running", "done", "failed", "declined", "cancelled"); `error` String? |
 | `se.omnidrop.received` | `id`, `device`, `path` String; `files` [String] (högst 20); `count`, `totalBytes` Int |
+| `se.omnidrop.remote` | `active` Bool, `device` String? (datorn som styr Macen). Skickas när styrningen börjar och slutar, och var 20:e sekund medan den pågår. |
 
 Felkoder i `error`: `denied`, `nofile`, `notfound`, `nodevice`, `empty`,
 `emptyclipboard`, `noto`, `notpaired`, `notdelivered`, `notransfer`,

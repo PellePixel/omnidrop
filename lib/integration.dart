@@ -85,7 +85,14 @@ class Integration {
       ..add(app.node.changes.listen((_) => _postTransfers()))
       ..add(app.discovery.changes.listen((_) => _postDevices()));
     final k = app.kvm;
-    if (k != null) _subs.add(k.changes.listen((_) => _postDevices()));
+    if (k != null) {
+      _subs.add(
+        k.changes.listen((_) {
+          _postDevices();
+          _postRemote();
+        }),
+      );
+    }
     // Links and Services requests that arrived before we listened.
     try {
       final queued = await _ch.invokeListMethod<Object?>('ready') ?? [];
@@ -98,6 +105,7 @@ class Integration {
   }
 
   void dispose() {
+    _remoteBeat?.cancel();
     for (final s in _subs) {
       unawaited(s.cancel());
     }
@@ -320,6 +328,36 @@ class Integration {
           .catchError((Object _) {}),
     );
   }
+
+  /// Another computer is controlling this Mac (shared mouse/keyboard):
+  /// e.g. a Touch Bar app keeps the bar lit, since macOS only counts real
+  /// keyboards. Sent on change and every 20 s while it lasts.
+  String? _remoteFrom;
+  Timer? _remoteBeat;
+
+  void _postRemote() {
+    final k = app.kvm;
+    final from = k != null && k.role == KvmRole.controlled
+        ? k.controller
+        : null;
+    if (from == _remoteFrom) return;
+    final was = _remoteFrom;
+    _remoteFrom = from;
+    _remoteBeat?.cancel();
+    _remoteBeat = null;
+    if (from == null) {
+      _post('se.omnidrop.remote', {'active': false, 'device': _nameOf(was)});
+      return;
+    }
+    void beat() =>
+        _post('se.omnidrop.remote', {'active': true, 'device': _nameOf(from)});
+    beat();
+    _remoteBeat = Timer.periodic(const Duration(seconds: 20), (_) => beat());
+  }
+
+  String? _nameOf(String? id) => id == null
+      ? null
+      : app.discovery.peers[id]?.name ?? app.kvm?.pairs[id]?.name ?? id;
 
   String? _lastDevices;
 

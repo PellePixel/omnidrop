@@ -77,12 +77,45 @@ void ProxyWindows::Close(const std::string& key) {
   proxies_.erase(it);
 }
 
+void ProxyWindows::AskWhole(Proxy* p) {
+  emit_(EncodableMap{{EncodableValue("t"), EncodableValue("wev")},
+                     {EncodableValue("key"), EncodableValue(p->key)},
+                     {EncodableValue("k"), EncodableValue("whole")}});
+}
+
 void ProxyWindows::Frame(const std::string& key,
                          const std::vector<uint8_t>& jpeg, const int* patch,
-                         int pw, int ph) {
+                         int pw, int ph, bool video) {
   auto it = proxies_.find(key);
-  if (it == proxies_.end() || !wic_ || jpeg.empty()) return;
+  if (it == proxies_.end() || jpeg.empty()) return;
   Proxy* p = it->second.get();
+  if (video) {
+    if (!p->decoder) p->decoder = std::make_unique<H264Decoder>();
+    std::vector<uint8_t> pic;
+    int w = 0, h = 0;
+    switch (p->decoder->Decode(jpeg, pw, ph, &pic, &w, &h)) {
+      case H264Decoder::kPicture:
+        p->bgra.swap(pic);
+        p->w = w;
+        p->h = h;
+        InvalidateRect(p->hwnd, nullptr, FALSE);
+        break;
+      case H264Decoder::kFailed: {
+        // Broken, or it builds on a picture we don't have: ask for a whole
+        // one (once, not for every piece until it comes).
+        const ULONGLONG now = GetTickCount64();
+        if (now - p->asked_at > 500) {
+          p->asked_at = now;
+          AskWhole(p);
+        }
+        break;
+      }
+      case H264Decoder::kNothing:
+        break;
+    }
+    return;
+  }
+  if (!wic_) return;
   IWICStream* stream = nullptr;
   IWICBitmapDecoder* decoder = nullptr;
   IWICBitmapFrameDecode* frame = nullptr;

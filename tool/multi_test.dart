@@ -99,8 +99,13 @@ class FakeBackend implements InputBackend {
   @override
   Future<List<Map<String, dynamic>>> standInWindows() async => [];
   @override
-  Future<String?> startWindowCapture(int id, {int maxWidth = 2560}) async =>
-      null;
+  Future<String?> startWindowCapture(
+    int id, {
+    int maxWidth = 2560,
+    String? codec,
+  }) async => null;
+  @override
+  Future<List<String>> videoCodecs() async => const [];
   @override
   Future<void> stopWindowCapture(int id) async {}
   @override
@@ -117,6 +122,7 @@ class FakeBackend implements InputBackend {
     Uint8List jpeg, {
     List<int>? patch,
     List<int>? size,
+    String? codec,
   }) async {}
   @override
   Future<void> captureControl(

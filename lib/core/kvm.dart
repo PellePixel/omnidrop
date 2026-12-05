@@ -111,9 +111,18 @@ abstract class InputBackend {
   /// the other computer: [{id, rect: [x, y, w, h], title}].
   Future<List<Map<String, dynamic>>> standInWindows() async => [];
 
-  /// Captures one window; frames carry {id: 'w<id>'}.
-  Future<String?> startWindowCapture(int id, {int maxWidth = 2560}) async =>
-      'stöds inte';
+  /// Captures one window; frames carry {id: 'w<id>'}. With [codec]
+  /// ('h264') its pictures come as video when this computer can encode it:
+  /// {v: codec, key: whole picture, pw, ph}, else as JPEG as usual.
+  Future<String?> startWindowCapture(
+    int id, {
+    int maxWidth = 2560,
+    String? codec,
+  }) async => 'stöds inte';
+
+  /// Video formats this computer can show in a window of another computer
+  /// ([proxyFrame] with codec).
+  Future<List<String>> videoCodecs() async => const [];
   Future<void> stopWindowCapture(int id) async {}
 
   /// Moves our window [id] off a stand-in display back onto our own
@@ -134,11 +143,13 @@ abstract class InputBackend {
   Future<void> proxyShow(String key, List<double> rect, String title) async {}
 
   /// [patch]: only that part ([x, y, w, h]) of a picture of [size] changed.
+  /// With [codec], [jpeg] is a piece of video (H.264) of a [size] picture.
   Future<void> proxyFrame(
     String key,
     Uint8List jpeg, {
     List<int>? patch,
     List<int>? size,
+    String? codec,
   }) async {}
   Future<void> proxyClose(String key) async {}
 
@@ -305,6 +316,9 @@ class PeerState {
   /// It answers messages with a receipt (older versions don't).
   bool receipts = false;
 
+  /// Video formats it can show our windows in (older versions: none).
+  List<String> video = const [];
+
   /// When we last heard anything from it (both sides ask each other for
   /// diagnostics every 4 s, so a live link is never quiet for long).
   DateTime lastHeard = DateTime.now();
@@ -351,7 +365,9 @@ class FrameFlow {
   double quality = 0.8;
   int _tuned = 0;
 
-  static const maxInFlight = 3;
+  /// Pictures underway at once. Video needs more: a dropped piece costs a
+  /// whole picture, and its pieces are small.
+  int maxInFlight = 3;
 
   int _askedAt = 0;
 
@@ -761,7 +777,7 @@ class KvmService {
           shared[id] = SharedWindow(to, local, remote, title);
           await peer(to).link
               ?.send({'t': 'win', 'id': id, 'rect': remote, 'title': title});
-          final err = await backend.startWindowCapture(id);
+          final err = await _startWindowCapture(id);
           if (err == null) {
             _log('fönstret "$title" visas på ${_name(to)}');
           } else {
@@ -786,7 +802,7 @@ class KvmService {
           if (resized) {
             await backend.stopWindowCapture(id);
             cur.flow.reset();
-            if (await backend.startWindowCapture(id) != null)
+            if (await _startWindowCapture(id) != null)
               await _unshare(id, 'kunde inte fångas i ny storlek');
           }
         }
@@ -831,6 +847,20 @@ class KvmService {
     await peer(w.peer).link?.send({'t': 'wclose', 'id': id});
   }
 
+  List<String>? _codecs;
+
+  /// What this computer's app shell can decode (asked once).
+  Future<List<String>> _videoCodecs() async => _codecs ??= await backend
+      .videoCodecs()
+      .catchError((Object _) => <String>[]);
+
+  /// Video (sharp at a fraction of the size) when both sides can.
+  Future<String?> _startWindowCapture(int id) async {
+    final to = shared[id]?.peer;
+    final codec = to != null && peer(to).video.contains('h264') ? 'h264' : null;
+    return backend.startWindowCapture(id, codec: codec);
+  }
+
   Future<void> _sendWindowFrame(int id, Map<String, dynamic> e) async {
     final w = shared[id];
     final data = e['data'];
@@ -838,6 +868,29 @@ class KvmService {
     final link = peer(w.peer).link;
     if (link == null) return;
     final bin = peer(w.peer).binary;
+    final video = e['v'] as String?;
+    if (video != null) {
+      w.flow.maxInFlight = 8;
+      if (!w.flow.take(e['key'] == true, () {
+        unawaited(backend.captureControl('w$id', keyFrame: true));
+      })) {
+        return;
+      }
+      unawaited(
+        link
+            .send({
+              't': 'wframe',
+              'id': id,
+              'v': video,
+              'key': e['key'] == true,
+              'pw': e['pw'],
+              'ph': e['ph'],
+            }, bin: data)
+            .catchError((Object _) => w.flow.reset()),
+      );
+      return;
+    }
+    w.flow.maxInFlight = 3;
     // Older versions only understand whole pictures: ask for one.
     if (!bin && !_whole(e)) {
       w.flow.wantWhole();
@@ -947,11 +1000,13 @@ class KvmService {
       case 'wframe':
         if (_proxies.contains(key)) {
           final pw = (m['pw'] as num?)?.toInt();
+          final video = m['v'] as String?;
           await backend.proxyFrame(
             key,
             _picture(m),
-            patch: _ints(m['px']),
+            patch: video == null ? _ints(m['px']) : null,
             size: pw == null ? null : [pw, (m['ph'] as num).toInt()],
+            codec: video,
           );
         }
         await peer(from).link?.send({'t': 'wack', 'id': id});
@@ -2386,6 +2441,7 @@ class KvmService {
       'ok': nativeReady,
       'bin': true,
       'msgok': true, // we answer messages with a receipt
+      'vid': await _videoCodecs(),
     });
     await link.send({'t': 'screens', 'screens': myScreens, 'scale': myScale});
     await link.send({'t': 'diag?'});
@@ -2570,7 +2626,7 @@ class KvmService {
         final again =
             last == null || DateTime.now().difference(last).inSeconds >= 5;
         _captureRestartAt[n] = DateTime.now();
-        if (w != null && again && await backend.startWindowCapture(n) == null) {
+        if (w != null && again && await _startWindowCapture(n) == null) {
           w.flow.reset();
           _logOnce('fönstret "${w.title}": fångsten startades om');
         } else {
@@ -2843,6 +2899,10 @@ class KvmService {
         p.ready = m['ok'] == true;
         p.binary = m['bin'] == true;
         p.receipts = m['msgok'] == true;
+        p.video = [
+          for (final c in m['vid'] as List? ?? const [])
+            if (c is String) c,
+        ];
         _log('${pair?.name} kan ta emot musen: ${p.ready}');
         if (!p.ready && role == KvmRole.controlling && target == from) {
           role = KvmRole.idle;

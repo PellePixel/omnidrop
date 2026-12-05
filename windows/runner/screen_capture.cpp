@@ -1,5 +1,7 @@
 #include "screen_capture.h"
 
+#include "video_codec.h"
+
 #include <objidl.h>
 #include <wincodec.h>
 
@@ -131,6 +133,31 @@ void ScreenCapture::Run(int max_width, int fps) {
   std::vector<uint8_t> previous;
   auto last_key = std::chrono::steady_clock::now();
   std::vector<uint8_t> jpeg;
+  // Video: an encoder for the current size, and how often the still
+  // picture was encoded again (each time sharper).
+  bool video = video_;
+  H264Encoder encoder;
+  int sharpened = 0;
+  auto encode = [&](const uint8_t* px, int w, int h, int stride, bool key,
+                    RECT area) -> bool {
+    const float q = quality_;
+    // About 0.1 bit per pixel at 30 pictures a second.
+    const int rate = static_cast<int>(std::min(
+        40e6, std::max(2e6, static_cast<double>(w) * h * 30 * 0.1 * q / 0.8)));
+    if (!encoder.ready() || encoder.width() != w || encoder.height() != h) {
+      if (!encoder.Init(w, h, rate)) return false;
+      key = true;
+    }
+    encoder.SetBitrate(rate);
+    bool whole = false;
+    if (!encoder.Encode(px, stride, key, &jpeg, &whole)) return false;
+    if (jpeg.empty()) return true;  // held back by the encoder for now
+    if (!on_frame_(jpeg, area, RECT{0, 0, w, h}, w, h,
+                   whole ? kVideoWhole : kVideo)) {
+      key_ = true;
+    }
+    return true;
+  };
 
   while (running_ && factory) {
     const auto started = std::chrono::steady_clock::now();
@@ -231,8 +258,9 @@ void ScreenCapture::Run(int max_width, int fps) {
       // Only the changed part is sent (moving the mouse or typing changes
       // a few kB, not the whole screen), unless a whole picture is due.
       const auto now = std::chrono::steady_clock::now();
+      // (Video: whole pictures only when asked for, they are big.)
       bool key = key_.exchange(false) || previous.size() != bytes ||
-                 now - last_key > std::chrono::seconds(10);
+                 (!video && now - last_key > std::chrono::seconds(10));
       int x0 = w, y0 = h, x1 = 0, y1 = 0;
       if (!key) {
         const auto* a = reinterpret_cast<const uint32_t*>(px);
@@ -255,7 +283,27 @@ void ScreenCapture::Run(int max_width, int fps) {
       }
       const bool changed = key || y1 > y0;
       still_frames = changed ? 0 : still_frames + 1;
-      if (changed) {
+      if (changed && video) {
+        previous.assign(px, px + bytes);
+        if (encode(px, w, h, static_cast<int>(row), key, u)) {
+          sharpened = 0;
+          last_lossy = now;
+        } else {
+          video = false;  // no encoder after all: JPEG from now on
+          key_ = true;
+        }
+      } else if (video) {
+        // Still: the same picture again a few times, each one sharper.
+        if (sharpened < 3 && previous.size() == bytes &&
+            now - last_lossy >
+                std::chrono::milliseconds(250 + 150 * sharpened)) {
+          sharpened++;
+          if (!encode(px, w, h, static_cast<int>(row), false, u)) {
+            video = false;
+            key_ = true;
+          }
+        }
+      } else if (changed) {
         if (!key) {
           // JPEG works in 16-pixel blocks: align so patches fit seamlessly.
           x0 = (x0 / 16) * 16;
@@ -278,7 +326,9 @@ void ScreenCapture::Run(int max_width, int fps) {
         if (EncodeJpeg(factory, px + y0 * row + x0 * 4,
                        static_cast<UINT>(x1 - x0), static_cast<UINT>(y1 - y0),
                        static_cast<UINT>(row), quality_, &jpeg)) {
-          if (!on_frame_(jpeg, u, RECT{x0, y0, x1, y1}, w, h)) key_ = true;
+          if (!on_frame_(jpeg, u, RECT{x0, y0, x1, y1}, w, h, kJpeg)) {
+            key_ = true;
+          }
         }
         if (key || refine.right <= refine.left) {
           refine = RECT{x0, y0, x1, y1};
@@ -300,7 +350,7 @@ void ScreenCapture::Run(int max_width, int fps) {
                        static_cast<UINT>(r.right - r.left),
                        static_cast<UINT>(r.bottom - r.top),
                        static_cast<UINT>(row), 0.97f, &jpeg)) {
-          if (!on_frame_(jpeg, u, r, w, h)) key_ = true;
+          if (!on_frame_(jpeg, u, r, w, h, kJpeg)) key_ = true;
         }
       }
     }

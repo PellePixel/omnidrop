@@ -3,6 +3,7 @@ import Cocoa
 import FlutterMacOS
 import ScreenCaptureKit
 import ServiceManagement
+import VideoToolbox
 
 class MainFlutterWindow: NSWindow {
   private var input: InputController?
@@ -266,9 +267,12 @@ final class InputController {
           .hidSystemState, eventType: CGEventType(rawValue: ~0)!))
       case "standInWindows":
         result(self.standInWindows())
+      case "videoCodecs":
+        result(["h264"])
       case "startWindowCapture":
         self.startWindowCapture(
-          id: a["id"] as? Int ?? 0, maxWidth: a["maxWidth"] as? Int ?? 2560, result: result)
+          id: a["id"] as? Int ?? 0, maxWidth: a["maxWidth"] as? Int ?? 2560,
+          codec: a["codec"] as? String, result: result)
       case "moveWindow":
         self.moveWindow(
           id: a["id"] as? Int ?? 0,
@@ -293,8 +297,12 @@ final class InputController {
         result(nil)
       case "proxyFrame":
         if let d = a["data"] as? FlutterStandardTypedData {
-          self.proxies[a["key"] as? String ?? ""]?.show(
-            jpeg: d.data, patch: a["patch"] as? [Int], size: a["size"] as? [Int])
+          let p = self.proxies[a["key"] as? String ?? ""]
+          if a["codec"] as? String == "h264" {
+            p?.showVideo(d.data)
+          } else {
+            p?.show(jpeg: d.data, patch: a["patch"] as? [Int], size: a["size"] as? [Int])
+          }
         }
         result(nil)
       case "proxyClose":
@@ -876,7 +884,9 @@ final class InputController {
     return out
   }
 
-  private func startWindowCapture(id: Int, maxWidth: Int, result: @escaping FlutterResult) {
+  private func startWindowCapture(
+    id: Int, maxWidth: Int, codec: String?, result: @escaping FlutterResult
+  ) {
     guard #available(macOS 12.3, *) else {
       result("kräver macOS 12.3")
       return
@@ -884,13 +894,22 @@ final class InputController {
     let key = "w\(id)"
     stopCapture(key: key)
     let s = ScreenStreamer(
-      displayID: 0, windowID: CGWindowID(id), maxWidth: maxWidth, fps: 30
+      displayID: 0, windowID: CGWindowID(id), maxWidth: maxWidth, fps: 30,
+      codec: codec == "h264" ? codec : nil
     ) { [weak self] jpg, rect, patch, pw, ph in
       self?.emit([
         "t": "frame", "id": key,
         "data": FlutterStandardTypedData(bytes: jpg),
         "rect": [rect.minX, rect.minY, rect.width, rect.height],
         "px": patch, "pw": pw, "ph": ph,
+      ])
+    }
+    s.onVideo = { [weak self] data, rect, whole, pw, ph in
+      self?.emit([
+        "t": "frame", "id": key,
+        "data": FlutterStandardTypedData(bytes: data),
+        "rect": [rect.minX, rect.minY, rect.width, rect.height],
+        "v": "h264", "key": whole, "pw": pw, "ph": ph,
       ])
     }
     s.onStopped = { [weak self] in self?.emit(["t": "captureStopped", "id": key]) }
@@ -1166,8 +1185,10 @@ final class InputController {
 final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
   init(
     displayID: CGDirectDisplayID, windowID: CGWindowID = 0, maxWidth: Int, fps: Int,
+    codec: String? = nil,
     onFrame: @escaping (Data, CGRect, [Int], Int, Int) -> Void
   ) {
+    self.video = codec == "h264"
     self.displayID = displayID
     self.windowID = windowID
     self.maxWidth = max(64, maxWidth)
@@ -1212,6 +1233,15 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
 
   /// Called on main when the capture ended by itself (window closed…).
   var onStopped: (() -> Void)?
+
+  /// Video instead of JPEG (H.264, hardware): pieces of video, whole
+  /// picture or not, of a w×h picture. Called on main.
+  var onVideo: ((Data, CGRect, Bool, Int, Int) -> Void)?
+  private var video: Bool
+  // Capture queue only.
+  private var encoder: H264Encoder?
+  /// Times the still picture was encoded again (each one sharper).
+  private var sharpened = 0
 
   private func locked<T>(_ f: () -> T) -> T {
     lock.lock()
@@ -1338,6 +1368,28 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
   }
 
   private func tick() {
+    if video {
+      // A whole picture when asked for; when it stands still, the same
+      // picture a few more times: video gets sharper with every one.
+      var again = false
+      let pb: CVPixelBuffer? = locked {
+        if stopped || pending || lastPB == nil { return nil }
+        if !wantKey {
+          let still = Date().timeIntervalSince(lastLossy)
+          guard sharpened < 3, still > 0.25 + 0.15 * Double(sharpened) else { return nil }
+          again = true
+        }
+        pending = true
+        return lastPB
+      }
+      guard let pb = pb else { return }
+      if !video {
+        process(pb)
+      } else {
+        encodeVideo(pb, again: again)
+      }
+      return
+    }
     let moved = windowID == 0 && CGDisplayBounds(displayID) != locked({ lastRect })
     var sharpen = false
     let pb: CVPixelBuffer? = locked {
@@ -1432,6 +1484,11 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
 
   /// Capture queue: finds what changed, encodes it and hands it to main.
   private func process(_ pb: CVPixelBuffer) {
+    if video {
+      locked { if !stopped { lastPB = pb } }
+      encodeVideo(pb, again: false)
+      return
+    }
     let (wanted, q) = locked { () -> (Bool, Double) in
       if !stopped { lastPB = pb }
       return (wantKey, quality)
@@ -1526,6 +1583,54 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
   }
 
+  /// Capture queue: hands [pb] to the video encoder. [again]: the same
+  /// still picture once more, to sharpen it.
+  private func encodeVideo(_ pb: CVPixelBuffer, again: Bool) {
+    let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+    let q = locked { quality }
+    // About 0.1 bit per pixel at 30 pictures a second: sharp text, and
+    // a still picture costs almost nothing.
+    let rate = min(40_000_000, max(2_000_000, Int(Double(w * h) * 30 * 0.1 * q / 0.8)))
+    var fresh = false
+    if encoder == nil || encoder!.width != w || encoder!.height != h {
+      encoder = H264Encoder(width: w, height: h, bitrate: rate)
+      fresh = true
+    }
+    guard let enc = encoder else {
+      // No video encoder here: JPEG as before (the viewer shows both).
+      video = false
+      process(pb)
+      return
+    }
+    enc.setBitrate(rate)
+    let key: Bool = locked {
+      let k = wantKey || fresh
+      wantKey = false
+      if !again {
+        lastLossy = Date()
+        sharpened = 0
+      } else {
+        sharpened += 1
+      }
+      return k
+    }
+    let rect: CGRect = windowID == 0 ? CGDisplayBounds(displayID) : locked { bounds }
+    enc.encode(pb, key: key) { [weak self] data, whole in
+      guard let self = self else { return }
+      self.queue.async {
+        guard let data = data else {
+          if key { self.locked { self.wantKey = true } }
+          self.finishOne()
+          return
+        }
+        DispatchQueue.main.async {
+          if !self.locked({ self.stopped }) { self.onVideo?(data, rect, whole, w, h) }
+          self.queue.async { self.finishOne() }
+        }
+      }
+    }
+  }
+
   /// One picture is done: handle the newest one that waited, if any.
   private func finishOne() {
     let next: CVPixelBuffer? = locked {
@@ -1565,6 +1670,34 @@ final class ProxyWindow: NSWindow {
   override var canBecomeMain: Bool { true }
 
   private var canvas: CGContext?
+  private var decoder: H264Decoder?
+  /// The picture shown (kept so its buffer isn't reused while on screen).
+  private var current: CVPixelBuffer?
+  private var askedAt = Date.distantPast
+
+  /// A piece of video (H.264).
+  func showVideo(_ data: Data) {
+    if decoder == nil { decoder = H264Decoder() }
+    guard let pb = decoder?.decode(data),
+      let surface = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue()
+    else {
+      // Broken or missing the picture it builds on: ask for a whole one
+      // (not for every piece until it comes).
+      if Date().timeIntervalSince(askedAt) > 0.5 {
+        askedAt = Date()
+        (contentView as? ProxyView)?.askWhole()
+      }
+      return
+    }
+    canvas = nil  // a later JPEG part has nothing to go on
+    current = pb
+    if let v = contentView, let l = v.layer {
+      let r = v.bounds.width * backingScaleFactor / CGFloat(CVPixelBufferGetWidth(pb))
+      l.magnificationFilter = r >= 1.9 && abs(r - r.rounded()) < 0.08 ? .nearest : .linear
+      l.minificationFilter = .trilinear
+      l.contents = surface
+    }
+  }
 
   /// A whole picture, or ([patch]) a changed part of a [size] picture
   /// painted onto the one we have.
@@ -1747,3 +1880,297 @@ final class ProxyView: NSView {
   }
 }
 
+
+// MARK: - H.264 video for shared windows
+
+/// Hardware H.264 encoder: BGRA pictures in, Annex B pieces out (SPS and
+/// PPS before every whole picture, so a viewer can start from any of them).
+final class H264Encoder {
+  let width: Int
+  let height: Int
+  private let session: VTCompressionSession
+  private var rate = 0
+
+  init?(width: Int, height: Int, bitrate: Int) {
+    self.width = width
+    self.height = height
+    var made: VTCompressionSession?
+    var spec: [CFString: Any] = [:]
+    if #available(macOS 11.3, *) {
+      // Each picture out as soon as it's in, sized for a live picture.
+      spec[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true
+    }
+    var st = VTCompressionSessionCreate(
+      allocator: nil, width: Int32(width), height: Int32(height),
+      codecType: kCMVideoCodecType_H264, encoderSpecification: spec as CFDictionary,
+      imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil,
+      refcon: nil, compressionSessionOut: &made)
+    if st != noErr || made == nil {
+      st = VTCompressionSessionCreate(
+        allocator: nil, width: Int32(width), height: Int32(height),
+        codecType: kCMVideoCodecType_H264, encoderSpecification: nil,
+        imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil,
+        refcon: nil, compressionSessionOut: &made)
+    }
+    guard st == noErr, let s = made else { return nil }
+    session = s
+    let set: (CFString, Any) -> Void = { k, v in
+      VTSessionSetProperty(s, key: k, value: v as CFTypeRef)
+    }
+    set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue!)
+    set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel)
+    set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse!)
+    // Whole pictures only when a viewer needs one.
+    set(kVTCompressionPropertyKey_MaxKeyFrameInterval, 100_000 as NSNumber)
+    set(kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, 3600 as NSNumber)
+    set(kVTCompressionPropertyKey_ExpectedFrameRate, 30 as NSNumber)
+    // The same colours on every computer (the PC converts with BT.709).
+    set(kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2)
+    set(kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2)
+    set(kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+    setBitrate(bitrate)
+    VTCompressionSessionPrepareToEncodeFrames(s)
+  }
+
+  deinit {
+    VTCompressionSessionInvalidate(session)
+  }
+
+  func setBitrate(_ b: Int) {
+    guard abs(b - rate) > rate / 20 else { return }
+    rate = b
+    VTSessionSetProperty(
+      session, key: kVTCompressionPropertyKey_AverageBitRate, value: b as NSNumber)
+  }
+
+  /// [done] is called once, on any thread: the piece (nil: failed) and
+  /// whether it is a whole picture.
+  func encode(_ pb: CVPixelBuffer, key: Bool, done: @escaping (Data?, Bool) -> Void) {
+    let once = Once()
+    let pts = CMTime(seconds: CACurrentMediaTime(), preferredTimescale: 1_000_000)
+    let props: CFDictionary? =
+      key ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue!] as CFDictionary : nil
+    let st = VTCompressionSessionEncodeFrame(
+      session, imageBuffer: pb, presentationTimeStamp: pts, duration: .invalid,
+      frameProperties: props, infoFlagsOut: nil
+    ) { status, _, sb in
+      guard status == noErr, let sb = sb else {
+        if once.first() { done(nil, false) }
+        return
+      }
+      let att = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false)
+        as? [[CFString: Any]]
+      let whole = !(att?.first?[kCMSampleAttachmentKey_NotSync] as? Bool ?? false)
+      let data = H264Encoder.annexB(sb, whole: whole)
+      if once.first() { done(data, whole) }
+    }
+    if st != noErr, once.first() { done(nil, false) }
+  }
+
+  /// The encoder's pieces (4-byte lengths) as a byte stream (start codes).
+  static func annexB(_ sb: CMSampleBuffer, whole: Bool) -> Data? {
+    guard let bb = CMSampleBufferGetDataBuffer(sb) else { return nil }
+    let start: [UInt8] = [0, 0, 0, 1]
+    var out = Data()
+    if whole, let fd = CMSampleBufferGetFormatDescription(sb) {
+      var count = 0
+      CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+        fd, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil,
+        parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil)
+      for i in 0..<count {
+        var p: UnsafePointer<UInt8>?
+        var n = 0
+        if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+          fd, parameterSetIndex: i, parameterSetPointerOut: &p, parameterSetSizeOut: &n,
+          parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr, let p = p
+        {
+          out.append(contentsOf: start)
+          out.append(p, count: n)
+        }
+      }
+    }
+    let total = CMBlockBufferGetDataLength(bb)
+    var raw = Data(count: total)
+    let ok = raw.withUnsafeMutableBytes { (d: UnsafeMutableRawBufferPointer) -> Bool in
+      CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: total, destination: d.baseAddress!)
+        == kCMBlockBufferNoErr
+    }
+    guard ok else { return nil }
+    raw.withUnsafeBytes { (r: UnsafeRawBufferPointer) in
+      var i = 0
+      while i + 4 <= total {
+        let n = Int(r[i]) << 24 | Int(r[i + 1]) << 16 | Int(r[i + 2]) << 8 | Int(r[i + 3])
+        i += 4
+        guard n > 0, i + n <= total else { break }
+        out.append(contentsOf: start)
+        out.append(r.baseAddress!.advanced(by: i).assumingMemoryBound(to: UInt8.self), count: n)
+        i += n
+      }
+    }
+    return out
+  }
+}
+
+/// True the first time only (thread-safe).
+final class Once {
+  private let lock = NSLock()
+  private var done = false
+  func first() -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    if done { return false }
+    done = true
+    return true
+  }
+}
+
+/// Hardware H.264 decoder for another computer's window: Annex B pieces in,
+/// BGRA pictures out (IOSurface-backed, to show on a layer as they are).
+final class H264Decoder {
+  private var session: VTDecompressionSession?
+  private var format: CMVideoFormatDescription?
+  private var sps = Data()
+  private var pps = Data()
+
+  deinit {
+    if let s = session { VTDecompressionSessionInvalidate(s) }
+  }
+
+  /// The picture, or nil when it couldn't be decoded (a whole one needed).
+  func decode(_ data: Data) -> CVPixelBuffer? {
+    var newSps: Data?
+    var newPps: Data?
+    var slices = Data()
+    for n in H264Decoder.units(data) {
+      switch n[n.startIndex] & 0x1F {
+      case 7: newSps = n
+      case 8: newPps = n
+      case 9: continue  // access unit delimiter
+      default:
+        var len = UInt32(n.count).bigEndian
+        withUnsafeBytes(of: &len) { slices.append(contentsOf: $0) }
+        slices.append(n)
+      }
+    }
+    if let s = newSps, let p = newPps, s != sps || p != pps || session == nil {
+      if !start(sps: s, pps: p) { return nil }
+    }
+    guard let session = session, let format = format, !slices.isEmpty else { return nil }
+    var bb: CMBlockBuffer?
+    let len = slices.count
+    guard
+      CMBlockBufferCreateWithMemoryBlock(
+        allocator: nil, memoryBlock: nil, blockLength: len, blockAllocator: nil,
+        customBlockSource: nil, offsetToData: 0, dataLength: len,
+        flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &bb) == noErr,
+      let block = bb
+    else { return nil }
+    let copied = slices.withUnsafeBytes { (r: UnsafeRawBufferPointer) in
+      CMBlockBufferReplaceDataBytes(
+        with: r.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: len)
+    }
+    guard copied == noErr else { return nil }
+    var sb: CMSampleBuffer?
+    var size = len
+    guard
+      CMSampleBufferCreateReady(
+        allocator: nil, dataBuffer: block, formatDescription: format, sampleCount: 1,
+        sampleTimingEntryCount: 0, sampleTimingArray: nil, sampleSizeEntryCount: 1,
+        sampleSizeArray: &size, sampleBufferOut: &sb) == noErr,
+      let sample = sb
+    else { return nil }
+    var out: CVPixelBuffer?
+    var failed = false
+    let st = VTDecompressionSessionDecodeFrame(
+      session, sampleBuffer: sample, flags: [], infoFlagsOut: nil
+    ) { status, _, image, _, _ in
+      if status == noErr, let image = image { out = image } else { failed = true }
+    }
+    VTDecompressionSessionWaitForAsynchronousFrames(session)
+    if st != noErr || failed {
+      // A broken picture breaks the ones after it: start over at a whole one.
+      VTDecompressionSessionInvalidate(session)
+      self.session = nil
+      return nil
+    }
+    return out
+  }
+
+  private func start(sps s: Data, pps p: Data) -> Bool {
+    if let old = session { VTDecompressionSessionInvalidate(old) }
+    session = nil
+    format = nil
+    var fd: CMFormatDescription?
+    let st: OSStatus = s.withUnsafeBytes { (sb: UnsafeRawBufferPointer) in
+      p.withUnsafeBytes { (pb: UnsafeRawBufferPointer) in
+        let ptrs: [UnsafePointer<UInt8>] = [
+          sb.baseAddress!.assumingMemoryBound(to: UInt8.self),
+          pb.baseAddress!.assumingMemoryBound(to: UInt8.self),
+        ]
+        let sizes = [s.count, p.count]
+        return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+          allocator: nil, parameterSetCount: 2, parameterSetPointers: ptrs,
+          parameterSetSizes: sizes, nalUnitHeaderLength: 4, formatDescriptionOut: &fd)
+      }
+    }
+    guard st == noErr, let base = fd else { return false }
+    // Always BT.709, video range: what both encoders produce, whatever the
+    // stream itself says (or doesn't).
+    var ext = (CMFormatDescriptionGetExtensions(base) as? [CFString: Any]) ?? [:]
+    ext[kCMFormatDescriptionExtension_ColorPrimaries] =
+      kCMFormatDescriptionColorPrimaries_ITU_R_709_2
+    ext[kCMFormatDescriptionExtension_TransferFunction] =
+      kCMFormatDescriptionTransferFunction_ITU_R_709_2
+    ext[kCMFormatDescriptionExtension_YCbCrMatrix] = kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2
+    ext[kCMFormatDescriptionExtension_FullRangeVideo] = kCFBooleanFalse
+    let dims = CMVideoFormatDescriptionGetDimensions(base)
+    var tagged: CMFormatDescription?
+    if CMVideoFormatDescriptionCreate(
+      allocator: nil, codecType: kCMVideoCodecType_H264, width: dims.width,
+      height: dims.height, extensions: ext as CFDictionary, formatDescriptionOut: &tagged)
+      != noErr
+    {
+      tagged = base
+    }
+    guard let f = tagged else { return false }
+    let attrs: [CFString: Any] = [
+      kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+      kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+    ]
+    var made: VTDecompressionSession?
+    guard
+      VTDecompressionSessionCreate(
+        allocator: nil, formatDescription: f, decoderSpecification: nil,
+        imageBufferAttributes: attrs as CFDictionary, outputCallback: nil,
+        decompressionSessionOut: &made) == noErr,
+      let m = made
+    else { return false }
+    VTSessionSetProperty(m, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+    session = m
+    format = f
+    sps = s
+    pps = p
+    return true
+  }
+
+  /// The NAL units of an Annex B byte stream, without start codes.
+  static func units(_ d: Data) -> [Data] {
+    let b = [UInt8](d)
+    var marks: [(Int, Int)] = []  // (start code at, unit at)
+    var i = 0
+    while i + 3 <= b.count {
+      if b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 1 {
+        marks.append((i > 0 && b[i - 1] == 0 ? i - 1 : i, i + 3))
+        i += 3
+      } else {
+        i += 1
+      }
+    }
+    var out: [Data] = []
+    for (k, m) in marks.enumerated() {
+      let end = k + 1 < marks.count ? marks[k + 1].0 : b.count
+      if end > m.1 { out.append(Data(b[m.1..<end])) }
+    }
+    return out
+  }
+}

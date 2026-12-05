@@ -5,6 +5,8 @@
 #include <wincodec.h>
 #include <windows.h>
 
+#include "video_codec.h"
+
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -24,9 +26,10 @@ class ProxyWindows {
 
   void Show(const std::string& key, RECT r, const std::wstring& title);
   // [patch] (x, y, w, h; may be null = whole picture): the part of a
-  // [pw]x[ph] picture that [jpeg] shows.
+  // [pw]x[ph] picture that [jpeg] shows. [video]: [jpeg] is a piece of
+  // H.264 video of a [pw]x[ph] picture instead.
   void Frame(const std::string& key, const std::vector<uint8_t>& jpeg,
-             const int* patch, int pw, int ph);
+             const int* patch, int pw, int ph, bool video);
   void Close(const std::string& key);
 
  private:
@@ -43,12 +46,15 @@ class ProxyWindows {
     bool moved = false;
     POINT drag_from{0, 0};
     POINT window_from{0, 0};
+    std::unique_ptr<H264Decoder> decoder;
+    ULONGLONG asked_at = 0;  // when it last asked for a whole picture
   };
 
   static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   LRESULT Handle(Proxy* p, UINT msg, WPARAM wp, LPARAM lp);
   void Pointer(Proxy* p, LPARAM lp);
   void Button(Proxy* p, LPARAM lp, int b, bool down);
+  void AskWhole(Proxy* p);
 
   EmitFn emit_;
   std::function<POINT(POINT)> inside_;

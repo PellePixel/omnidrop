@@ -1,6 +1,7 @@
 #include "input_controller.h"
 
 #include "vdd_installer.h"
+#include "video_codec.h"
 
 #include <flutter/standard_method_codec.h>
 #include <dwmapi.h>
@@ -367,8 +368,8 @@ void InputController::HandleCall(
     captures_.erase(key);  // stops a previous one first
     auto cap = std::make_unique<ScreenCapture>(
         [this, key](std::vector<uint8_t> jpeg, RECT r, RECT pr, int pw,
-                    int ph) {
-          return EmitFrame(key, EncodableMap{
+                    int ph, int kind) {
+          EncodableMap e{
               {EncodableValue("t"), EncodableValue("frame")},
               {EncodableValue("id"), EncodableValue(key)},
               {EncodableValue("px"),
@@ -385,7 +386,15 @@ void InputController::HandleCall(
                    EncodableValue(static_cast<double>(r.left)),
                    EncodableValue(static_cast<double>(r.top)),
                    EncodableValue(static_cast<double>(r.right - r.left)),
-                   EncodableValue(static_cast<double>(r.bottom - r.top))})}});
+                   EncodableValue(static_cast<double>(r.bottom - r.top))})}};
+          if (kind != ScreenCapture::kJpeg) {
+            // H.264: always the whole picture, no patch.
+            e.erase(EncodableValue("px"));
+            e[EncodableValue("v")] = EncodableValue("h264");
+            e[EncodableValue("key")] =
+                EncodableValue(kind == ScreenCapture::kVideoWhole);
+          }
+          return EmitFrame(key, std::move(e));
         },
         [this, ext, key, gone_since = std::chrono::steady_clock::time_point{},
          told = false]() mutable {
@@ -511,6 +520,11 @@ void InputController::HandleCall(
       SetForegroundWindow(hwnd);
     }
     result->Success();
+  } else if (name == "videoCodecs") {
+    static const bool h264 = H264Available();
+    EncodableList codecs;
+    if (h264) codecs.push_back(EncodableValue("h264"));
+    result->Success(EncodableValue(codecs));
   } else if (name == "startWindowCapture") {
     const auto id = static_cast<int64_t>(GetDouble(a, "id", 0));
     const HWND hwnd = reinterpret_cast<HWND>(static_cast<intptr_t>(id));
@@ -522,8 +536,8 @@ void InputController::HandleCall(
     captures_.erase(key);
     auto cap = std::make_unique<ScreenCapture>(
         [this, key](std::vector<uint8_t> jpeg, RECT r, RECT pr, int pw,
-                    int ph) {
-          return EmitFrame(key, EncodableMap{
+                    int ph, int kind) {
+          EncodableMap e{
               {EncodableValue("t"), EncodableValue("frame")},
               {EncodableValue("id"), EncodableValue(key)},
               {EncodableValue("px"),
@@ -540,7 +554,15 @@ void InputController::HandleCall(
                    EncodableValue(static_cast<double>(r.left)),
                    EncodableValue(static_cast<double>(r.top)),
                    EncodableValue(static_cast<double>(r.right - r.left)),
-                   EncodableValue(static_cast<double>(r.bottom - r.top))})}});
+                   EncodableValue(static_cast<double>(r.bottom - r.top))})}};
+          if (kind != ScreenCapture::kJpeg) {
+            // H.264: always the whole picture, no patch.
+            e.erase(EncodableValue("px"));
+            e[EncodableValue("v")] = EncodableValue("h264");
+            e[EncodableValue("key")] =
+                EncodableValue(kind == ScreenCapture::kVideoWhole);
+          }
+          return EmitFrame(key, std::move(e));
         },
         [hwnd]() {
           RECT r{0, 0, 0, 0};
@@ -552,6 +574,7 @@ void InputController::HandleCall(
           return r;
         });
     cap->SetWindow(hwnd);
+    cap->SetVideo(GetString(a, "codec", "") == "h264");
     cap->Start(GetInt(a, "maxWidth", 2560), 30);
     captures_[key] = std::move(cap);
     result->Success();
@@ -591,8 +614,22 @@ void InputController::HandleCall(
                 }
               }
             }
-            proxies_->Frame(key, *d, has_patch ? patch : nullptr, size[0],
-                            size[1]);
+            if (GetString(a, "codec", "") == "h264") {
+              // Video carries its picture size but never a patch.
+              int vs[2] = {0, 0};
+              auto vit = a->find(EncodableValue("size"));
+              if (vit != a->end()) {
+                if (auto sl = std::get_if<EncodableList>(&vit->second)) {
+                  for (size_t k = 0; k < 2 && k < sl->size(); k++) {
+                    if (auto n = std::get_if<int32_t>(&(*sl)[k])) vs[k] = *n;
+                  }
+                }
+              }
+              proxies_->Frame(key, *d, nullptr, vs[0], vs[1], true);
+            } else {
+              proxies_->Frame(key, *d, has_patch ? patch : nullptr, size[0],
+                              size[1], false);
+            }
           }
         }
       }

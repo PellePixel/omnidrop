@@ -17,8 +17,11 @@ class ScreenCapture {
   // a whole picture (key frame) has patch == {0, 0, pw, ph}.
   // Returns false when the picture couldn't be taken (the receiver is
   // behind): the next one is then sent whole.
-  using FrameFn = std::function<bool(std::vector<uint8_t> jpeg, RECT area,
-                                     RECT patch, int pw, int ph)>;
+  // [kind]: kJpeg, or H.264 video (kVideo, kVideoWhole: a whole picture,
+  // [patch] then always the whole picture).
+  enum Kind { kJpeg = 0, kVideo = 1, kVideoWhole = 2 };
+  using FrameFn = std::function<bool(std::vector<uint8_t> data, RECT area,
+                                     RECT patch, int pw, int ph, int kind)>;
 
   // [area] returns the desktop rectangle to capture (our real monitors).
   ScreenCapture(FrameFn on_frame, std::function<RECT()> area);
@@ -33,6 +36,8 @@ class ScreenCapture {
   // Capture this window itself (PrintWindow) instead of the screen area:
   // windows on top of it then don't show in its picture. Before Start.
   void SetWindow(HWND w) { window_ = w; }
+  // H.264 video instead of JPEG (when this PC can encode it). Before Start.
+  void SetVideo(bool on) { video_ = on; }
 
  private:
   void Run(int max_width, int fps);
@@ -44,6 +49,7 @@ class ScreenCapture {
   std::atomic<bool> key_{true};
   std::atomic<float> quality_{0.8f};
   HWND window_ = nullptr;
+  bool video_ = false;
 };
 
 #endif  // RUNNER_SCREEN_CAPTURE_H_

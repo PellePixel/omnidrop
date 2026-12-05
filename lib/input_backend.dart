@@ -264,11 +264,25 @@ class ChannelInputBackend implements InputBackend {
   }
 
   @override
-  Future<String?> startWindowCapture(int id, {int maxWidth = 2560}) async {
+  Future<List<String>> videoCodecs() async {
+    try {
+      return await _ch.invokeListMethod<String>('videoCodecs') ?? const [];
+    } on Object {
+      return const []; // an older app shell: pictures as JPEG
+    }
+  }
+
+  @override
+  Future<String?> startWindowCapture(
+    int id, {
+    int maxWidth = 2560,
+    String? codec,
+  }) async {
     try {
       return await _ch.invokeMethod<String>('startWindowCapture', {
         'id': id,
         'maxWidth': maxWidth,
+        'codec': ?codec,
       });
     } on PlatformException catch (e) {
       return e.message;
@@ -332,6 +346,7 @@ class ChannelInputBackend implements InputBackend {
     Uint8List jpeg, {
     List<int>? patch,
     List<int>? size,
+    String? codec,
   }) async {
     try {
       await _ch.invokeMethod('proxyFrame', {
@@ -339,6 +354,7 @@ class ChannelInputBackend implements InputBackend {
         'data': jpeg,
         'patch': ?patch,
         'size': ?size,
+        'codec': ?codec,
       });
     } on Object catch (e, st) {
       Health.instance.error('proxyFrame: $e', st);
@@ -443,8 +459,13 @@ class NullInputBackend implements InputBackend {
   @override
   Future<List<Map<String, dynamic>>> standInWindows() async => [];
   @override
-  Future<String?> startWindowCapture(int id, {int maxWidth = 2560}) async =>
-      'stöds inte';
+  Future<String?> startWindowCapture(
+    int id, {
+    int maxWidth = 2560,
+    String? codec,
+  }) async => 'stöds inte';
+  @override
+  Future<List<String>> videoCodecs() async => const [];
   @override
   Future<void> stopWindowCapture(int id) async {}
   @override
@@ -461,6 +482,7 @@ class NullInputBackend implements InputBackend {
     Uint8List jpeg, {
     List<int>? patch,
     List<int>? size,
+    String? codec,
   }) async {}
   @override
   Future<void> captureControl(

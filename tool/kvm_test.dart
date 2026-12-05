@@ -117,10 +117,19 @@ class FakeBackend implements InputBackend {
   @override
   Future<List<Map<String, dynamic>>> standInWindows() async => windows;
   @override
-  Future<String?> startWindowCapture(int id, {int maxWidth = 2560}) async {
-    calls.add('startWindowCapture $id');
+  Future<String?> startWindowCapture(
+    int id, {
+    int maxWidth = 2560,
+    String? codec,
+  }) async {
+    calls.add('startWindowCapture $id${codec == null ? '' : ' $codec'}');
     return null;
   }
+
+  /// What this fake can decode (set by the test).
+  List<String> codecs = const [];
+  @override
+  Future<List<String>> videoCodecs() async => codecs;
 
   @override
   Future<void> stopWindowCapture(int id) async =>
@@ -144,8 +153,10 @@ class FakeBackend implements InputBackend {
     Uint8List jpeg, {
     List<int>? patch,
     List<int>? size,
+    String? codec,
   }) async => calls.add(
-    'proxyFrame $key ${jpeg.length}${patch == null ? '' : ' patch $patch'}',
+    'proxyFrame $key ${jpeg.length}${patch == null ? '' : ' patch $patch'}'
+    '${codec == null ? '' : ' $codec $size'}',
   );
   @override
   Future<void> captureControl(
@@ -194,7 +205,7 @@ Future<void> main() async {
   final mb = FakeBackend('pc', [
     [0, 0, 1920, 1080], // main
     [1920, -1017, 1050, 1680], // portrait, sticking up
-  ]);
+  ])..codecs = ['h264'];
   String? codeA, codeB, clipA, clipB;
   final a = KvmService(
     myId: 'aaa',
@@ -544,7 +555,7 @@ Future<void> main() async {
   check(flow.take(true, () => keyAsks++), 'hel bild går iväg');
   flow.ack();
   keyAsks = 0;
-  for (var i = 0; i < FrameFlow.maxInFlight; i++) {
+  for (var i = 0; i < FrameFlow().maxInFlight; i++) {
     check(flow.take(false, () => keyAsks++), 'del ${i + 1} skickas');
   }
   check(!flow.take(false, () => keyAsks++), 'för många på väg: väntar');
@@ -624,7 +635,10 @@ Future<void> main() async {
     () => mb.calls.any((c) => c.startsWith('proxyShow aaa|42')),
     'fönstret dyker upp som eget fönster på PC:n',
   );
-  check(ma.calls.contains('startWindowCapture 42'), 'Macen fångar fönstret');
+  check(
+    ma.calls.contains('startWindowCapture 42 h264'),
+    'Macen fångar fönstret, som video när PC:n kan visa det',
+  );
   ma.fire({
     't': 'frame',
     'id': 'w42',
@@ -634,6 +648,20 @@ Future<void> main() async {
   await until(
     () => mb.calls.contains('proxyFrame aaa|42 4'),
     'bilden av fönstret kommer fram',
+  );
+  ma.fire({
+    't': 'frame',
+    'id': 'w42',
+    'v': 'h264',
+    'key': true,
+    'pw': 800,
+    'ph': 600,
+    'data': Uint8List.fromList([0, 0, 0, 1, 0x65]),
+    'rect': [0.0, 0.0, 400.0, 300.0],
+  });
+  await until(
+    () => mb.calls.contains('proxyFrame aaa|42 5 h264 [800, 600]'),
+    'videobilden av fönstret kommer fram',
   );
   mb.fire({'t': 'wev', 'key': 'aaa|42', 'k': 'ptr', 'fx': 0.5, 'fy': 0.5});
   mb.fire({'t': 'wev', 'key': 'aaa|42', 'k': 'btn', 'b': 0, 'd': true});

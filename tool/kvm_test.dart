@@ -681,6 +681,10 @@ Future<void> main() async {
     () => mb.calls.contains('proxyFrame aaa|42 5 h264 [800, 600]'),
     'videobilden av fönstret kommer fram',
   );
+  check(
+    a.peer('bbb').vlink != null && b.peer('aaa').vlink != null,
+    'bilderna går i en egen anslutning (musen väntar aldrig bakom dem)',
+  );
   // Dragged back so only a corner is still over there: it stays shown
   // there (that corner shows on the PC, the rest here).
   ma.windows = [

@@ -58,6 +58,10 @@ class ProxyWindows {
     // for the moment (snapped, being resized).
     int nat_w = 0;
     int nat_h = 0;
+    // Placed by Windows (snapped, dragged, resized): it keeps that place
+    // and size; the real window over there follows as far as it can, and
+    // its picture is fitted into this one.
+    bool pinned = false;
     bool applying = false;  // our own SetWindowPos (from the other side)
     RECT size_from{0, 0, 0, 0};
     std::unique_ptr<H264Decoder> decoder;
@@ -73,6 +77,8 @@ class ProxyWindows {
   // The visible rect (client area) on screen, and telling the other
   // computer where it is now ([live]: still being dragged).
   static RECT Visible(HWND hwnd);
+  // Where the picture is drawn in the client area (fitted, not stretched).
+  static RECT Drawn(const Proxy* p, int cw, int ch);
   // Puts the window so its visible rect is [r] (the frame is outside it).
   static void Place(HWND hwnd, RECT r);
   void EmitMoved(Proxy* p, bool live);

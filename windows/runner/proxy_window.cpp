@@ -73,9 +73,10 @@ void ProxyWindows::Show(const std::string& key, RECT r,
                       std::abs(now.top - r.top) <= 1 &&
                       std::abs((now.right - now.left) - w) <= 1 &&
                       std::abs((now.bottom - now.top) - h) <= 1;
-    // Not while Windows moves it, and not out of a maximized state.
-    if (!q->dragging && !q->sizing && !same && !IsZoomed(q->hwnd) &&
-        !IsIconic(q->hwnd)) {
+    // Not while Windows moves it, not out of a maximized state, and not
+    // away from where Windows put it (snap layouts).
+    if (!q->dragging && !q->sizing && !q->pinned && !same &&
+        !IsZoomed(q->hwnd) && !IsIconic(q->hwnd)) {
       q->applying = true;
       Place(q->hwnd, RECT{r.left, r.top, r.left + w, r.top + h});
       q->applying = false;
@@ -144,7 +145,18 @@ void ProxyWindows::Place(HWND hwnd, RECT r) {
                SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+RECT ProxyWindows::Drawn(const Proxy* p, int cw, int ch) {
+  const double nw = p->nat_w > 0 ? p->nat_w : cw;
+  const double nh = p->nat_h > 0 ? p->nat_h : ch;
+  double k = std::min(cw / nw, ch / nh);
+  if (std::abs(k - 1.0) < 0.03) k = 1.0;  // as is: no blur for a few pixels
+  const int dw = std::max(1, static_cast<int>(nw * k + 0.5));
+  const int dh = std::max(1, static_cast<int>(nh * k + 0.5));
+  return RECT{0, 0, dw, dh};
+}
+
 void ProxyWindows::EmitMoved(Proxy* p, bool live) {
+  if (!live) p->pinned = true;
   const RECT wr = Visible(p->hwnd);
   double lx = wr.left, ly = wr.top;
   if (to_layout_) to_layout_(&lx, &ly);
@@ -276,9 +288,9 @@ LRESULT CALLBACK ProxyWindows::WndProc(HWND hwnd, UINT msg, WPARAM wp,
 void ProxyWindows::Pointer(Proxy* p, LPARAM lp) {
   RECT c;
   GetClientRect(p->hwnd, &c);
-  // Relative to the picture as drawn (at the real window's size).
-  const double cw = std::max<LONG>(p->nat_w > 0 ? p->nat_w : c.right, 1);
-  const double ch = std::max<LONG>(p->nat_h > 0 ? p->nat_h : c.bottom, 1);
+  // Relative to the picture as drawn (fitted into this window).
+  const RECT d = Drawn(p, c.right, c.bottom);
+  const double cw = std::max<LONG>(d.right, 1), ch = std::max<LONG>(d.bottom, 1);
   const double fx = std::clamp(GET_X_LPARAM(lp) / cw, 0.0, 1.0);
   const double fy = std::clamp(GET_Y_LPARAM(lp) / ch, 0.0, 1.0);
   emit_(EncodableMap{{EncodableValue("t"), EncodableValue("wev")},
@@ -325,8 +337,8 @@ LRESULT ProxyWindows::Handle(Proxy* p, UINT msg, WPARAM wp, LPARAM lp) {
         // At the real window's size (the picture may have twice the pixels
         // of a retina screen): never stretched out of shape. Space around
         // it (snapped bigger than the app allows) stays dark.
-        const int dw = p->nat_w > 0 ? p->nat_w : c.right;
-        const int dh = p->nat_h > 0 ? p->nat_h : c.bottom;
+        const RECT d = Drawn(p, c.right, c.bottom);
+        const int dw = d.right, dh = d.bottom;
         StretchDIBits(dc, 0, 0, dw, dh, 0, 0, p->w, p->h, p->bgra.data(), &bi,
                       DIB_RGB_COLORS, SRCCOPY);
         HBRUSH dark = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));

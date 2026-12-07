@@ -141,10 +141,10 @@ void ScreenCapture::Run(int max_width, int fps) {
   auto encode = [&](const uint8_t* px, int w, int h, int stride, bool key,
                     RECT area) -> bool {
     const float q = quality_;
-    // About 0.25 bit per pixel at 30 pictures a second (text needs it),
-    // at least 8 Mbit/s.
+    // About 0.08 bit per pixel at 30 pictures a second, 3-16 Mbit/s: the
+    // network must keep room; a still picture is sharpened afterwards.
     const int rate = static_cast<int>(std::min(
-        60e6, std::max(8e6, static_cast<double>(w) * h * 30 * 0.25 * q / 0.8)));
+        16e6, std::max(3e6, static_cast<double>(w) * h * 30 * 0.08 * q / 0.8)));
     if (!encoder.ready() || encoder.width() != w || encoder.height() != h) {
       if (!encoder.Init(w, h, rate)) return false;
       key = true;

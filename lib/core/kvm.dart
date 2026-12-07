@@ -268,6 +268,16 @@ class PeerState {
   SecureLink? link;
   bool connecting = false;
 
+  /// A second connection only for pictures (windows, screens): the mouse
+  /// and keys never wait behind a picture on the way. Null: pictures go on
+  /// [link] (older versions, or not set up yet).
+  SecureLink? vlink;
+  bool vlane = false; // it can take such a connection
+  bool vdialing = false;
+
+  /// Where pictures go.
+  SecureLink? get pictureLink => vlink ?? link;
+
   /// Whether that computer can take over the mouse (e.g. a Mac without the
   /// Accessibility permission cannot). We never hand the mouse to a
   /// computer that can't move it.
@@ -901,12 +911,12 @@ class KvmService {
     final w = shared[id];
     final data = e['data'];
     if (w == null || data is! Uint8List) return;
-    final link = peer(w.peer).link;
+    final link = peer(w.peer).pictureLink;
     if (link == null) return;
     final bin = peer(w.peer).binary;
     final video = e['v'] as String?;
     if (video != null) {
-      w.flow.maxInFlight = 8;
+      w.flow.maxInFlight = 4;
       if (!w.flow.take(e['key'] == true, () {
         unawaited(backend.captureControl('w$id', keyFrame: true));
       })) {
@@ -1298,7 +1308,7 @@ class KvmService {
         continue;
       }
       unawaited(
-        p.link
+        p.pictureLink
                 ?.send({
                   't': 'frame',
                   'rect': rect,
@@ -1677,6 +1687,7 @@ class KvmService {
     }
     for (final id in enabledIds) {
       unawaited(_dial(id));
+      unawaited(_dialPictures(id));
     }
   }
 
@@ -2429,6 +2440,31 @@ class KvmService {
       );
       done();
       final id = link.peerId;
+      // A paired computer's connection for pictures (see PeerState.vlink)
+      // says so first; a normal one starts with 'ready'.
+      Map<String, dynamic>? first;
+      try {
+        first = await link.receive().timeout(const Duration(seconds: 15));
+      } on Object {
+        first = null;
+      }
+      if (first == null) {
+        link.close();
+        return;
+      }
+      if (first['t'] == 'lane') {
+        final p = peer(id);
+        if (link.newPairKey != null ||
+            p.link == null ||
+            !enabled.contains(id)) {
+          link.close();
+          return;
+        }
+        p.vlink?.close();
+        p.vlink = link;
+        unawaited(_pictureLoop(id, link));
+        return;
+      }
       if (link.newPairKey != null) {
         pairs[id] = PairInfo(
           id: id,
@@ -2447,7 +2483,7 @@ class KvmService {
         enabled.add(id);
         persist();
       }
-      await _adopt(link);
+      await _adopt(link, first: first);
     } on Object catch (e) {
       done();
       status = '$e';
@@ -2455,7 +2491,61 @@ class KvmService {
     }
   }
 
-  Future<void> _adopt(SecureLink link) async {
+  /// Opens the connection for pictures (the side that dials the main one).
+  Future<void> _dialPictures(String id) async {
+    final p = peer(id), pair = pairs[id];
+    if (pair == null || !p.vlane || p.vlink != null || p.vdialing) return;
+    if (p.link == null || myId.compareTo(id) > 0) return;
+    final addr = addressOf(id);
+    if (addr == null) return;
+    p.vdialing = true;
+    try {
+      final v = await SecureLink.connect(
+        host: addr,
+        port: portOf?.call(id) ?? port,
+        myId: myId,
+        myName: myName,
+        myOs: myOs,
+        expectPeerId: id,
+        lookup: (pid) => pairs[pid]?.key,
+        confirm: (_) async => false,
+      );
+      await v.send({'t': 'lane', 'kind': 'pictures'});
+      if (p.link == null) {
+        v.close();
+        return;
+      }
+      p.vlink?.close();
+      p.vlink = v;
+      unawaited(_pictureLoop(id, v));
+    } on Object {
+      // Pictures keep going on the main connection; tried again later.
+    } finally {
+      p.vdialing = false;
+    }
+  }
+
+  Future<void> _pictureLoop(String id, SecureLink v) async {
+    try {
+      while (true) {
+        final m = await v.receive();
+        if (m == null) break;
+        _peers[id]?.lastHeard = DateTime.now();
+        try {
+          await _onRemote(id, m);
+        } on Object catch (e) {
+          _logOnce('bild från ${v.peerName}: $e');
+        }
+      }
+    } on Object {
+      // closed or broken: pictures go on the main connection again
+    }
+    v.close();
+    final p = _peers[id];
+    if (p != null && p.vlink == v) p.vlink = null;
+  }
+
+  Future<void> _adopt(SecureLink link, {Map<String, dynamic>? first}) async {
     final id = link.peerId;
     final p = peer(id);
     final old = p.link;
@@ -2464,6 +2554,10 @@ class KvmService {
       ..goneSince = null;
     p.lastHeard = DateTime.now();
     old?.close();
+    p.vlink?.close();
+    p
+      ..vlink = null
+      ..vlane = false;
     final pair = pairs[id];
     if (pair != null) {
       pair
@@ -2500,6 +2594,14 @@ class KvmService {
     p.flow.reset();
     _log('ansluten till ${link.peerName}');
     _notify();
+    // Its first message, already read to tell this from a picture link.
+    if (first != null) {
+      try {
+        await _onRemote(id, first);
+      } on Object catch (e) {
+        _logOnce('meddelande "${first['t']}" från ${link.peerName}: $e');
+      }
+    }
     unawaited(_readLoop(link));
     if (myScreens.isEmpty) await _readScreens();
     await link.send({
@@ -2508,6 +2610,7 @@ class KvmService {
       'bin': true,
       'msgok': true, // we answer messages with a receipt
       'vid': await _videoCodecs(),
+      'vlane': true, // pictures may come on a connection of their own
     });
     await link.send({'t': 'screens', 'screens': myScreens, 'scale': myScale});
     await link.send({'t': 'diag?'});
@@ -2555,6 +2658,8 @@ class KvmService {
     link.close(); // also after a failed decrypt: no half-open socket
     final p = _peers[link.peerId];
     if (p != null && p.link == link) {
+      p.vlink?.close();
+      p.vlink = null;
       // Keep `watched`/`extendAsk`: watching resumes when it reconnects.
       p
         ..link = null
@@ -2979,6 +3084,8 @@ class KvmService {
         p.ready = m['ok'] == true;
         p.binary = m['bin'] == true;
         p.receipts = m['msgok'] == true;
+        p.vlane = m['vlane'] == true;
+        if (p.vlane) unawaited(_dialPictures(from));
         p.video = [
           for (final c in m['vid'] as List? ?? const [])
             if (c is String) c,

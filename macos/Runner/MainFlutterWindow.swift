@@ -1710,9 +1710,10 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
   private func encodeVideo(_ pb: CVPixelBuffer, again: Bool) {
     let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
     let q = locked { quality }
-    // About 0.25 bit per pixel at 30 pictures a second (text needs it;
-    // a still picture costs almost nothing anyway), at least 8 Mbit/s.
-    let rate = min(60_000_000, max(8_000_000, Int(Double(w * h) * 30 * 0.25 * q / 0.8)))
+    // About 0.08 bit per pixel at 30 pictures a second, 3-16 Mbit/s: the
+    // network must keep room (Wi-Fi, a 100 Mbit/s port, several windows);
+    // a still picture is sharpened by the passes after it anyway.
+    let rate = min(16_000_000, max(3_000_000, Int(Double(w * h) * 30 * 0.08 * q / 0.8)))
     var fresh = false
     if encoder == nil || encoder!.width != w || encoder!.height != h {
       encoder = H264Encoder(width: w, height: h, bitrate: rate)

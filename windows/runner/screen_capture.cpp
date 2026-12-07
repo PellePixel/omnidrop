@@ -1,6 +1,7 @@
 #include "screen_capture.h"
 
 #include "video_codec.h"
+#include "wgc_capture.h"
 
 #include <objidl.h>
 #include <wincodec.h>
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <memory>
 
 #ifndef PW_RENDERFULLCONTENT
 #define PW_RENDERFULLCONTENT 0x00000002
@@ -119,6 +121,14 @@ void ScreenCapture::Run(int max_width, int fps) {
   void* bits = nullptr;
   int dib_w = 0, dib_h = 0;
   HGDIOBJ original = nullptr;
+  // Window mode: Windows.Graphics.Capture (frames from the compositor, only
+  // when the window changed; the app is never asked to draw itself), else
+  // PrintWindow as before.
+  // (Released before COM is, at the end.)
+  auto wgc = std::make_unique<WgcWindow>();
+  const bool use_wgc = window_ && wgc->Start(window_);
+  std::vector<uint8_t> wgc_frame;
+  int wgc_w = 0, wgc_h = 0;
   // The whole window as PrintWindow draws it (window mode only).
   HDC full = window_ ? CreateCompatibleDC(screen) : nullptr;
   HBITMAP full_bmp = nullptr;
@@ -206,7 +216,30 @@ void ScreenCapture::Run(int max_width, int fps) {
       // flicker and the grab much slower.
       bool drawn = false;
       RECT wr{};
-      if (full && IsWindow(window_) && !IsIconic(window_) &&
+      if (use_wgc && !wgc->failed() && IsWindow(window_) &&
+          !IsIconic(window_)) {
+        int fw = 0, fh = 0;
+        if (wgc->Latest(&wgc_frame, &fw, &fh)) {
+          wgc_w = fw;
+          wgc_h = fh;
+        }
+        // The newest picture, again every time (the cursor is drawn on top
+        // of it below and must not stay behind where it was).
+        if (wgc_w > 0 && wgc_h > 0 &&
+            wgc_frame.size() == static_cast<size_t>(wgc_w) * wgc_h * 4) {
+          BITMAPINFO fbi{};
+          fbi.bmiHeader.biSize = sizeof(fbi.bmiHeader);
+          fbi.bmiHeader.biWidth = wgc_w;
+          fbi.bmiHeader.biHeight = -wgc_h;  // top-down
+          fbi.bmiHeader.biPlanes = 1;
+          fbi.bmiHeader.biBitCount = 32;
+          fbi.bmiHeader.biCompression = BI_RGB;
+          StretchDIBits(mem, 0, 0, w, h, 0, 0, wgc_w, wgc_h,
+                        wgc_frame.data(), &fbi, DIB_RGB_COLORS, SRCCOPY);
+          drawn = true;
+        }
+      }
+      if (!drawn && full && IsWindow(window_) && !IsIconic(window_) &&
           GetWindowRect(window_, &wr)) {
         const int fw = wr.right - wr.left, fh = wr.bottom - wr.top;
         if (fw > 0 && fh > 0) {
@@ -376,6 +409,7 @@ void ScreenCapture::Run(int max_width, int fps) {
   if (full) DeleteDC(full);
   DeleteDC(mem);
   ReleaseDC(nullptr, screen);
+  wgc.reset();
   SafeRelease(factory);
   CoUninitialize();
 }

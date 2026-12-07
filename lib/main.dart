@@ -228,6 +228,9 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<bool> _askPairing(PairingOffer o) async {
+    // Started by the other device: type its code (read from its screen).
+    // A stranger on the network can't get past a click on "OK" here.
+    if (o.incoming) return _askPairingCode(o);
     final res = await _ask(
       const Duration(minutes: 3),
       (c) => AlertDialog(
@@ -275,6 +278,76 @@ class _HomePageState extends State<HomePage> {
     return res ?? false;
   }
 
+  Future<bool> _askPairingCode(PairingOffer o) async {
+    final typed = TextEditingController();
+    final res = await _ask(
+      const Duration(minutes: 3),
+      (c) => StatefulBuilder(
+        builder: (c, set) {
+          final digits = typed.text.replaceAll(RegExp(r'\D'), '');
+          final ok = digits == o.code;
+          return AlertDialog(
+            scrollable: true,
+            icon: const Icon(Icons.lock_outline),
+            title: Text('${o.peerName} vill parkoppla'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (o.address.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Text(
+                      'Från ${o.address}',
+                      style: TextStyle(color: Theme.of(c).colorScheme.outline),
+                    ),
+                  ),
+                const Text(
+                  'Skriv koden som visas på den andra enheten. Den kan sedan '
+                  'styra den här datorn och skicka filer hit.',
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 16),
+                TextField(
+                  controller: typed,
+                  autofocus: true,
+                  keyboardType: TextInputType.number,
+                  textAlign: TextAlign.center,
+                  maxLength: 7,
+                  style: Theme.of(c).textTheme.headlineMedium
+                      ?.copyWith(letterSpacing: 4),
+                  decoration: const InputDecoration(hintText: '000 000'),
+                  onChanged: (_) => set(() {}),
+                  onSubmitted: (_) {
+                    if (ok) Navigator.pop(c, true);
+                  },
+                ),
+                if (digits.length == 6 && !ok)
+                  Text(
+                    'Koden stämmer inte. Har du inte själv startat det här: '
+                    'avbryt.',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(color: Theme.of(c).colorScheme.error),
+                  ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(c, false),
+                child: const Text('Avbryt'),
+              ),
+              FilledButton(
+                onPressed: ok ? () => Navigator.pop(c, true) : null,
+                child: const Text('Parkoppla'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    typed.dispose();
+    return res ?? false;
+  }
+
   void _refresh() {
     if (mounted) setState(() {});
   }
@@ -299,6 +372,15 @@ class _HomePageState extends State<HomePage> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (!o.verified)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  'Ej verifierad: namnet kan vara påhittat '
+                  '(${o.remote.address}). Ta bara emot om du väntar dig det.',
+                  style: TextStyle(color: Theme.of(c).colorScheme.error),
+                ),
+              ),
             Text(
               '${t.title} · ${fmtBytes(t.totalBytes)}',
               style: Theme.of(c).textTheme.titleMedium,

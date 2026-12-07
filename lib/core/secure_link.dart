@@ -43,6 +43,10 @@ class PairingOffer {
     this.address = '',
   });
   final String code;
+
+  /// Started by the other device (not by the user here): the user must
+  /// type [code] as shown over there, not just confirm it.
+  bool incoming = false;
   final List<int> key; // long-term secret to store if confirmed
   final String peerId;
   final String peerName;

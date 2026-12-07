@@ -899,6 +899,9 @@ class KvmService {
 
   List<String>? _codecs;
 
+  /// Clipboard sent just before that computer hands us the mouse.
+  final _pendingClip = <String, (String, DateTime)>{};
+
   /// What this computer's app shell can decode (asked once).
   Future<List<String>> _videoCodecs() async => _codecs ??= await backend
       .videoCodecs()
@@ -922,7 +925,7 @@ class KvmService {
     final bin = peer(w.peer).binary;
     final video = e['v'] as String?;
     if (video != null) {
-      w.flow.maxInFlight = 4;
+      w.flow.maxInFlight = 2; // shallow: latest wins, little queueing
       if (!w.flow.take(e['key'] == true, () {
         unawaited(backend.captureControl('w$id', keyFrame: true));
       })) {
@@ -2441,6 +2444,9 @@ class KvmService {
           if (!enabled.contains(o.peerId) && enabled.length >= kMaxPeers) {
             return false;
           }
+          // Someone else started it: the code has to be typed here, read
+          // from their screen (a click alone could pair a stranger).
+          o.incoming = true;
           return confirmPairing(o);
         },
       );
@@ -2481,13 +2487,11 @@ class KvmService {
         enabled.add(id);
         persist();
       } else if (!enabled.contains(id)) {
-        // A paired computer wants to share again: welcome it if there's room.
-        if (enabled.length >= kMaxPeers) {
-          link.close();
-          return;
-        }
-        enabled.add(id);
-        persist();
+        // Switched off here: off means off (it may not switch itself back
+        // on by connecting). Switching it on here dials it again.
+        _logOnce('${_name(id)} är avstängd här – ansluter inte');
+        link.close();
+        return;
       }
       await _adopt(link, first: first);
     } on Object catch (e) {
@@ -3001,6 +3005,12 @@ class KvmService {
         role = KvmRole.controlled;
         controller = from;
         _enteredAt = DateTime.now();
+        final clip = _pendingClip.remove(from);
+        if (clip != null &&
+            DateTime.now().difference(clip.$2) < const Duration(seconds: 5)) {
+          _lastClip = clip.$1;
+          await setClipboard?.call(clip.$1);
+        }
         _leaveAskedAt = null;
         await backend.warpTo(land.$1, land.$2);
         _notify();
@@ -3106,14 +3116,27 @@ class KvmService {
         _notify();
       case 'clip':
         final t = m['text'] as String;
-        _lastClip = t;
-        await setClipboard?.call(t);
+        // Only as part of the mouse going over (from the computer driving
+        // us or the one we drive, or right before it hands us the mouse):
+        // a paired computer can't replace what's on our clipboard whenever
+        // it likes.
+        if (from == controller || from == target) {
+          _lastClip = t;
+          await setClipboard?.call(t);
+        } else {
+          _pendingClip[from] = (t, DateTime.now());
+        }
       case 'screens':
         final oldUnion = unionOf(p.screens);
-        p.screens = [
+        final got = [
           for (final s in m['screens'] as List)
             [for (final v in s as List) (v as num).toDouble()],
         ];
+        // None at all (a Mac with its lid closed and no monitor of its own):
+        // keep where it was rather than lose its place in the layout.
+        if (got.isEmpty && p.screens.isNotEmpty) return;
+        p.screens = got;
+        if (got.isEmpty) return;
         p.scale = (m['scale'] as num?)?.toDouble() ?? 1;
         if (pair != null && pair.placed && pair.rect != null) {
           // Keep its screens where they were but always at true size (1:1

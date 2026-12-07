@@ -123,6 +123,11 @@ Future<void> main() async {
     port: 0,
   );
   await r2.start();
+  // Paired: offers are signed, so a resume needs no new question.
+  final pk = List<int>.generate(32, (i) => i);
+  s.pairKey = (id) => id == 'ccc' ? pk : null;
+  s.idOf = (_) => 'ccc';
+  r2.pairKey = (id) => id == 'aaa' ? pk : null;
   final big = File('${src.path}/big.bin');
   final bytes = List<int>.generate(24 << 20, (i) => (i * 31) & 0xFF);
   big.writeAsBytesSync(bytes);
@@ -186,6 +191,31 @@ Future<void> main() async {
     'en rad hos mottagaren, inte en per försök',
   );
   await relay.close();
+
+  // 6. Someone posing as the paired device (wrong key): refused.
+  var asked6 = 0;
+  final r3 = Node(
+    id: 'ddd',
+    name: 'D',
+    downloadDir: dst2.path,
+    onOffer: (_) async {
+      asked6++;
+      return true;
+    },
+    port: 0,
+  );
+  await r3.start();
+  r3.pairKey = (id) => id == 'aaa' ? pk : null;
+  s.pairKey = (_) => List<int>.filled(32, 9); // not the real one
+  s.idOf = (_) => 'ddd';
+  final t6 = await run(s, r3, [
+    FileEntry(relPath: 'y.txt', size: 4, localPath: a.path),
+  ]);
+  check(
+    t6.status != TransferStatus.done && asked6 == 0,
+    'en som utger sig för att vara den parkopplade enheten nekas',
+  );
+  await r3.stop();
   await r2.stop();
 
   await s.stop();

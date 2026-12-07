@@ -49,3 +49,4 @@ app.*.map.json
 tool/dev_probe.dart
 tool/dev_pcview.dart
 tool/dev_msg.dart
+tool/dev_bench_*.dart

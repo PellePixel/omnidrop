@@ -298,13 +298,17 @@ class Integration {
   }
 
   /// By id, else by name (case-insensitive, exact).
+  /// A device another app may send to without the user choosing it: only
+  /// one paired with this computer (never a stranger on the network, even
+  /// one that calls itself by a known name).
   Peer? _device(String to) {
+    final paired = app.kvm?.pairs ?? const {};
     final peers = app.discovery.peers;
     final byId = peers[to];
-    if (byId != null) return byId;
+    if (byId != null) return paired.containsKey(byId.id) ? byId : null;
     final l = to.trim().toLowerCase();
     for (final p in peers.values) {
-      if (p.name.toLowerCase() == l) return p;
+      if (paired.containsKey(p.id) && p.name.toLowerCase() == l) return p;
     }
     return null;
   }

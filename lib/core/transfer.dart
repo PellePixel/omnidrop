@@ -1,7 +1,10 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
+import 'dart:convert';
 import 'dart:typed_data';
+
+import 'package:cryptography/cryptography.dart';
 
 import 'wire.dart';
 
@@ -109,10 +112,19 @@ class Transfer {
 }
 
 class IncomingOffer {
-  IncomingOffer(this.transfer, this.senderId, this.remote);
+  IncomingOffer(
+    this.transfer,
+    this.senderId,
+    this.remote, {
+    this.verified = false,
+  });
   final Transfer transfer;
   final String senderId;
   final InternetAddress remote;
+
+  /// Signed with the pairing key of [senderId]: really that device. False:
+  /// anyone on the network (who says who they are), or an older version.
+  final bool verified;
 }
 
 /// Decides whether to accept an incoming offer.
@@ -120,6 +132,34 @@ typedef OfferHandler = Future<bool> Function(IncomingOffer offer);
 
 /// A peer node: TCP server for receiving plus client for sending.
 class Node {
+  /// The pairing key shared with a paired device (null: not paired):
+  /// offers to and from it are signed with it.
+  List<int>? Function(String peerId)? pairKey;
+
+  /// Which paired device is at [a] (to sign an offer sent there).
+  String? Function(InternetAddress a)? idOf;
+
+  static final _hmac = Hmac.sha256();
+
+  /// Proof that an offer comes from [from] and is unchanged: HMAC under a
+  /// key derived from the pairing key.
+  static Future<String> offerAuth(
+    List<int> pairKey,
+    String tid,
+    String from,
+    String filesJson,
+  ) async {
+    final k = await _hmac.calculateMac(
+      utf8.encode('omnidrop offer v1'),
+      secretKey: SecretKey(pairKey),
+    );
+    final mac = await _hmac.calculateMac(
+      utf8.encode('$tid|$from|$filesJson'),
+      secretKey: SecretKey(k.bytes),
+    );
+    return base64Encode(mac.bytes);
+  }
+
   Node({
     required this.id,
     required this.name,
@@ -198,7 +238,31 @@ class Node {
 
   // ---------------------------------------------------------------- receive
 
+  /// Connections still sending their first request, per address: anyone
+  /// can connect, so not without limit (each may buffer megabytes).
+  final _opening = <String, int>{};
+  int get _openingTotal => _opening.values.fold(0, (a, b) => a + b);
+
+  /// Offers waiting for an answer here, per address (one at a time: a
+  /// stranger can't queue up dialogs).
+  final _asking = <String, int>{};
+
   Future<void> _onConnection(Socket s) async {
+    final ip = s.remoteAddress.address;
+    if ((_opening[ip] ?? 0) >= 12 || _openingTotal >= 64) {
+      s.destroy();
+      return;
+    }
+    _opening[ip] = (_opening[ip] ?? 0) + 1;
+    void opened() {
+      final n = (_opening[ip] ?? 1) - 1;
+      if (n <= 0) {
+        _opening.remove(ip);
+      } else {
+        _opening[ip] = n;
+      }
+    }
+
     s.setOption(SocketOption.tcpNoDelay, true);
     final r = SocketReader(s);
     Map<String, dynamic>? first;
@@ -206,12 +270,14 @@ class Node {
       // Anyone can connect: the first request may be big (an offer of a
       // large folder) but not unlimited.
       first = await r
-          .readFrame(maxLen: 16 << 20)
+          .readFrame(maxLen: 4 << 20)
           .timeout(const Duration(seconds: 15));
     } on Object {
+      opened();
       s.destroy();
       return;
     }
+    opened();
     if (first == null) {
       s.destroy();
       return;
@@ -259,6 +325,30 @@ class Node {
       s.destroy();
       return;
     }
+    // Who it really is: a paired device signs its offers. A wrong signature
+    // is someone posing as it (refused); none at all is an older version or
+    // a stranger (asked, never accepted by itself).
+    var verified = false;
+    final key = pairKey?.call(m['from'] as String);
+    if (key != null && m['auth'] is String) {
+      final want = await offerAuth(
+        key,
+        m['tid'] as String,
+        m['from'] as String,
+        jsonEncode(list),
+      );
+      if (want != m['auth']) {
+        writeFrame(s, {
+          'type': 'answer',
+          'accept': false,
+          'error': 'Fel signatur',
+        });
+        await s.flush();
+        s.destroy();
+        return;
+      }
+      verified = true;
+    }
     // Same path twice (two files with one name, or names that only become
     // equal once cleaned up, or differ only in case): each gets its own.
     final used = <String>{};
@@ -299,10 +389,10 @@ class Node {
       peerName: m['name'] as String? ?? 'Okänd',
       files: files,
     );
-    final key = '${m['from']}|${m['tid']}';
+    final accKey = '${m['from']}|${m['tid']}';
     // The same transfer again after its connection broke: it continues in
     // the same row, without asking again.
-    final again = m['resume'] == true && _accepted.contains(key);
+    final again = m['resume'] == true && verified && _accepted.contains(accKey);
     if (again) {
       final i = transfers.indexWhere(
         (o) => o.id == t.id && o.direction == Direction.receive,
@@ -315,15 +405,38 @@ class Node {
     transfers.insert(0, t);
     _notify();
 
+    final ip = s.remoteAddress.address;
+    if (!again && !verified && (_asking[ip] ?? 0) >= 1) {
+      // Already asking about one from there: no queue of dialogs.
+      transfers.remove(t);
+      writeFrame(s, {'type': 'answer', 'accept': false, 'error': 'Upptagen'});
+      await s.flush();
+      s.destroy();
+      _notify();
+      return;
+    }
     bool ok;
+    if (!again) _asking[ip] = (_asking[ip] ?? 0) + 1;
     try {
       ok =
           again ||
-          await onOffer(IncomingOffer(t, m['from'] as String, s.remoteAddress));
+          await onOffer(
+            IncomingOffer(
+              t,
+              m['from'] as String,
+              s.remoteAddress,
+              verified: verified,
+            ),
+          );
     } on Object {
       ok = false;
+    } finally {
+      if (!again) {
+        final n = (_asking[ip] ?? 1) - 1;
+        n <= 0 ? _asking.remove(ip) : _asking[ip] = n;
+      }
     }
-    if (ok) _accepted.add(key);
+    if (ok) _accepted.add(accKey);
     if (!ok) {
       t._finish(TransferStatus.declined);
       writeFrame(s, {'type': 'answer', 'accept': false});
@@ -464,6 +577,9 @@ class Node {
       sockets.add(ctrl);
       ctrl.setOption(SocketOption.tcpNoDelay, true);
       final cr = SocketReader(ctrl);
+      final files = [for (final f in t.files) f.toJson()];
+      final to = idOf?.call(host);
+      final key = to == null ? null : pairKey?.call(to);
       writeFrame(ctrl, {
         'type': 'offer',
         'v': kProtocolVersion,
@@ -471,7 +587,9 @@ class Node {
         'from': id,
         'name': name,
         'resume': resume, // accepted before: no need to ask again
-        'files': [for (final f in t.files) f.toJson()],
+        'files': files,
+        if (key != null)
+          'auth': await offerAuth(key, t.id, id, jsonEncode(files)),
       });
       final ans = await cr.readFrame().timeout(
         // A person may be answering the first time; a resume is automatic.
@@ -619,6 +737,31 @@ class Node {
 }
 
 int _chunkLen(int size, int ci) => min(kChunkSize, size - ci * kChunkSize);
+
+/// Marks a received file as downloaded from another device, like a browser
+/// does: macOS (Gatekeeper) and Windows (SmartScreen) then warn before an
+/// app or script from it runs. Best effort.
+Future<void> markDownloaded(String path, String from) async {
+  try {
+    if (Platform.isMacOS) {
+      final secs = (DateTime.now().millisecondsSinceEpoch ~/ 1000)
+          .toRadixString(16);
+      await Process.run('/usr/bin/xattr', [
+        '-w',
+        'com.apple.quarantine',
+        '0083;$secs;OmniDrop;',
+        path,
+      ]);
+    } else if (Platform.isWindows) {
+      // The "Mark of the Web": zone 3 = Internet.
+      await File('$path:Zone.Identifier').writeAsString(
+        '[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=omnidrop://\r\n',
+      );
+    }
+  } on Object {
+    // a file system without attributes (FAT, network): nothing to mark
+  }
+}
 
 Stream<List<int>> _readRange(
   RandomAccessFile raf,
@@ -825,6 +968,7 @@ class _Incoming {
         final dest = await _uniqueDest(rel, roots, top);
         await File(dest).parent.create(recursive: true);
         await _parts[i].rename(dest);
+        await markDownloaded(dest, t.peerName);
         await File('$_partDir/${keys[i]}.chunks')
             .delete()
             .catchError((_) => File(''));

@@ -130,10 +130,18 @@ class AppState {
       name: name,
       downloadDir: downloadDir,
       onOffer: (o) async {
-        if (autoAccept) return true;
+        // Only a paired device that proved who it is gets in by itself.
+        if (autoAccept && o.verified) return true;
         return await askUser?.call(o) ?? false;
       },
     );
+    node.pairKey = (id) => _kvm?.pairs[id]?.key;
+    node.idOf = (a) {
+      for (final p in discovery.peers.values) {
+        if (p.address == a) return p.id;
+      }
+      return null;
+    };
     try {
       await node.start();
     } on SocketException {

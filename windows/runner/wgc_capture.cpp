@@ -9,6 +9,7 @@
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Metadata.h>
 #include <winrt/Windows.Graphics.Capture.h>
+#include <winrt/Windows.Graphics.DirectX.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 #pragma warning(pop)
 
@@ -74,7 +75,7 @@ bool WgcWindow::Start(HWND hwnd) {
     // Free-threaded: frames are taken from this (the capture) thread, no
     // dispatcher needed. Two buffers: newest wins.
     m->pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
-        m->device, wd3d::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2,
+        m->device, winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2,
         m->size);
     m->session = m->pool.CreateCaptureSession(m->item);
     using winrt::Windows::Foundation::Metadata::ApiInformation;
@@ -115,7 +116,7 @@ bool WgcWindow::Latest(std::vector<uint8_t>* bgra, int* w, int* h) {
       // Resized: next frames come at the new size.
       m.size = cs;
       m.pool.Recreate(m.device,
-                      wd3d::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2,
+                      winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2,
                       m.size);
       frame.Close();
       return false;

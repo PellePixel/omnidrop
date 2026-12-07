@@ -70,6 +70,30 @@ Get-NetFirewallRule -DisplayName '${_q(rule)}' -ErrorAction SilentlyContinue | R
 New-NetFirewallRule -DisplayName '${_q(rule)}' -Direction Inbound -Action Allow -Program \$exe -Profile Any | Out-Null
 ''';
 
+  /// Shares every internal disk as "OmniDrop X" (for [user] only, SMB
+  /// encryption on) and lets in SMB from the home network and Tailscale
+  /// (100.64.0.0/10) only, on every network profile (Tailscale counts as a
+  /// public network). Needs admin.
+  static String shareDisks(String user) =>
+      '''
+\$user = '${_q(user)}'
+Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object {
+  \$letter = \$_.DeviceID.Substring(0, 1)
+  \$name = "OmniDrop \$letter"
+  if (-not (Get-SmbShare -Name \$name -ErrorAction SilentlyContinue)) {
+    New-SmbShare -Name \$name -Path (\$_.DeviceID + [IO.Path]::DirectorySeparatorChar) -FullAccess \$user -EncryptData \$true -FolderEnumerationMode AccessBased | Out-Null
+  }
+}
+Get-NetFirewallRule -DisplayName 'OmniDrop diskdelning' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+New-NetFirewallRule -DisplayName 'OmniDrop diskdelning' -Direction Inbound -Protocol TCP -LocalPort 445 -RemoteAddress LocalSubnet,100.64.0.0/10 -Action Allow -Profile Any | Out-Null
+''';
+
+  /// Undoes [shareDisks]. Needs admin.
+  static const unshareDisks = r'''
+Get-SmbShare -Name 'OmniDrop *' -ErrorAction SilentlyContinue | Remove-SmbShare -Force
+Get-NetFirewallRule -DisplayName 'OmniDrop diskdelning' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+''';
+
   /// Inside single quotes in PowerShell, a quote is written twice.
   static String _q(String s) => s.replaceAll("'", "''");
 }

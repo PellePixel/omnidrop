@@ -14,5 +14,9 @@ void main(List<String> args) {
       .writeAsStringSync(WinScripts.firewallCheck(exe, rule));
   File('${dir.path}/firewall-fix.ps1')
       .writeAsStringSync(WinScripts.firewallFix(exe, rule));
+  File('${dir.path}/share-disks.ps1')
+      .writeAsStringSync(WinScripts.shareDisks("Test O'Brien"));
+  File('${dir.path}/unshare-disks.ps1')
+      .writeAsStringSync(WinScripts.unshareDisks);
   stdout.writeln('skrev skripten till ${dir.path}');
 }

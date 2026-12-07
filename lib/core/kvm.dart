@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'keymap.dart';
+import 'drives.dart';
 import 'secure_link.dart';
 
 /// Native side: captures this computer's mouse/keyboard and injects input.
@@ -281,6 +282,9 @@ class PeerState {
 
   /// Where pictures go.
   SecureLink? get pictureLink => vlink ?? link;
+
+  /// Its disks, shared with Windows'/macOS' own file sharing (null: none).
+  DriveOffer? drives;
 
   /// Whether that computer can take over the mouse (e.g. a Mac without the
   /// Accessibility permission cannot). We never hand the mouse to a
@@ -1681,6 +1685,12 @@ class KvmService {
     await _ensureNative();
     if (myScreens.isEmpty) await _readScreens();
     if (++_ticks % 2 == 0) await _broadcast({'t': 'diag?'});
+    if (_ticks % 30 == 0) {
+      for (final p in _peers.values) {
+        final l = p.link;
+        if (l != null && isComputer(l.peerOs)) unawaited(_sendDrives(l));
+      }
+    }
     // A computer that went to sleep or lost the network doesn't close its
     // connection: TCP keeps waiting for minutes. Quiet for 15 s = gone, so
     // we reconnect as soon as it is back.
@@ -2501,6 +2511,37 @@ class KvmService {
     }
   }
 
+  /// Tells [link]'s computer what we share as disks (or that we don't).
+  Future<void> _sendDrives(SecureLink link) async {
+    if (!isComputer(myOs)) return;
+    final d = await Drives.mine();
+    await link.send({'t': 'drives', 'offer': d?.toJson()});
+  }
+
+  /// Shares this computer's disks (one administrator prompt on Windows; on
+  /// a Mac it opens File Sharing in System Settings), then tells the others.
+  Future<bool> shareDisks() async {
+    final ok = await Drives.setUpSharing();
+    for (final p in _peers.values) {
+      final l = p.link;
+      if (l != null) unawaited(_sendDrives(l));
+    }
+    return ok;
+  }
+
+  /// Opens [share] of computer [id] as a disk here (Finder / Explorer).
+  Future<String?> openDisk(String id, String share, {String? password}) async {
+    final d = peer(id).drives;
+    if (d == null) return 'delar inga diskar';
+    final err = await Drives.mount(d, share, password: password);
+    _log(
+      err == null
+          ? '${_name(id)}: disken "$share" öppnad'
+          : '${_name(id)}: disken "$share" kunde inte öppnas: $err',
+    );
+    return err;
+  }
+
   /// Opens the connection for pictures (the side that dials the main one).
   Future<void> _dialPictures(String id) async {
     final p = peer(id), pair = pairs[id];
@@ -2624,6 +2665,7 @@ class KvmService {
     });
     await link.send({'t': 'screens', 'screens': myScreens, 'scale': myScale});
     await link.send({'t': 'diag?'});
+    unawaited(_sendDrives(link));
     // Keep watching its screen across reconnects.
     if (p.watched) {
       await link.send({'t': 'view', 'on': true, 'ext': ?p.extendAsk});
@@ -3113,6 +3155,10 @@ class KvmService {
           await _giveBackHere(from);
         }
         await _arm();
+        _notify();
+      case 'drives':
+        final o = m['offer'];
+        p.drives = o is Map<String, dynamic> ? DriveOffer.fromJson(o) : null;
         _notify();
       case 'clip':
         final t = m['text'] as String;

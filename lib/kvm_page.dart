@@ -410,6 +410,8 @@ class _KvmPageState extends State<KvmPage> {
         ),
         const SizedBox(height: 16),
         _VirtualCard(kvm: kvm, input: widget.app.input),
+        const SizedBox(height: 16),
+        _DisksCard(kvm: kvm, on: on.where(computer).toList()),
       ],
       const SizedBox(height: 16),
       OutlinedButton.icon(
@@ -968,6 +970,152 @@ class _VirtualCardState extends State<_VirtualCard> {
                 label: Text(mac ? 'Öppna Skärmar' : 'Öppna Bildskärm'),
               ),
             ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// The other computers as disks in Finder / Explorer (their own file
+/// sharing, over Tailscale or the home network), and sharing this one.
+class _DisksCard extends StatefulWidget {
+  const _DisksCard({required this.kvm, required this.on});
+  final KvmService kvm;
+  final List<String> on;
+
+  @override
+  State<_DisksCard> createState() => _DisksCardState();
+}
+
+class _DisksCardState extends State<_DisksCard> {
+  String? _busy;
+  String? _msg;
+
+  Future<void> _open(String id, String share) async {
+    final kvm = widget.kvm;
+    String? password;
+    // Windows can't show its own sign-in for a Mac's share: ask here once
+    // (Windows keeps it in Credential Manager).
+    if (Platform.isWindows) {
+      password = await _askPassword(kvm.peer(id).drives!.user);
+      if (password == null) return;
+    }
+    setState(() => _busy = '$id|$share');
+    final err = await kvm.openDisk(id, share, password: password);
+    if (!mounted) return;
+    setState(() {
+      _busy = null;
+      _msg = err == null ? null : 'Gick inte att öppna "$share": $err';
+    });
+  }
+
+  Future<String?> _askPassword(String user) async {
+    final c = TextEditingController();
+    final r = await showDialog<String>(
+      context: context,
+      builder: (d) => AlertDialog(
+        title: const Text('Logga in på Macen'),
+        content: TextField(
+          controller: c,
+          obscureText: true,
+          autofocus: true,
+          decoration: InputDecoration(labelText: 'Lösenord för $user'),
+          onSubmitted: (v) => Navigator.pop(d, v),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(d),
+            child: const Text('Avbryt'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(d, c.text),
+            child: const Text('Logga in'),
+          ),
+        ],
+      ),
+    );
+    c.dispose();
+    return r;
+  }
+
+  Future<void> _share() async {
+    setState(() => _busy = 'share');
+    final ok = await widget.kvm.shareDisks();
+    if (!mounted) return;
+    setState(() {
+      _busy = null;
+      _msg = Platform.isMacOS
+          ? 'Slå på Fildelning, lägg till Macintosh HD under Delade mappar och '
+                'slå på "Windows-fildelning" för ditt konto under Alternativ.'
+          : ok
+          ? null
+          : 'Delningen sattes inte upp (avbröts?).';
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final kvm = widget.kvm;
+    final offers = [
+      for (final id in widget.on)
+        if (kvm.peer(id).drives != null) (id, kvm.peer(id).drives!),
+    ];
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Diskar', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: 4),
+            Text(
+              Platform.isMacOS
+                  ? 'Den andra datorns diskar i Finder, var du än är (via '
+                        'Tailscale eller hemnätet).'
+                  : 'Den andra datorns diskar i Utforskaren, var du än är '
+                        '(via Tailscale eller hemnätet).',
+              style: TextStyle(color: cs.onSurfaceVariant),
+            ),
+            const SizedBox(height: 8),
+            for (final (id, d) in offers)
+              for (final share in d.shares)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.storage_outlined),
+                  title: Text('${kvm.pairs[id]?.name ?? d.host}: $share'),
+                  subtitle: Text(d.addrs.isEmpty ? '' : d.addrs.first),
+                  trailing: _busy == '$id|$share'
+                      ? const SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : FilledButton.tonal(
+                          onPressed: () => _open(id, share),
+                          child: const Text('Öppna'),
+                        ),
+                ),
+            if (offers.isEmpty)
+              Text(
+                'Ingen av de andra datorerna delar sina diskar än.',
+                style: TextStyle(color: cs.onSurfaceVariant),
+              ),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: _busy == null ? _share : null,
+              icon: const Icon(Icons.share_outlined),
+              label: const Text('Dela den här datorns diskar'),
+            ),
+            if (_msg != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(
+                  _msg!,
+                  style: TextStyle(color: cs.onSurfaceVariant),
+                ),
+              ),
           ],
         ),
       ),

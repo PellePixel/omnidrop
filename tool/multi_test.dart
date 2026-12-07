@@ -104,6 +104,7 @@ class FakeBackend implements InputBackend {
     int id, {
     int maxWidth = 2560,
     String? codec,
+    double density = 2,
   }) async => null;
   @override
   Future<List<String>> videoCodecs() async => const [];

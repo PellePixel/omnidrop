@@ -122,6 +122,7 @@ class FakeBackend implements InputBackend {
     int id, {
     int maxWidth = 2560,
     String? codec,
+    double density = 2,
   }) async {
     calls.add('startWindowCapture $id${codec == null ? '' : ' $codec'}');
     return null;

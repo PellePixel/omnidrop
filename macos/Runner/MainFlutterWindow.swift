@@ -278,7 +278,7 @@ final class InputController {
       case "startWindowCapture":
         self.startWindowCapture(
           id: a["id"] as? Int ?? 0, maxWidth: a["maxWidth"] as? Int ?? 4096,
-          codec: a["codec"] as? String, result: result)
+          codec: a["codec"] as? String, density: a["density"] as? Double ?? 2, result: result)
       case "moveWindow":
         let size: CGSize? = {
           guard let w = a["w"] as? Double, let h = a["h"] as? Double, w >= 40, h >= 40
@@ -944,7 +944,7 @@ final class InputController {
   }
 
   private func startWindowCapture(
-    id: Int, maxWidth: Int, codec: String?, result: @escaping FlutterResult
+    id: Int, maxWidth: Int, codec: String?, density: Double, result: @escaping FlutterResult
   ) {
     guard #available(macOS 12.3, *) else {
       result("kräver macOS 12.3")
@@ -954,7 +954,7 @@ final class InputController {
     stopCapture(key: key)
     let s = ScreenStreamer(
       displayID: 0, windowID: CGWindowID(id), maxWidth: maxWidth, fps: 30,
-      codec: codec == "h264" ? codec : nil
+      codec: codec == "h264" ? codec : nil, density: density
     ) { [weak self] jpg, rect, patch, pw, ph in
       self?.emit([
         "t": "frame", "id": key,
@@ -1308,8 +1308,10 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
   init(
     displayID: CGDirectDisplayID, windowID: CGWindowID = 0, maxWidth: Int, fps: Int,
     codec: String? = nil,
+    density: Double = 2,
     onFrame: @escaping (Data, CGRect, [Int], Int, Int) -> Void
   ) {
+    self.density = max(1, density)
     self.video = codec == "h264"
     self.displayID = displayID
     self.windowID = windowID
@@ -1320,6 +1322,9 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
 
   private let displayID: CGDirectDisplayID
   private let windowID: CGWindowID  // nonzero: capture just this window
+  /// Pixels per point at most (the window is drawn at its display's
+  /// density and scaled down by the system, which keeps text crisp).
+  private let density: Double
   private let maxWidth: Int
   private let fps: Int
   private let onFrame: (Data, CGRect, [Int], Int, Int) -> Void
@@ -1403,7 +1408,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         {
           scale = Double(mode.pixelWidth) / Double(mode.width)
         }
-        let k = min(scale, Double(self.maxWidth) / Double(max(win.frame.width, 1)))
+        let k = min(scale, self.density, Double(self.maxWidth) / Double(max(win.frame.width, 1)))
         let cfg = SCStreamConfiguration()
         cfg.width = max(2, Int(Double(win.frame.width) * k) & ~1)
         cfg.height = max(2, Int(Double(win.frame.height) * k) & ~1)

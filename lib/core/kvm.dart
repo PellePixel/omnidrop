@@ -118,10 +118,14 @@ abstract class InputBackend {
   /// Captures one window; frames carry {id: 'w<id>'}. With [codec]
   /// ('h264') its pictures come as video when this computer can encode it:
   /// {v: codec, key: whole picture, pw, ph}, else as JPEG as usual.
+  /// [density]: pixels per point to send at most (1 for a computer whose
+  /// screens are not retina: the window is still drawn sharp, then scaled
+  /// down here instead of over there).
   Future<String?> startWindowCapture(
     int id, {
     int maxWidth = 4096,
     String? codec,
+    double density = 2,
   }) async => 'stöds inte';
 
   /// Video formats this computer can show in a window of another computer
@@ -904,7 +908,9 @@ class KvmService {
   Future<String?> _startWindowCapture(int id) async {
     final to = shared[id]?.peer;
     final codec = to != null && peer(to).video.contains('h264') ? 'h264' : null;
-    return backend.startWindowCapture(id, codec: codec);
+    // Retina only for a Mac; others get the pixels their screens show.
+    final density = to != null && pairs[to]?.os == 'macos' ? 2.0 : 1.0;
+    return backend.startWindowCapture(id, codec: codec, density: density);
   }
 
   Future<void> _sendWindowFrame(int id, Map<String, dynamic> e) async {

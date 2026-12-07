@@ -279,12 +279,14 @@ class ChannelInputBackend implements InputBackend {
     int id, {
     int maxWidth = 4096,
     String? codec,
+    double density = 2,
   }) async {
     try {
       return await _ch.invokeMethod<String>('startWindowCapture', {
         'id': id,
         'maxWidth': maxWidth,
         'codec': ?codec,
+        'density': density,
       });
     } on PlatformException catch (e) {
       return e.message;
@@ -479,6 +481,7 @@ class NullInputBackend implements InputBackend {
     int id, {
     int maxWidth = 2560,
     String? codec,
+    double density = 2,
   }) async => 'stöds inte';
   @override
   Future<List<String>> videoCodecs() async => const [];

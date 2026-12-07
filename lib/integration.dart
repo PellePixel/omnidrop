@@ -388,9 +388,20 @@ class Integration {
   /// Last posted (status, whole percent, time) per transfer.
   final _sent = <String, (TransferStatus, int, DateTime)>{};
 
+  bool _seeded = false;
+
   void _postTransfers() {
     if (!_anyAllowed) return;
     final now = DateTime.now();
+    // What was already there when we started (earlier transfers, shown in
+    // the list) is old news: only what happens from now on is told.
+    if (!_seeded) {
+      _seeded = true;
+      for (final t in app.node.transfers.take(20)) {
+        _sent[t.id] = (t.status, (t.progress * 100).floor(), now);
+      }
+      return;
+    }
     for (final t in app.node.transfers.take(20)) {
       final pct = (t.progress * 100).floor();
       final last = _sent[t.id];
@@ -412,6 +423,7 @@ class Integration {
         'status': t.status.name,
         'error': t.error,
       });
+      // Received just now (the old ones were noted at the start).
       if (t.direction == Direction.receive &&
           t.status == TransferStatus.done &&
           last?.$1 != TransferStatus.done) {

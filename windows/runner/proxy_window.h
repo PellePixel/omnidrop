@@ -53,6 +53,11 @@ class ProxyWindows {
     // Being moved or resized by Windows (dragged, snapped, maximized):
     // updates from the other computer wait, and the result goes there.
     bool sizing = false;
+    // The real window's size here (from the other computer): the picture
+    // is drawn at that size, never stretched to whatever size this one has
+    // for the moment (snapped, being resized).
+    int nat_w = 0;
+    int nat_h = 0;
     bool applying = false;  // our own SetWindowPos (from the other side)
     RECT size_from{0, 0, 0, 0};
     std::unique_ptr<H264Decoder> decoder;

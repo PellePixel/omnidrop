@@ -64,6 +64,11 @@ void ProxyWindows::Show(const std::string& key, RECT r,
   auto it = proxies_.find(key);
   if (it != proxies_.end()) {
     Proxy* q = it->second.get();
+    if (q->nat_w != w || q->nat_h != h) {
+      q->nat_w = w;
+      q->nat_h = h;
+      InvalidateRect(q->hwnd, nullptr, FALSE);
+    }
     const RECT now = Visible(q->hwnd);
     const bool same = std::abs(now.left - r.left) <= 1 &&
                       std::abs(now.top - r.top) <= 1 &&
@@ -83,6 +88,8 @@ void ProxyWindows::Show(const std::string& key, RECT r,
   auto p = std::make_unique<Proxy>();
   p->owner = this;
   p->key = key;
+  p->nat_w = w;
+  p->nat_h = h;
   // A normal sizable window whose frame is all picture (WM_NCCALCSIZE):
   // Windows then snaps, maximizes and arranges it like any other (drag to
   // an edge, Win+arrows, snap layouts), and the real window follows.
@@ -270,7 +277,9 @@ LRESULT CALLBACK ProxyWindows::WndProc(HWND hwnd, UINT msg, WPARAM wp,
 void ProxyWindows::Pointer(Proxy* p, LPARAM lp) {
   RECT c;
   GetClientRect(p->hwnd, &c);
-  const double cw = std::max<LONG>(c.right, 1), ch = std::max<LONG>(c.bottom, 1);
+  // Relative to the picture as drawn (at the real window's size).
+  const double cw = std::max<LONG>(p->nat_w > 0 ? p->nat_w : c.right, 1);
+  const double ch = std::max<LONG>(p->nat_h > 0 ? p->nat_h : c.bottom, 1);
   const double fx = std::clamp(GET_X_LPARAM(lp) / cw, 0.0, 1.0);
   const double fy = std::clamp(GET_Y_LPARAM(lp) / ch, 0.0, 1.0);
   emit_(EncodableMap{{EncodableValue("t"), EncodableValue("wev")},
@@ -314,8 +323,22 @@ LRESULT ProxyWindows::Handle(Proxy* p, UINT msg, WPARAM wp, LPARAM lp) {
         bi.bmiHeader.biCompression = BI_RGB;
         SetStretchBltMode(dc, HALFTONE);
         SetBrushOrgEx(dc, 0, 0, nullptr);
-        StretchDIBits(dc, 0, 0, c.right, c.bottom, 0, 0, p->w, p->h,
-                      p->bgra.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
+        // At the real window's size (the picture may have twice the pixels
+        // of a retina screen): never stretched out of shape. Space around
+        // it (snapped bigger than the app allows) stays dark.
+        const int dw = p->nat_w > 0 ? p->nat_w : c.right;
+        const int dh = p->nat_h > 0 ? p->nat_h : c.bottom;
+        StretchDIBits(dc, 0, 0, dw, dh, 0, 0, p->w, p->h, p->bgra.data(), &bi,
+                      DIB_RGB_COLORS, SRCCOPY);
+        HBRUSH dark = static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+        if (dw < c.right) {
+          RECT r{dw, 0, c.right, c.bottom};
+          FillRect(dc, &r, dark);
+        }
+        if (dh < c.bottom) {
+          RECT r{0, dh, std::min<LONG>(dw, c.right), c.bottom};
+          FillRect(dc, &r, dark);
+        }
       } else {
         FillRect(dc, &c, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
       }

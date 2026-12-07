@@ -67,17 +67,3 @@ std::string Utf8FromUtf16(const wchar_t* utf16_string) {
   }
   return utf8_string;
 }
-
-void ExitTrace(const char* what) {
-  wchar_t path[MAX_PATH];
-  DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", path, MAX_PATH);
-  if (n == 0 || n > MAX_PATH - 40) return;
-  wcscat_s(path, L"\\omnidrop-exit.log");
-  FILE* f = nullptr;
-  if (_wfopen_s(&f, path, L"a") != 0 || !f) return;
-  SYSTEMTIME t;
-  GetLocalTime(&t);
-  fprintf(f, "%02d:%02d:%02d.%03d %s\n", t.wHour, t.wMinute, t.wSecond,
-          t.wMilliseconds, what);
-  fclose(f);
-}

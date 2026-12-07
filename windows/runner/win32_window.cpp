@@ -1,5 +1,4 @@
 #include "win32_window.h"
-#include "utils.h"
 
 #include <dwmapi.h>
 #include <flutter_windows.h>
@@ -181,7 +180,6 @@ Win32Window::MessageHandler(HWND hwnd,
                             LPARAM const lparam) noexcept {
   switch (message) {
     case WM_DESTROY:
-      ExitTrace("main window WM_DESTROY");
       window_handle_ = nullptr;
       Destroy();
       if (quit_on_close_) {

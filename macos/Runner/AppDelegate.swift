@@ -7,6 +7,10 @@ class AppDelegate: FlutterAppDelegate {
     Integration.shared.install()
   }
 
+  override func applicationWillTerminate(_ notification: Notification) {
+    Integration.shared.terminating()
+  }
+
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
     return true
   }
@@ -42,6 +46,10 @@ final class Integration: NSObject {
         let queued = self.pending
         self.pending = []
         result(queued)
+      case "allowed":
+        // Some app may get notices: then "terminating" is posted at quit.
+        self.postAllowed = args["on"] as? Bool ?? false
+        result(true)
       case "post":
         guard let name = args["name"] as? String else { return result(false) }
         DistributedNotificationCenter.default().postNotificationName(
@@ -69,10 +77,29 @@ final class Integration: NSObject {
       self, selector: #selector(devicesRequested(_:)),
       name: NSNotification.Name("se.omnidrop.devices.request"), object: nil,
       suspensionBehavior: .deliverImmediately)
+    DistributedNotificationCenter.default().addObserver(
+      self, selector: #selector(stateRequested(_:)),
+      name: NSNotification.Name("se.omnidrop.state.request"), object: nil,
+      suspensionBehavior: .deliverImmediately)
   }
+
+  /// Whether an app may get OmniDrop's notices (set from Dart).
+  var postAllowed = false
 
   @objc private func devicesRequested(_ n: Notification) {
     if ready { channel?.invokeMethod("devicesRequest", arguments: nil) }
+  }
+
+  @objc private func stateRequested(_ n: Notification) {
+    if ready { channel?.invokeMethod("stateRequest", arguments: nil) }
+  }
+
+  /// Quitting: apps showing OmniDrop's state can empty it right away.
+  func terminating() {
+    guard postAllowed else { return }
+    DistributedNotificationCenter.default().postNotificationName(
+      NSNotification.Name("se.omnidrop.terminating"), object: "se.omnidrop.omnidrop",
+      userInfo: nil, deliverImmediately: true)
   }
 
   private func deliver(_ event: [String: Any]) {

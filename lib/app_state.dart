@@ -37,7 +37,23 @@ class AppState {
   late File _settingsFile;
 
   /// Set by the UI to show an accept dialog.
-  Future<bool> Function(IncomingOffer)? askUser;
+  /// Shows the offer; [decided] completes when it was answered elsewhere
+  /// (another app, e.g. a Touch Bar) so the dialog can close.
+  Future<bool> Function(IncomingOffer o, Future<bool> decided)? askUser;
+
+  /// Offers waiting for the user, by transfer id: answered here or from an
+  /// allowed app (omnidrop://accept / decline).
+  final pendingOffers = <String, (IncomingOffer, Completer<bool>)>{};
+  final _offerChanges = StreamController<void>.broadcast();
+  Stream<void> get offerChanges => _offerChanges.stream;
+
+  /// Answers a waiting offer (false: there is none with that id).
+  bool answerOffer(String id, bool accept) {
+    final p = pendingOffers[id];
+    if (p == null || p.$2.isCompleted) return false;
+    p.$2.complete(accept);
+    return true;
+  }
 
   /// Shared mouse/keyboard (macOS and Windows only).
   KvmService? kvm;
@@ -132,7 +148,27 @@ class AppState {
       onOffer: (o) async {
         // Only a paired device that proved who it is gets in by itself.
         if (autoAccept && o.verified) return true;
-        return await askUser?.call(o) ?? false;
+        final id = o.transfer.id;
+        final c = Completer<bool>();
+        pendingOffers[id] = (o, c);
+        _offerChanges.add(null);
+        final ask = askUser;
+        if (ask == null) {
+          c.complete(false);
+        } else {
+          unawaited(
+            ask(o, c.future).then(
+              (r) => c.isCompleted ? null : c.complete(r),
+              onError: (Object _) => c.isCompleted ? null : c.complete(false),
+            ),
+          );
+        }
+        try {
+          return await c.future;
+        } finally {
+          pendingOffers.remove(id);
+          _offerChanges.add(null);
+        }
       },
     );
     node.pairKey = (id) => _kvm?.pairs[id]?.key;

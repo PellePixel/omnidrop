@@ -9,6 +9,7 @@ import 'app_state.dart';
 import 'core/discovery.dart';
 import 'core/kvm.dart';
 import 'core/transfer.dart';
+import 'core/updater.dart';
 import 'health.dart';
 
 /// Other apps on this Mac using OmniDrop (macOS only):
@@ -18,7 +19,11 @@ import 'health.dart';
 ///   per bundle id (integration.json), and can be taken back in Settings.
 /// * Services menu "Skicka med OmniDrop" (the user picks the device).
 /// * Distributed notifications, metadata only and only while some app is
-///   allowed: se.omnidrop.devices, .transfer, .received and .result.
+///   allowed: se.omnidrop.devices, .transfer, .received, .result, .remote,
+///   .offer, .state (a whole snapshot; ask with se.omnidrop.state.request),
+///   .launched and .terminating.
+/// * Answering an offer waiting for the user: omnidrop://accept?id= and
+///   omnidrop://decline?id=.
 ///
 /// The spec for other apps is in README ("För andra Mac-appar").
 class Integration {
@@ -78,18 +83,33 @@ class Integration {
           unawaited(_event(a));
         case 'devicesRequest':
           _postDevices(force: true);
+        case 'stateRequest':
+          _postState(force: true);
       }
       return null;
     });
     _subs
       ..add(app.node.changes.listen((_) => _postTransfers()))
-      ..add(app.discovery.changes.listen((_) => _postDevices()));
+      ..add(app.discovery.changes.listen((_) => _postDevices()))
+      ..add(app.offerChanges.listen((_) => _postOffers()))
+      ..add(app.node.changes.listen((_) => _stateSoon()))
+      ..add(app.discovery.changes.listen((_) => _stateSoon()))
+      ..add(app.offerChanges.listen((_) => _stateSoon()))
+      ..add(_changes.stream.listen((_) => _syncAllowed()));
+    _syncAllowed();
+    // Apps showing our state can fill it right away.
+    _post('se.omnidrop.launched', {
+      'pv': protocolVersion,
+      'version': appVersion,
+    });
+    _postState(force: true);
     final k = app.kvm;
     if (k != null) {
       _subs.add(
         k.changes.listen((_) {
           _postDevices();
           _postRemote();
+          _stateSoon();
         }),
       );
     }
@@ -106,6 +126,7 @@ class Integration {
 
   void dispose() {
     _remoteBeat?.cancel();
+    _stateTimer?.cancel();
     for (final s in _subs) {
       unawaited(s.cancel());
     }
@@ -242,6 +263,12 @@ class Integration {
             text: text,
           );
           result(ok: !m.failed, error: m.failed ? 'notdelivered' : null);
+        case 'accept' || 'decline':
+          final id = one('id');
+          if (id == null || !app.answerOffer(id, action == 'accept')) {
+            return result(ok: false, error: 'nooffer');
+          }
+          result(transfer: id);
         case 'cancel':
           final t = _transfer(one('id'));
           if (t == null) return result(ok: false, error: 'notransfer');
@@ -367,11 +394,46 @@ class Integration {
 
   void _postDevices({bool force = false}) {
     if (!_anyAllowed) return;
+    final list = _deviceList();
+    final key = jsonEncode(list);
+    if (!force && key == _lastDevices) return;
+    _lastDevices = key;
+    _post('se.omnidrop.devices', {'devices': list});
+  }
+
+  /// Version of these notices and links (Nav Bar+ and others can tell
+  /// "update OmniDrop" from it). 2: state, offer, launched, terminating,
+  /// accept/decline.
+  static const protocolVersion = 2;
+
+  /// Native side: post "terminating" at quit only if some app is allowed.
+  void _syncAllowed() {
+    unawaited(
+      _ch
+          .invokeMethod<void>('allowed', {'on': _anyAllowed})
+          .catchError((Object _) {}),
+    );
+  }
+
+  Map<String, Object?> _transferJson(Transfer t) => {
+    'id': t.id,
+    'title': t.title,
+    'direction': t.direction == Direction.send ? 'send' : 'receive',
+    'device': t.peerName,
+    'bytesDone': t.bytesDone,
+    'totalBytes': t.totalBytes,
+    'progress': t.progress,
+    'status': t.status.name,
+    'error': t.error,
+    'retrying': t.retrying,
+  };
+
+  List<Map<String, Object?>> _deviceList() {
     final k = app.kvm;
     final connected = {
       for (final p in k?.connectedPeers ?? const <PeerState>[]) p.id,
     };
-    final list = [
+    return [
       for (final p
           in app.discovery.peers.values.toList()
             ..sort((a, b) => a.name.compareTo(b.name)))
@@ -383,10 +445,81 @@ class Integration {
           'connected': connected.contains(p.id),
         },
     ];
-    final key = jsonEncode(list);
-    if (!force && key == _lastDevices) return;
-    _lastDevices = key;
-    _post('se.omnidrop.devices', {'devices': list});
+  }
+
+  Timer? _stateTimer;
+  String? _lastState;
+
+  /// Everything an app mirroring OmniDrop needs, at most every 150 ms.
+  void _stateSoon() {
+    if (!_anyAllowed || _stateTimer != null) return;
+    _stateTimer = Timer(const Duration(milliseconds: 150), () {
+      _stateTimer = null;
+      _postState();
+    });
+  }
+
+  void _postState({bool force = false}) {
+    if (!_anyAllowed) return;
+    final ts = app.node.transfers;
+    final running = [
+      for (final t in ts)
+        if (t.status == TransferStatus.running ||
+            t.status == TransferStatus.waiting)
+          t,
+    ];
+    final recent = [
+      for (final t in ts.take(10))
+        if (!running.contains(t)) t,
+    ];
+    final k = app.kvm;
+    final state = <String, Object?>{
+      'pv': protocolVersion,
+      'version': appVersion,
+      'name': app.name,
+      'devices': _deviceList(),
+      'transfers': [
+        for (final t in [...running, ...recent]) _transferJson(t),
+      ],
+      'offers': [for (final p in app.pendingOffers.values) _offerJson(p.$1)],
+      'autoAccept': app.autoAccept,
+      'remote': k != null && k.role == KvmRole.controlled
+          ? _nameOf(k.controller)
+          : null,
+      'controlling': k != null && k.role == KvmRole.controlling
+          ? _nameOf(k.target)
+          : null,
+    };
+    final key = jsonEncode(state);
+    if (!force && key == _lastState) return;
+    _lastState = key;
+    _post('se.omnidrop.state', state);
+  }
+
+  Map<String, Object?> _offerJson(IncomingOffer o) {
+    final t = o.transfer;
+    return {
+      'id': t.id,
+      'device': t.peerName,
+      'verified': o.verified,
+      'files': [for (final f in t.files.take(20)) f.relPath],
+      'count': t.files.length,
+      'totalBytes': t.totalBytes,
+      'accept': 'omnidrop://accept?id=${t.id}',
+      'decline': 'omnidrop://decline?id=${t.id}',
+    };
+  }
+
+  final _offersPosted = <String>{};
+
+  /// A new offer waiting for the user: told once (with links to answer).
+  void _postOffers() {
+    if (!_anyAllowed) return;
+    for (final p in app.pendingOffers.values) {
+      final id = p.$1.transfer.id;
+      if (_offersPosted.add(id)) _post('se.omnidrop.offer', _offerJson(p.$1));
+    }
+    _offersPosted.retainWhere(app.pendingOffers.containsKey);
   }
 
   /// Last posted (status, whole percent, time) per transfer.

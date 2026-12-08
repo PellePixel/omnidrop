@@ -201,7 +201,11 @@ class _HomePageState extends State<HomePage> {
   /// or vanished).
   Future<void> _dialogs = Future.value();
 
-  Future<bool?> _ask(Duration limit, WidgetBuilder builder) {
+  Future<bool?> _ask(
+    Duration limit,
+    WidgetBuilder builder, {
+    Future<Object?>? closeWhen,
+  }) {
     final done = Completer<bool?>();
     _dialogs = _dialogs.then((_) async {
       if (!mounted) return done.complete(null);
@@ -212,6 +216,13 @@ class _HomePageState extends State<HomePage> {
         final c = dialog;
         if (open && c != null && c.mounted) Navigator.of(c).pop();
       });
+      // Answered elsewhere (another app): this one goes away.
+      unawaited(
+        closeWhen?.then((_) {
+          final c = dialog;
+          if (open && c != null && c.mounted) Navigator.of(c).pop();
+        }),
+      );
       final r = await showDialog<bool>(
         context: context,
         barrierDismissible: false,
@@ -361,9 +372,10 @@ class _HomePageState extends State<HomePage> {
     super.dispose();
   }
 
-  Future<bool> _askAccept(IncomingOffer o) async {
+  Future<bool> _askAccept(IncomingOffer o, Future<bool> decided) async {
     final t = o.transfer;
     final res = await _ask(
+      closeWhen: decided,
       const Duration(minutes: 2),
       (c) => AlertDialog(
         scrollable: true,

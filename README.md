@@ -192,6 +192,8 @@ fråga eller när användaren ska välja enhet.
 | `omnidrop://clipboard?to=<enhet>` | Skickar filer kopierade i Finder, annars texten i urklipp som meddelande (bara ihopkopplade enheter). |
 | `omnidrop://cancel?id=<överföring>` | Avbryter en överföring. |
 | `omnidrop://reveal?id=<överföring>` | Visar en mottagen överföring i Finder. |
+| `omnidrop://accept?id=<överföring>` | Tar emot en överföring som väntar på svar (se `se.omnidrop.offer`). Dialogen i OmniDrop stängs. |
+| `omnidrop://decline?id=<överföring>` | Nekar den. |
 
 `<enhet>` är enhetens `id` från enhetslistan eller dess namn (exakt, utan
 hänsyn till stora och små bokstäver). Värden ska vara URL-kodade.
@@ -206,10 +208,22 @@ De skickas bara medan minst en app har lov, och innehåller aldrig filinnehåll:
 | `se.omnidrop.transfer` | `id`, `title`, `direction` ("send"/"receive"), `device` String; `bytesDone`, `totalBytes` Int; `progress` Double 0–1; `status` ("waiting", "running", "done", "failed", "declined", "cancelled"); `error` String? |
 | `se.omnidrop.received` | `id`, `device`, `path` String; `files` [String] (högst 20); `count`, `totalBytes` Int |
 | `se.omnidrop.remote` | `active` Bool, `device` String? (datorn som styr Macen). Skickas när styrningen börjar och slutar, och var 20:e sekund medan den pågår. |
+| `se.omnidrop.offer` | En överföring väntar på användarens svar: `id`, `device` String; `verified` Bool (avsändaren bevisat vem den är med parkopplingsnyckeln; `false` = namnet kan vara påhittat); `files` [String] (högst 20); `count`, `totalBytes` Int; `accept`, `decline` String (färdiga länkar). Skickas en gång per överföring. |
+| `se.omnidrop.state` | Hela läget på en gång: `pv` Int (protokollversion, nu 2); `version` String (appens); `name` String (den här enhetens namn); `devices` (som i `se.omnidrop.devices`); `transfers` [som `se.omnidrop.transfer`, plus `retrying` String?] – pågående och de senaste 10; `offers` [som `se.omnidrop.offer`]; `autoAccept` Bool; `remote` String? (datorn som styr Macen); `controlling` String? (datorn Macen styr). Skickas vid start, vid varje ändring (högst var 150:e ms, bara när något ändrats) och när en app postar `se.omnidrop.state.request`. |
+| `se.omnidrop.launched` | `pv` Int, `version` String. OmniDrop har startat (`se.omnidrop.state` följer direkt). |
+| `se.omnidrop.terminating` | Inget. OmniDrop avslutas: töm det som visas. |
 
 Felkoder i `error`: `denied`, `nofile`, `notfound`, `nodevice`, `empty`,
 `emptyclipboard`, `noto`, `notpaired`, `notdelivered`, `notransfer`,
-`unknown`, `failed`.
+`nooffer` (ingen överföring med det id:t väntar på svar), `unknown`, `failed`.
+
+**Protokollversion:** `pv` i `se.omnidrop.state` och `se.omnidrop.launched`.
+En OmniDrop utan `pv` (före version 2) skickar varken `state`, `offer`,
+`launched` eller `terminating`; visa då gärna "Uppdatera OmniDrop".
+
+Inställningar (namn, parkopplingar, ta emot automatiskt) ändras bara i
+OmniDrop själv, men syns i `se.omnidrop.state`. `send` med `to` fungerar bara
+till parkopplade enheter (annars `nodevice`).
 
 Enhetslistan skickas när den ändras, efter `hello`, och när en app postar
 notisen `se.omnidrop.devices.request` (utan `userInfo`). `se.omnidrop.transfer`

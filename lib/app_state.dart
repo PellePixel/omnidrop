@@ -14,6 +14,7 @@ import 'core/discovery.dart';
 import 'core/kvm.dart';
 import 'core/messages.dart';
 import 'core/secure_link.dart';
+import 'core/automation.dart';
 import 'core/transfer.dart';
 import 'core/wire.dart';
 import 'input_backend.dart';
@@ -30,6 +31,31 @@ class AppState {
   late String name;
   late String downloadDir;
   bool autoAccept = false;
+
+  /// Programs on this computer (Claude Code via omnidrop-mcp) may see and
+  /// use the paired computers' screens. Off by default.
+  bool automation = false;
+  Automation? _automation;
+
+  Future<void> setAutomation(bool on) async {
+    automation = on;
+    await save();
+    await _applyAutomation();
+  }
+
+  Future<void> _applyAutomation() async {
+    final k = kvm;
+    if (automation && k != null) {
+      _automation ??= Automation(
+        k,
+        File('${_kvmFile.parent.path}/automation.json'),
+      );
+      await _automation!.start();
+    } else {
+      await _automation?.stop();
+    }
+  }
+
   List<String> addresses = [];
 
   late Node node;
@@ -127,6 +153,7 @@ class AppState {
         List.generate(16, (_) => rnd.nextInt(16).toRadixString(16)).join();
     name = s['name'] as String? ?? _defaultName(id);
     autoAccept = s['autoAccept'] as bool? ?? false;
+    automation = s['automation'] as bool? ?? false;
     downloadDir = s['downloadDir'] as String? ?? await _defaultDownloadDir();
     try {
       await Directory(downloadDir).create(recursive: true);
@@ -284,6 +311,7 @@ class AppState {
     try {
       await k.start();
       kvm = k;
+      await _applyAutomation();
       // Diagnostics for troubleshooting: kvm-status.json next to settings.
       final status = File('${_kvmFile.parent.path}/kvm-status.json');
       Timer.periodic(const Duration(seconds: 2), (_) async {
@@ -329,6 +357,7 @@ class AppState {
         'id': id,
         'name': name,
         'autoAccept': autoAccept,
+        'automation': automation,
         'downloadDir': downloadDir,
       }),
     );

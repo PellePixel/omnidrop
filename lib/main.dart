@@ -838,6 +838,21 @@ class _HomePageState extends State<HomePage> {
                           _refresh();
                         },
                       ),
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Låt program styra andra datorer'),
+                        subtitle: const Text(
+                          'Program på den här datorn (t.ex. Claude Code via '
+                          'omnidrop-mcp) får se och använda skärmen på dina '
+                          'parkopplade datorer. Bara härifrån, med en nyckel '
+                          'som bara ditt konto kan läsa.',
+                        ),
+                        value: app.automation,
+                        onChanged: (v) async {
+                          await app.setAutomation(v);
+                          _refresh();
+                        },
+                      ),
                       if (Autostart.supported) const _AutostartRow(),
                       const _UpdateRow(),
                       for (final e

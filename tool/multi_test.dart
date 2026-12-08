@@ -147,6 +147,8 @@ class FakeBackend implements InputBackend {
   @override
   Future<void> wheel(double dx, double dy) async => calls.add('wheel $dx $dy');
   @override
+  Future<void> typeText(String text) async => null;
+  @override
   Future<void> key(int code, bool down) async =>
       calls.add('key 0x${code.toRadixString(16)} $down');
 }

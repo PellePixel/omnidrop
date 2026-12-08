@@ -231,6 +231,28 @@ kommer när status ändras och högst var 250:e ms under en överföring.
 
 I Finder finns också **Tjänster → Skicka med OmniDrop** för markerade filer.
 
+## Låt Claude styra en annan dator
+
+Claude Code på den här datorn kan se och använda skärmen på en parkopplad dator
+(till exempel Visual Studio eller vilken app som helst på PC:n): skärmbild, klick,
+dra, scrolla, text och kortkommandon. Allt går genom OmniDrops krypterade länk.
+
+1. Slå på **Inställningar → Låt program styra andra datorer** i OmniDrop. Det
+   lokala gränssnittet nås bara från den här datorn och kräver en nyckel i
+   `automation.json` som bara ditt konto kan läsa. Slå av för att stänga det.
+2. Bygg och registrera MCP-servern (en gång):
+
+```bash
+export PATH=~/development/flutter/bin:$PATH
+dart compile exe tool/omnidrop_mcp.dart -o ~/.local/bin/omnidrop-mcp
+claude mcp add omnidrop -- ~/.local/bin/omnidrop-mcp
+```
+
+Verktygen heter `omnidrop_devices`, `omnidrop_screenshot`, `omnidrop_click`,
+`omnidrop_move`, `omnidrop_drag`, `omnidrop_scroll`, `omnidrop_type` och
+`omnidrop_key`. Koordinater är pixlar i den senaste skärmbilden; tangenter
+skrivs som på den styrda datorn (`ctrl+shift+b`, `win+r`, `f5`).
+
 ## Felsökning
 
 - **Musen kommer inte över:** öppna musikonen. En röd ruta förklarar vad som saknas

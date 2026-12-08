@@ -711,6 +711,39 @@ void InputController::HandleCall(
   } else if (name == "key") {
     InjectKey(GetInt(a, "code", -1), GetBool(a, "d", false));
     result->Success();
+  } else if (name == "typeText") {
+    // As text, whatever the keyboard layout: each UTF-16 unit as a Unicode
+    // key (Enter and Tab as real keys, which apps expect).
+    const std::string utf8 = GetString(a, "text", "");
+    std::wstring text;
+    const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
+                                      static_cast<int>(utf8.size()), nullptr, 0);
+    if (n > 0) {
+      text.resize(static_cast<size_t>(n));
+      MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
+                          static_cast<int>(utf8.size()), text.data(), n);
+    }
+    std::vector<INPUT> in;
+    in.reserve(text.size() * 2);
+    for (wchar_t ch : text) {
+      INPUT d{};
+      d.type = INPUT_KEYBOARD;
+      if (ch == L'\n' || ch == L'\r' || ch == L'\t') {
+        if (ch == L'\r') continue;
+        d.ki.wVk = ch == L'\t' ? VK_TAB : VK_RETURN;
+      } else {
+        d.ki.wScan = ch;
+        d.ki.dwFlags = KEYEVENTF_UNICODE;
+      }
+      INPUT u = d;
+      u.ki.dwFlags |= KEYEVENTF_KEYUP;
+      in.push_back(d);
+      in.push_back(u);
+    }
+    if (!in.empty()) {
+      SendInput(static_cast<UINT>(in.size()), in.data(), sizeof(INPUT));
+    }
+    result->Success();
   } else {
     result->NotImplemented();
   }

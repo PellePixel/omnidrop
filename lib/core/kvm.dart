@@ -174,6 +174,9 @@ abstract class InputBackend {
   Future<void> button(int b, bool down);
   Future<void> wheel(double dx, double dy);
   Future<void> key(int code, bool down);
+
+  /// Types [text] as text (Unicode, any keyboard layout).
+  Future<void> typeText(String text) async {}
 }
 
 /// Bounding box [x, y, w, h] of a list of screens.
@@ -285,6 +288,9 @@ class PeerState {
 
   /// Its disks, shared with Windows'/macOS' own file sharing (null: none).
   DriveOffer? drives;
+
+  /// It watches our screen wanting full detail (a program reading text).
+  bool viewHd = false;
 
   /// Whether that computer can take over the mouse (e.g. a Mac without the
   /// Accessibility permission cannot). We never hand the mouse to a
@@ -708,6 +714,7 @@ class KvmService {
     String peerId,
     bool on, {
     Map<String, dynamic>? extend,
+    bool hd = false,
   }) async {
     final p = peer(peerId);
     p
@@ -716,7 +723,12 @@ class KvmService {
       ..viewEnded = false
       ..viewError = null;
     if (!on) p.frame = null;
-    await p.link?.send({'t': 'view', 'on': on, 'ext': ?p.extendAsk});
+    await p.link?.send({
+      't': 'view',
+      'on': on,
+      'ext': ?p.extendAsk,
+      if (hd) 'hd': true,
+    });
     _notify();
   }
 
@@ -739,6 +751,18 @@ class KvmService {
   Future<void> viewKey(String peerId, int hid, bool down) =>
       peer(peerId).link?.send({'t': 'vkey', 'hid': hid, 'd': down}) ??
       Future.value();
+
+  /// A key as that computer knows it (no ⌘→Ctrl swap: e.g. the Windows
+  /// key itself), for programs driving it (automation).
+  Future<void> viewKeyRaw(String peerId, int hid, bool down) =>
+      peer(peerId).link
+          ?.send({'t': 'vkey', 'hid': hid, 'd': down, 'raw': true}) ??
+      Future.value();
+
+  /// Types [text] there as text (any characters, whatever its keyboard
+  /// layout).
+  Future<void> viewType(String peerId, String text) =>
+      peer(peerId).link?.send({'t': 'vtype', 'text': text}) ?? Future.value();
 
   // ------------------------------------------- windows on the other computer
   //
@@ -902,6 +926,9 @@ class KvmService {
   }
 
   List<String>? _codecs;
+
+  /// The whole screen is captured at full detail (for a program reading it).
+  bool _deskHd = false;
 
   /// Clipboard sent just before that computer hands us the mouse.
   final _pendingClip = <String, (String, DateTime)>{};
@@ -1247,7 +1274,8 @@ class KvmService {
     }
     for (final key in want.difference(_captures)) {
       if (key == 'desk') {
-        final err = await backend.startCapture();
+        _deskHd = watchers.any((id) => peer(id).viewHd);
+        final err = await backend.startCapture(maxWidth: _deskHd ? 3840 : 1600);
         if (err != null) {
           await _fail([
             for (final id in watchers)
@@ -1393,10 +1421,15 @@ class KvmService {
         if (m['on'] != true) await _releaseFrom(from);
         p
           ..watchingUs = m['on'] == true
+          ..viewHd = m['on'] == true && m['hd'] == true
           ..extendsUs = m['on'] == true
               ? (m['ext'] as Map?)?.cast<String, dynamic>()
               : null
           ..flow.reset();
+        // Full detail wanted now, the screen is captured smaller: again.
+        if (p.viewHd && !_deskHd && _captures.remove('desk')) {
+          await backend.stopCapture();
+        }
         // Already capturing what it wants to see: a whole picture now, the
         // screen may be still and send nothing for a long time.
         final key = p.extendsUs != null ? from : 'desk';
@@ -1467,10 +1500,17 @@ class KvmService {
             (m['dy'] as num).toDouble(),
           );
         }
+      case 'vtype':
+        if (p.watchingUs) {
+          final t = m['text'] as String? ?? '';
+          if (t.isNotEmpty && t.length <= 10000) await backend.typeText(t);
+        }
       case 'vkey':
         if (p.watchingUs) {
           final os = pairs[from]?.os ?? '';
-          final hid = remapModifiers(m['hid'] as int, fromOs: os, toOs: myOs);
+          final hid = m['raw'] == true
+              ? m['hid'] as int
+              : remapModifiers(m['hid'] as int, fromOs: os, toOs: myOs);
           final code = fromHid(myOs, hid);
           if (code != null) await _pressKey(p, code, m['d'] as bool);
         }
@@ -2993,6 +3033,7 @@ class KvmService {
     'vwheel',
     'vkey', //
     'vkey?',
+    'vtype',
   };
 
   Future<void> _onRemote(String from, Map<String, dynamic> m) async {

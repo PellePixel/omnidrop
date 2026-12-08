@@ -417,6 +417,15 @@ class ChannelInputBackend implements InputBackend {
       _ch.invokeMethod('wheel', {'dx': dx, 'dy': dy});
 
   @override
+  Future<void> typeText(String text) async {
+    try {
+      await _ch.invokeMethod('typeText', {'text': text});
+    } on Object catch (e, st) {
+      Health.instance.error('typeText: $e', st);
+    }
+  }
+
+  @override
   Future<void> key(int code, bool down) =>
       _ch.invokeMethod('key', {'code': code, 'd': down});
 }
@@ -525,4 +534,6 @@ class NullInputBackend implements InputBackend {
   Future<void> wheel(double dx, double dy) async {}
   @override
   Future<void> key(int code, bool down) async {}
+  @override
+  Future<void> typeText(String text) async {}
 }

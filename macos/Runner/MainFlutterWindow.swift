@@ -338,6 +338,23 @@ final class InputController {
       case "key":
         self.injectKey(a["code"] as? Int ?? -1, down: a["d"] as? Bool ?? false)
         result(nil)
+      case "typeText":
+        // As text, whatever the keyboard layout (in short pieces: an event
+        // carries at most about 20 characters).
+        let text = Array((a["text"] as? String ?? "").utf16)
+        var i = 0
+        while i < text.count {
+          let part = Array(text[i..<min(i + 16, text.count)])
+          for down in [true, false] {
+            if let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down) {
+              e.keyboardSetUnicodeString(stringLength: part.count, unicodeString: part)
+              e.setIntegerValueField(.eventSourceUserData, value: InputController.magic)
+              e.post(tap: .cghidEventTap)
+            }
+          }
+          i += 16
+        }
+        result(nil)
       default:
         result(FlutterMethodNotImplemented)
       }

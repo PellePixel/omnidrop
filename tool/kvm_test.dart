@@ -8,6 +8,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:omnidrop/core/keymap.dart';
+import 'package:omnidrop/core/automation.dart';
 import 'package:omnidrop/core/kvm.dart';
 import 'package:omnidrop/core/secure_link.dart';
 import 'package:omnidrop/core/wire.dart';
@@ -186,6 +187,8 @@ class FakeBackend implements InputBackend {
   Future<void> button(int b, bool down) async => calls.add('button $b $down');
   @override
   Future<void> wheel(double dx, double dy) async => calls.add('wheel $dx $dy');
+  @override
+  Future<void> typeText(String text) async => calls.add('typeText $text');
   @override
   Future<void> key(int code, bool down) async =>
       calls.add('key 0x${code.toRadixString(16)} $down');
@@ -496,6 +499,79 @@ Future<void> main() async {
   await until(() => ma.calls.contains('button 0 false'), 'musknapp');
   await until(() => ma.calls.contains('key 0x37 true'), 'Ctrl blir ⌘ även här');
   await b.viewKey('aaa', 0xE0, false);
+
+  // 9b2. A program on the PC (Claude via omnidrop-mcp) uses the Mac's
+  // screen through the local automation API.
+  final autoFile = File(
+    '${Directory.systemTemp.createTempSync('od-auto').path}/automation.json',
+  );
+  final auto = Automation(b, autoFile);
+  await auto.start();
+  final cfg = jsonDecode(autoFile.readAsStringSync()) as Map<String, dynamic>;
+  Future<Object?> api(String path, [Map<String, dynamic>? body]) async {
+    final c = HttpClient();
+    final rq = body == null
+        ? await c.get('127.0.0.1', cfg['port'] as int, path)
+        : await c.post('127.0.0.1', cfg['port'] as int, path);
+    rq.headers.set('authorization', 'Bearer ${cfg['token']}');
+    if (body != null) {
+      rq.headers.contentType = ContentType.json;
+      rq.write(jsonEncode(body));
+    }
+    final rs = await rq.close();
+    final out = jsonDecode(await utf8.decodeStream(rs));
+    c.close();
+    return rs.statusCode == 200
+        ? out
+        : {'status': rs.statusCode, ...?out as Map?};
+  }
+
+  final devs = await api('/devices') as List;
+  check(
+    devs.any((d) => (d as Map)['name'] == 'Mac'),
+    'programmet ser den parkopplade Macen',
+  );
+  final shotF = api('/screenshot', {'device': 'mac'});
+  await Future<void>.delayed(const Duration(milliseconds: 300));
+  // A tiny JPEG header: 200×100 pixels.
+  ma.fire({
+    't': 'frame',
+    'data': Uint8List.fromList([
+      0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x64, 0x00, 0xC8, //
+      3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1, 0xFF, 0xD9,
+    ]),
+    'rect': [0.0, 0.0, 1440.0, 900.0],
+  });
+  final shot = await shotF as Map;
+  check(
+    shot['width'] == 200 && shot['height'] == 100,
+    'skärmbilden kommer fram med sin storlek',
+  );
+  ma.calls.clear();
+  await api('/click', {'x': 100, 'y': 50});
+  await until(
+    () => ma.calls.contains('pointTo 720,450'),
+    'klick i skärmbilden hamnar på motsvarande punkt',
+  );
+  await api('/type', {'text': 'hej å'});
+  await until(
+    () => ma.calls.contains('typeText hej å'),
+    'text skrivs som text',
+  );
+  await api('/key', {'keys': 'ctrl+s'});
+  await until(
+    () => ma.calls.contains('key 0x3b true'),
+    'Ctrl skickas som Ctrl (ingen ⌘-växling för program)',
+  );
+  final denied = await (() async {
+    final c = HttpClient();
+    final rq = await c.get('127.0.0.1', cfg['port'] as int, '/devices');
+    final rs = await rq.close();
+    c.close();
+    return rs.statusCode;
+  })();
+  check(denied == 401, 'utan nyckeln: nekas');
+  await auto.stop();
   await b.watch('aaa', false);
   await until(
     () => ma.calls.contains('stopCapture'),

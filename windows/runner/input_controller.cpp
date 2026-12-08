@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cwchar>
 #include <limits>
+#include <thread>
 
 namespace {
 
@@ -712,8 +713,10 @@ void InputController::HandleCall(
     InjectKey(GetInt(a, "code", -1), GetBool(a, "d", false));
     result->Success();
   } else if (name == "typeText") {
-    // As text, whatever the keyboard layout: each UTF-16 unit as a Unicode
-    // key (Enter and Tab as real keys, which apps expect).
+    // As text, whatever the keyboard layout: one character at a time, like
+    // real typing (a burst of Unicode keys comes out garbled in some apps,
+    // e.g. Windows 11 Notepad). Enter and Tab as real keys. On a thread of
+    // its own: a long text doesn't hold up everything else.
     const std::string utf8 = GetString(a, "text", "");
     std::wstring text;
     const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
@@ -723,15 +726,47 @@ void InputController::HandleCall(
       MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
                           static_cast<int>(utf8.size()), text.data(), n);
     }
-    std::vector<INPUT> in;
-    in.reserve(text.size() * 2);
-    for (wchar_t ch : text) {
-      INPUT d{};
-      d.type = INPUT_KEYBOARD;
-      if (ch == L'\n' || ch == L'\r' || ch == L'\t') {
+    std::thread([text]() {
+      for (size_t i = 0; i < text.size(); i++) {
+        const wchar_t ch = text[i];
         if (ch == L'\r') continue;
-        d.ki.wVk = ch == L'\t' ? VK_TAB : VK_RETURN;
-      } else {
+        INPUT in[4]{};
+        UINT count = 0;
+        if (ch == L'\n' || ch == L'\t') {
+          in[0].type = INPUT_KEYBOARD;
+          in[0].ki.wVk = ch == L'\t' ? VK_TAB : VK_RETURN;
+          in[1] = in[0];
+          in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+          count = 2;
+        } else {
+          // A surrogate pair (emoji) goes as one key: both halves down,
+          // then both up.
+          const bool pair = ch >= 0xD800 && ch <= 0xDBFF && i + 1 < text.size();
+          const wchar_t lo = pair ? text[i + 1] : 0;
+          in[0].type = INPUT_KEYBOARD;
+          in[0].ki.wScan = ch;
+          in[0].ki.dwFlags = KEYEVENTF_UNICODE;
+          if (pair) {
+            in[1] = in[0];
+            in[1].ki.wScan = lo;
+            in[2] = in[0];
+            in[2].ki.dwFlags |= KEYEVENTF_KEYUP;
+            in[3] = in[1];
+            in[3].ki.dwFlags |= KEYEVENTF_KEYUP;
+            count = 4;
+            i++;
+          } else {
+            in[1] = in[0];
+            in[1].ki.dwFlags |= KEYEVENTF_KEYUP;
+            count = 2;
+          }
+        }
+        SendInput(count, in, sizeof(INPUT));
+        Sleep(8);
+      }
+    }).detach();
+    result->Success();
+  } else {
         d.ki.wScan = ch;
         d.ki.dwFlags = KEYEVENTF_UNICODE;
       }

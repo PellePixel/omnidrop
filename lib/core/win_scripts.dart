@@ -94,6 +94,33 @@ Get-SmbShare -Name 'OmniDrop *' -ErrorAction SilentlyContinue | Remove-SmbShare 
 Get-NetFirewallRule -DisplayName 'OmniDrop diskdelning' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 ''';
 
+  /// Installs OmniDrop's elevated input helper ([helper], next to [client]
+  /// = omnidrop.exe) for [user]: copied to an admin-only folder, allowed to
+  /// serve [client] only, started at every sign-in with administrator
+  /// rights, and now. Needs admin.
+  static String inputHelperInstall(String helper, String client, String user) =>
+      '''
+\$dir = Join-Path \$env:ProgramData 'OmniDrop'
+New-Item -ItemType Directory -Force -Path \$dir | Out-Null
+icacls \$dir /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+Get-Process omnidrop_input -ErrorAction SilentlyContinue | Stop-Process -Force
+Copy-Item -LiteralPath '${_q(helper)}' -Destination (Join-Path \$dir 'omnidrop_input.exe') -Force
+[IO.File]::WriteAllText((Join-Path \$dir 'client.txt'), '${_q(client)}')
+\$a = New-ScheduledTaskAction -Execute (Join-Path \$dir 'omnidrop_input.exe')
+\$t = New-ScheduledTaskTrigger -AtLogOn -User '${_q(user)}'
+\$p = New-ScheduledTaskPrincipal -UserId '${_q(user)}' -LogonType Interactive -RunLevel Highest
+\$s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName 'OmniDrop indata' -Action \$a -Trigger \$t -Principal \$p -Settings \$s -Force | Out-Null
+Start-ScheduledTask -TaskName 'OmniDrop indata'
+''';
+
+  /// Removes the input helper. Needs admin.
+  static const inputHelperUninstall = r'''
+Unregister-ScheduledTask -TaskName 'OmniDrop indata' -Confirm:$false -ErrorAction SilentlyContinue
+Get-Process omnidrop_input -ErrorAction SilentlyContinue | Stop-Process -Force
+Remove-Item -LiteralPath (Join-Path $env:ProgramData 'OmniDrop') -Recurse -Force -ErrorAction SilentlyContinue
+''';
+
   /// Inside single quotes in PowerShell, a quote is written twice.
   static String _q(String s) => s.replaceAll("'", "''");
 }

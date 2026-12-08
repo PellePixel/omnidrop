@@ -46,3 +46,10 @@ target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 
 # Run the Flutter tool portions of the build. This must not be removed.
 add_dependencies(${BINARY_NAME} flutter_assemble)
+
+# OmniDrop's elevated input helper (input_helper.cpp): a small program of
+# its own, without Flutter, copied by its installer to an admin-only folder.
+add_executable(omnidrop_input WIN32 "input_helper.cpp")
+apply_standard_settings(omnidrop_input)
+target_compile_definitions(omnidrop_input PRIVATE "NOMINMAX" "UNICODE" "_UNICODE")
+target_link_libraries(omnidrop_input PRIVATE "advapi32.lib" "user32.lib")

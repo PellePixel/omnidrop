@@ -18,5 +18,14 @@ void main(List<String> args) {
       .writeAsStringSync(WinScripts.shareDisks("Test O'Brien"));
   File('${dir.path}/unshare-disks.ps1')
       .writeAsStringSync(WinScripts.unshareDisks);
+  File('${dir.path}/input-helper-install.ps1').writeAsStringSync(
+    WinScripts.inputHelperInstall(
+      r"C:\Users\Test O'Brien\OmniDrop\omnidrop_input.exe",
+      exe,
+      r"PC\Test O'Brien",
+    ),
+  );
+  File('${dir.path}/input-helper-uninstall.ps1')
+      .writeAsStringSync(WinScripts.inputHelperUninstall);
   stdout.writeln('skrev skripten till ${dir.path}');
 }

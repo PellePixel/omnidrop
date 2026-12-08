@@ -20,6 +20,7 @@ import 'update_service.dart';
 import 'kvm_page.dart';
 import 'offline_page.dart';
 import 'input_backend.dart';
+import 'input_helper.dart';
 import 'screen_view_page.dart';
 
 final app = AppState();
@@ -853,6 +854,7 @@ class _HomePageState extends State<HomePage> {
                           _refresh();
                         },
                       ),
+                      if (InputHelper.supported) const _InputHelperRow(),
                       if (Autostart.supported) const _AutostartRow(),
                       const _UpdateRow(),
                       for (final e
@@ -1299,4 +1301,58 @@ class _AutostartRowState extends State<_AutostartRow> {
             },
     );
   }
+}
+
+/// Windows: let the other computer also use windows running as
+/// administrator (an elevated helper, set up once with the user's consent).
+class _InputHelperRow extends StatefulWidget {
+  const _InputHelperRow();
+
+  @override
+  State<_InputHelperRow> createState() => _InputHelperRowState();
+}
+
+class _InputHelperRowState extends State<_InputHelperRow> {
+  bool _on = false;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(
+      InputHelper.running().then((v) {
+        if (mounted) setState(() => _on = v);
+      }),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => SwitchListTile(
+    contentPadding: EdgeInsets.zero,
+    title: const Text('Styr även administratörsfönster'),
+    subtitle: const Text(
+      'Låter de andra datorerna (och program som styr den här) använda '
+      'fönster som körs som administratör, t.ex. installationsprogram. '
+      'En liten hjälpare med administratörsrätt skickar då musen och '
+      'tangenterna. Windows frågar en gång.',
+    ),
+    value: _on,
+    onChanged: _busy
+        ? null
+        : (v) async {
+            setState(() => _busy = true);
+            if (v) {
+              await InputHelper.install();
+            } else {
+              await InputHelper.uninstall();
+            }
+            final now = await InputHelper.running();
+            if (mounted) {
+              setState(() {
+                _busy = false;
+                _on = now;
+              });
+            }
+          },
+  );
 }

@@ -2,6 +2,7 @@
 
 #include "vdd_installer.h"
 #include "video_codec.h"
+#include "input_helper_proto.h"
 
 #include <flutter/standard_method_codec.h>
 #include <dwmapi.h>
@@ -14,6 +15,7 @@
 #include <cstring>
 #include <cwchar>
 #include <limits>
+#include <mutex>
 #include <thread>
 
 namespace {
@@ -124,6 +126,54 @@ std::vector<MonitorEntry> AllMonitors() {
   std::vector<MonitorEntry> out;
   EnumDisplayMonitors(nullptr, nullptr, CollectAll, reinterpret_cast<LPARAM>(&out));
   return out;
+}
+
+}  // namespace
+
+namespace {
+
+// Input goes through OmniDrop's elevated helper when it runs (set up once
+// from Settings): then it also reaches windows running as administrator,
+// which Windows keeps a normal program's input away from. Else directly.
+std::mutex g_helper_mu;
+HANDLE g_helper = INVALID_HANDLE_VALUE;
+ULONGLONG g_helper_retry = 0;
+
+UINT Inject(INPUT* in, UINT n) {
+  {
+    std::lock_guard<std::mutex> lock(g_helper_mu);
+    const ULONGLONG now = GetTickCount64();
+    if (g_helper == INVALID_HANDLE_VALUE && now >= g_helper_retry) {
+      g_helper = CreateFileW(omnidrop_input::PipeName().c_str(),
+                             GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                             OPEN_EXISTING, 0, nullptr);
+      if (g_helper == INVALID_HANDLE_VALUE) g_helper_retry = now + 5000;
+    }
+    if (g_helper != INVALID_HANDLE_VALUE) {
+      const omnidrop_input::Header h{omnidrop_input::kMagic,
+                                     omnidrop_input::kInput, n};
+      DWORD w = 0, r = 0;
+      UINT sent = 0;
+      if (WriteFile(g_helper, &h, sizeof(h), &w, nullptr) &&
+          WriteFile(g_helper, in, static_cast<DWORD>(n * sizeof(INPUT)), &w,
+                    nullptr) &&
+          ReadFile(g_helper, &sent, sizeof(sent), &r, nullptr) &&
+          r == sizeof(sent)) {
+        return sent;
+      }
+      CloseHandle(g_helper);
+      g_helper = INVALID_HANDLE_VALUE;
+      g_helper_retry = now + 5000;
+    }
+  }
+  return SendInput(n, in, sizeof(INPUT));
+}
+
+bool HelperRunning() {
+  std::lock_guard<std::mutex> lock(g_helper_mu);
+  if (g_helper != INVALID_HANDLE_VALUE) return true;
+  return WaitNamedPipeW(omnidrop_input::PipeName().c_str(), 0) ||
+         GetLastError() == ERROR_SEM_TIMEOUT;
 }
 
 }  // namespace
@@ -713,6 +763,8 @@ void InputController::HandleCall(
   } else if (name == "key") {
     InjectKey(GetInt(a, "code", -1), GetBool(a, "d", false));
     result->Success();
+  } else if (name == "inputHelperRunning") {
+    result->Success(EncodableValue(HelperRunning()));
   } else if (name == "typeText") {
     // As text, whatever the keyboard layout and app. On a thread of its
     // own: it waits for the app before restoring the clipboard.
@@ -734,7 +786,7 @@ void InputController::HandleCall(
         in.type = INPUT_KEYBOARD;
         in.ki.wVk = vk;
         in.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
-        SendInput(1, &in, sizeof(INPUT));
+        Inject(&in, 1);
       };
       std::wstring saved;
       bool had = false;
@@ -1707,7 +1759,7 @@ void InputController::InjectMove(double dx, double dy) {
   in.mi.dx = static_cast<LONG>(((p.x - u.left) * 65536LL + uw - 1) / uw);
   in.mi.dy = static_cast<LONG>(((p.y - u.top) * 65536LL + uh - 1) / uh);
   in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-  SendInput(1, &in, sizeof(INPUT));
+  Inject(&in, 1);
 }
 
 namespace {
@@ -1811,7 +1863,7 @@ void InputController::InjectPoint(double x, double y, bool anywhere) {
   in.mi.dx = static_cast<LONG>(((p.x - u.left) * 65536LL + uw - 1) / uw);
   in.mi.dy = static_cast<LONG>(((p.y - u.top) * 65536LL + uh - 1) / uh);
   in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-  SendInput(1, &in, sizeof(INPUT));
+  Inject(&in, 1);
 }
 
 void InputController::InjectButton(int b, bool down) {
@@ -1825,7 +1877,7 @@ void InputController::InjectButton(int b, bool down) {
       in.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP;
       in.mi.mouseData = b == 3 ? XBUTTON1 : XBUTTON2;
   }
-  SendInput(1, &in, sizeof(INPUT));
+  Inject(&in, 1);
 }
 
 void InputController::InjectWheel(double dx, double dy) {
@@ -1840,14 +1892,14 @@ void InputController::InjectWheel(double dx, double dy) {
     in.type = INPUT_MOUSE;
     in.mi.dwFlags = MOUSEEVENTF_WHEEL;
     in.mi.mouseData = static_cast<DWORD>(iy);
-    SendInput(1, &in, sizeof(INPUT));
+    Inject(&in, 1);
   }
   if (ix != 0) {
     INPUT in{};
     in.type = INPUT_MOUSE;
     in.mi.dwFlags = MOUSEEVENTF_HWHEEL;
     in.mi.mouseData = static_cast<DWORD>(-ix);
-    SendInput(1, &in, sizeof(INPUT));
+    Inject(&in, 1);
   }
 }
 
@@ -1859,5 +1911,5 @@ void InputController::InjectKey(int code, bool down) {
   in.ki.dwFlags = KEYEVENTF_SCANCODE;
   if ((code & 0xFF00) == 0xE000) in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
   if (!down) in.ki.dwFlags |= KEYEVENTF_KEYUP;
-  SendInput(1, &in, sizeof(INPUT));
+  Inject(&in, 1);
 }

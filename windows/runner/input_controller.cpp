@@ -767,19 +767,6 @@ void InputController::HandleCall(
     }).detach();
     result->Success();
   } else {
-        d.ki.wScan = ch;
-        d.ki.dwFlags = KEYEVENTF_UNICODE;
-      }
-      INPUT u = d;
-      u.ki.dwFlags |= KEYEVENTF_KEYUP;
-      in.push_back(d);
-      in.push_back(u);
-    }
-    if (!in.empty()) {
-      SendInput(static_cast<UINT>(in.size()), in.data(), sizeof(INPUT));
-    }
-    result->Success();
-  } else {
     result->NotImplemented();
   }
 }

@@ -86,10 +86,26 @@ class Drives {
           if (m != null) shares.add(m.group(1)!);
         }
       } else if (Platform.isMacOS) {
+        // Only what is shared over SMB (the name Windows sees), and only
+        // while File Sharing is actually on.
+        if (!await _listening(445)) return null;
         final r = await Process.run('/usr/sbin/sharing', ['-l']);
-        for (final l in '${r.stdout}'.split('\n')) {
-          final m = RegExp(r'^name:\s+(.+)$').firstMatch(l.trim());
-          if (m != null) shares.add(m.group(1)!.trim());
+        var inSmb = false;
+        String? smbName;
+        for (final raw in '${r.stdout}'.split('\n')) {
+          final l = raw.trim();
+          if (l.startsWith('smb:')) {
+            inSmb = true;
+            smbName = null;
+          } else if (inSmb && l.startsWith('}')) {
+            inSmb = false;
+          } else if (inSmb && l.startsWith('name:')) {
+            smbName = l.substring(5).trim();
+          } else if (inSmb && l.startsWith('shared:') && l.endsWith('1')) {
+            if (smbName != null && !shares.contains(smbName)) {
+              shares.add(smbName);
+            }
+          }
         }
       }
     } on Object {
@@ -106,6 +122,20 @@ class Drives {
           '',
       host: Platform.localHostname,
     );
+  }
+
+  static Future<bool> _listening(int port) async {
+    try {
+      final s = await Socket.connect(
+        InternetAddress.loopbackIPv4,
+        port,
+        timeout: const Duration(milliseconds: 500),
+      );
+      s.destroy();
+      return true;
+    } on Object {
+      return false;
+    }
   }
 
   /// Sets this computer up to share its disks (asked from the button only).

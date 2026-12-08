@@ -340,7 +340,7 @@ class _KvmPageState extends State<KvmPage> {
       ),
       KvmRole.idle when connected.isEmpty => ('Ansluter…', cs.onSurfaceVariant),
       KvmRole.idle => (
-        'Ansluten till ${connected.map(name).join(', ')}',
+        'Ansluten till ${connected.map((id) => kvm.viaCable(id) ? '${name(id)} (kabel)' : name(id)).join(', ')}',
         Colors.green,
       ),
     };

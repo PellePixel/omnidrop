@@ -23,6 +23,20 @@ class Peer {
   DateTime lastSeen;
 }
 
+/// How good a way to reach a device is: a cable straight between the two
+/// (Thunderbolt or Ethernet, no router: 169.254.x.x) first, then the home
+/// network, then Tailscale (works from anywhere, a little slower).
+int addressRank(InternetAddress a) {
+  final b = a.rawAddress;
+  if (b.length != 4) return 1;
+  if (b[0] == 169 && b[1] == 254) return 3; // cable
+  if (b[0] == 100 && b[1] >= 64 && b[1] < 128) return 1; // Tailscale
+  return 2;
+}
+
+/// Whether [a] is a cable straight to the other device.
+bool isCable(InternetAddress a) => addressRank(a) == 3;
+
 /// Serverless LAN discovery.
 ///
 /// Every device both broadcasts a probe and sweeps its /24 subnet with
@@ -161,10 +175,12 @@ class Discovery {
         port: port is int ? port : kTcpPort,
       );
     } else {
-      // Reachable over two ways (cable and Wi-Fi): keep the one in use
-      // unless it went quiet, instead of flipping with every packet.
+      // Reachable over two ways (cable and Wi-Fi): a better way (a cable)
+      // wins at once; otherwise keep the one in use unless it went quiet,
+      // instead of flipping with every packet.
       final same = p.address == dg.address;
-      if (same || now.difference(p.lastSeen).inSeconds >= 6) {
+      final better = addressRank(dg.address) > addressRank(p.address);
+      if (same || better || now.difference(p.lastSeen).inSeconds >= 6) {
         p
           ..address = dg.address
           ..port = port is int ? port : p.port

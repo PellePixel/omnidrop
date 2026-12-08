@@ -5,6 +5,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'keymap.dart';
+import 'discovery.dart';
 import 'drives.dart';
 import 'secure_link.dart';
 
@@ -1745,9 +1746,32 @@ class KvmService {
       }
     }
     for (final id in enabledIds) {
+      _moveToCable(id);
       unawaited(_dial(id));
       unawaited(_dialPictures(id));
     }
+  }
+
+  /// A cable straight to it appeared while connected another way (Wi-Fi,
+  /// Tailscale): connect again over the cable (the dialing side does).
+  void _moveToCable(String id) {
+    final link = peer(id).link;
+    final addr = addressOf(id);
+    if (link == null || addr == null || myId.compareTo(id) > 0) return;
+    if (addressRank(addr) <= addressRank(link.remoteAddress)) return;
+    final last = _cableMoveAt[id];
+    if (last != null && DateTime.now().difference(last).inSeconds < 60) return;
+    _cableMoveAt[id] = DateTime.now();
+    _log('${_name(id)}: kabel hittad – ansluter över den');
+    link.close();
+  }
+
+  final _cableMoveAt = <String, DateTime>{};
+
+  /// Connected to [id] by a cable straight between us.
+  bool viaCable(String id) {
+    final l = peer(id).link;
+    return l != null && isCable(l.remoteAddress);
   }
 
   Future<void> _dial(String id) async {

@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <cwchar>
 #include <limits>
 #include <thread>
@@ -713,10 +714,8 @@ void InputController::HandleCall(
     InjectKey(GetInt(a, "code", -1), GetBool(a, "d", false));
     result->Success();
   } else if (name == "typeText") {
-    // As text, whatever the keyboard layout: one character at a time, like
-    // real typing (a burst of Unicode keys comes out garbled in some apps,
-    // e.g. Windows 11 Notepad). Enter and Tab as real keys. On a thread of
-    // its own: a long text doesn't hold up everything else.
+    // As text, whatever the keyboard layout and app. On a thread of its
+    // own: it waits for the app before restoring the clipboard.
     const std::string utf8 = GetString(a, "text", "");
     std::wstring text;
     const int n = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
@@ -727,42 +726,63 @@ void InputController::HandleCall(
                           static_cast<int>(utf8.size()), text.data(), n);
     }
     std::thread([text]() {
-      for (size_t i = 0; i < text.size(); i++) {
-        const wchar_t ch = text[i];
-        if (ch == L'\r') continue;
-        INPUT in[4]{};
-        UINT count = 0;
-        if (ch == L'\n' || ch == L'\t') {
-          in[0].type = INPUT_KEYBOARD;
-          in[0].ki.wVk = ch == L'\t' ? VK_TAB : VK_RETURN;
-          in[1] = in[0];
-          in[1].ki.dwFlags = KEYEVENTF_KEYUP;
-          count = 2;
-        } else {
-          // A surrogate pair (emoji) goes as one key: both halves down,
-          // then both up.
-          const bool pair = ch >= 0xD800 && ch <= 0xDBFF && i + 1 < text.size();
-          const wchar_t lo = pair ? text[i + 1] : 0;
-          in[0].type = INPUT_KEYBOARD;
-          in[0].ki.wScan = ch;
-          in[0].ki.dwFlags = KEYEVENTF_UNICODE;
-          if (pair) {
-            in[1] = in[0];
-            in[1].ki.wScan = lo;
-            in[2] = in[0];
-            in[2].ki.dwFlags |= KEYEVENTF_KEYUP;
-            in[3] = in[1];
-            in[3].ki.dwFlags |= KEYEVENTF_KEYUP;
-            count = 4;
-            i++;
-          } else {
-            in[1] = in[0];
-            in[1].ki.dwFlags |= KEYEVENTF_KEYUP;
-            count = 2;
+      // Pasted: put on the clipboard, Ctrl+V, then the clipboard back as it
+      // was. Characters typed one by one come out garbled in some apps
+      // (Windows 11 Notepad reads them later than they arrive).
+      auto key = [](WORD vk, bool up) {
+        INPUT in{};
+        in.type = INPUT_KEYBOARD;
+        in.ki.wVk = vk;
+        in.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+        SendInput(1, &in, sizeof(INPUT));
+      };
+      std::wstring saved;
+      bool had = false;
+      bool ok = false;
+      for (int tries = 0; tries < 10 && !ok; tries++) {
+        if (OpenClipboard(nullptr)) {
+          if (HANDLE old = GetClipboardData(CF_UNICODETEXT)) {
+            if (auto* p = static_cast<const wchar_t*>(GlobalLock(old))) {
+              saved = p;
+              had = true;
+              GlobalUnlock(old);
+            }
+          }
+          std::wstring t;
+          for (wchar_t c : text) {
+            if (c == L'\n') t += L"\r\n";
+            else if (c != L'\r') t += c;
+          }
+          const size_t bytes = (t.size() + 1) * sizeof(wchar_t);
+          if (HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+            std::memcpy(GlobalLock(g), t.c_str(), bytes);
+            GlobalUnlock(g);
+            EmptyClipboard();
+            ok = SetClipboardData(CF_UNICODETEXT, g) != nullptr;
+            if (!ok) GlobalFree(g);
+          }
+          CloseClipboard();
+        }
+        if (!ok) Sleep(30);
+      }
+      if (!ok) return;
+      key(VK_CONTROL, false);
+      key('V', false);
+      key('V', true);
+      key(VK_CONTROL, true);
+      // Give the app time to read it before the clipboard goes back.
+      Sleep(400);
+      if (OpenClipboard(nullptr)) {
+        EmptyClipboard();
+        if (had) {
+          const size_t bytes = (saved.size() + 1) * sizeof(wchar_t);
+          if (HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+            std::memcpy(GlobalLock(g), saved.c_str(), bytes);
+            GlobalUnlock(g);
+            if (!SetClipboardData(CF_UNICODETEXT, g)) GlobalFree(g);
           }
         }
-        SendInput(count, in, sizeof(INPUT));
-        Sleep(8);
+        CloseClipboard();
       }
     }).detach();
     result->Success();

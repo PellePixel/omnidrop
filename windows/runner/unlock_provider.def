@@ -1,0 +1,4 @@
+LIBRARY omnidrop_unlock
+EXPORTS
+  DllCanUnloadNow PRIVATE
+  DllGetClassObject PRIVATE

@@ -53,3 +53,12 @@ add_executable(omnidrop_input WIN32 "input_helper.cpp")
 apply_standard_settings(omnidrop_input)
 target_compile_definitions(omnidrop_input PRIVATE "NOMINMAX" "UNICODE" "_UNICODE")
 target_link_libraries(omnidrop_input PRIVATE "advapi32.lib" "user32.lib")
+
+# "Lås upp med telefonen": a Windows sign-in tile (credential provider),
+# copied to an admin-only folder and registered by its installer.
+add_library(omnidrop_unlock SHARED "unlock_provider.cpp" "unlock_crypto.cpp"
+  "unlock_provider.def")
+apply_standard_settings(omnidrop_unlock)
+target_compile_definitions(omnidrop_unlock PRIVATE "NOMINMAX" "UNICODE" "_UNICODE")
+target_link_libraries(omnidrop_unlock PRIVATE "ws2_32.lib" "secur32.lib"
+  "bcrypt.lib" "crypt32.lib" "shlwapi.lib" "ole32.lib")

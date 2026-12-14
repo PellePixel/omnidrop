@@ -18,6 +18,7 @@ import 'core/automation.dart';
 import 'core/transfer.dart';
 import 'core/wire.dart';
 import 'input_backend.dart';
+import 'sensors.dart';
 import 'offline_network.dart';
 import 'update_service.dart';
 
@@ -309,6 +310,13 @@ class AppState {
     _kvm = k;
     k.appInfo = () => Health.instance.info;
     try {
+      // A phone confirms what a computer asks with the fingerprint.
+      if (Sensors.supported) {
+        k.confirmWithOwner = (from, title, detail) => Sensors.confirm(
+          title,
+          '${k.pairs[from]?.name ?? 'En dator'}${detail.isEmpty ? '' : ': $detail'}',
+        );
+      }
       await k.start();
       kvm = k;
       await _applyAutomation();

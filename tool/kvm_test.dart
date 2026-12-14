@@ -572,6 +572,13 @@ Future<void> main() async {
   })();
   check(denied == 401, 'utan nyckeln: nekas');
   await auto.stop();
+
+  // 9b3. The PC asks the owner (on the Mac here, standing in for a phone)
+  // to confirm with the fingerprint.
+  a.confirmWithOwner = (from, title, detail) async => title == 'Lås upp';
+  check(await b.askOwnerOn('aaa', 'Lås upp'), 'godkänt med fingret');
+  check(!await b.askOwnerOn('aaa', 'Något annat'), 'nekat');
+  a.confirmWithOwner = null;
   await b.watch('aaa', false);
   await until(
     () => ma.calls.contains('stopCapture'),

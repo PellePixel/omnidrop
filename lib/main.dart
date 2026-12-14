@@ -21,6 +21,7 @@ import 'kvm_page.dart';
 import 'offline_page.dart';
 import 'input_backend.dart';
 import 'input_helper.dart';
+import 'sensors.dart';
 import 'screen_view_page.dart';
 
 final app = AppState();
@@ -467,6 +468,7 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _sendMenu(InternetAddress addr, int port, String name) async {
+    if (Sensors.supported) return _phoneMenu(addr, port, name);
     if (!isDesktop) return _sendGuarded(addr, port, name);
     final choice = await showModalBottomSheet<String>(
       context: context,
@@ -491,6 +493,111 @@ class _HomePageState extends State<HomePage> {
     if (choice != null) {
       await _sendGuarded(addr, port, name, folder: choice == 'folder');
     }
+  }
+
+  /// Phone: files, or what its camera and NFC read, to [name].
+  Future<void> _phoneMenu(InternetAddress addr, int port, String name) async {
+    final has = await Sensors.has();
+    if (!mounted) return;
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      builder: (c) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.insert_drive_file_outlined),
+              title: const Text('Skicka filer'),
+              onTap: () => Navigator.pop(c, 'files'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.document_scanner_outlined),
+              title: const Text('Skanna dokument'),
+              subtitle: Text('Med kameran, som PDF till $name'),
+              onTap: () => Navigator.pop(c, 'scan'),
+            ),
+            if (has['nfcHardware'] == true)
+              ListTile(
+                leading: const Icon(Icons.nfc),
+                title: const Text('Läs NFC-tagg'),
+                subtitle: Text(
+                  has['nfc'] == true
+                      ? 'Innehållet skickas till $name'
+                      : 'NFC är avstängt i telefonens inställningar',
+                ),
+                enabled: has['nfc'] == true,
+                onTap: () => Navigator.pop(c, 'nfc'),
+              ),
+          ],
+        ),
+      ),
+    );
+    switch (choice) {
+      case 'files':
+        await _sendGuarded(addr, port, name);
+      case 'scan':
+        try {
+          final paths = await Sensors.scanDocument();
+          if (paths == null || paths.isEmpty) return;
+          final entries = await entriesFromPaths(paths);
+          if (entries.isNotEmpty) {
+            app.node.send(addr, port, entries, peerName: name);
+          }
+        } on Object catch (e) {
+          _snack('Kunde inte skanna: $e');
+        }
+      case 'nfc':
+        await _readNfcTo(addr, port, name);
+    }
+  }
+
+  Future<void> _readNfcTo(InternetAddress addr, int port, String name) async {
+    final done = Sensors.readNfc();
+    final cancelled = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (c) {
+        done.then((_) {
+          if (c.mounted) Navigator.of(c).pop(false);
+        });
+        return AlertDialog(
+          icon: const Icon(Icons.nfc, size: 40),
+          title: const Text('Håll taggen mot telefonens baksida'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(c, true),
+              child: const Text('Avbryt'),
+            ),
+          ],
+        );
+      },
+    );
+    if (cancelled == true) {
+      await Sensors.cancelNfc();
+      return;
+    }
+    Map<String, Object?>? tag;
+    try {
+      tag = await done;
+    } on Object catch (e) {
+      _snack('NFC: $e');
+      return;
+    }
+    if (tag == null) return;
+    final text = Sensors.describeTag(tag);
+    String? id;
+    for (final p in app.discovery.peers.values) {
+      if (p.address == addr) id = p.id;
+    }
+    if (id == null) return _snack('Hittar inte $name');
+    final m = await app.messenger.send(
+      peer: id,
+      peerName: name,
+      address: addr,
+      port: port,
+      text: text,
+    );
+    _snack(m.failed ? 'Kom inte fram till $name' : 'Skickat till $name: $text');
   }
 
   Future<void> _sendGuarded(

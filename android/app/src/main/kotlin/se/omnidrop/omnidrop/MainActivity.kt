@@ -18,12 +18,14 @@ import android.os.Build
 import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.core.content.FileProvider
-import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 
-class MainActivity : FlutterActivity() {
+class MainActivity : FlutterFragmentActivity() {
+    private val sensors by lazy { Sensors(this) }
+
     private var netChannel: MethodChannel? = null
     private var hotspot: WifiManager.LocalOnlyHotspotReservation? = null
     private var pendingHotspot: MethodChannel.Result? = null
@@ -53,6 +55,13 @@ class MainActivity : FlutterActivity() {
             }
         }
         preferLocalWifi()
+        // Camera (document scanner), NFC and fingerprint for the computers.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "omnidrop/sensors")
+            .setMethodCallHandler { call, result ->
+                @Suppress("UNCHECKED_CAST")
+                val args = (call.arguments as? Map<String, Any?>) ?: emptyMap()
+                sensors.handle(call.method, args, result)
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "omnidrop/clipboard")
             .setMethodCallHandler { call, result ->
                 if (call.method != "filePaths") {
@@ -310,5 +319,12 @@ class MainActivity : FlutterActivity() {
 
     companion object {
         private const val REQ_HOTSPOT = 4782
+    }
+
+    @Deprecated("Activity results for the document scanner")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (!sensors.onActivityResult(requestCode, resultCode, data)) {
+            super.onActivityResult(requestCode, resultCode, data)
+        }
     }
 }

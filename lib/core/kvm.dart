@@ -931,6 +931,41 @@ class KvmService {
   /// The whole screen is captured at full detail (for a program reading it).
   bool _deskHd = false;
 
+  /// Phone side: shows "[title]" and asks the owner to confirm with the
+  /// fingerprint (or the phone's PIN). Set on phones.
+  Future<bool> Function(String from, String title, String detail)?
+  confirmWithOwner;
+
+  final _approvals = <String, Completer<bool>>{};
+  int _approvalSeq = 0;
+
+  /// Computer side: asks phone [peerId]'s owner to confirm [title] with the
+  /// fingerprint there. False when declined, not confirmed within
+  /// [timeout], or the phone can't (an older version, no fingerprint).
+  Future<bool> askOwnerOn(
+    String peerId,
+    String title, {
+    String detail = '',
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
+    final link = peer(peerId).link;
+    if (link == null) return false;
+    final id = '${DateTime.now().microsecondsSinceEpoch}-${_approvalSeq++}';
+    final c = Completer<bool>();
+    _approvals[id] = c;
+    try {
+      await link.send({
+        't': 'approve?',
+        'id': id,
+        'title': title,
+        'detail': detail,
+      });
+      return await c.future.timeout(timeout, onTimeout: () => false);
+    } finally {
+      _approvals.remove(id);
+    }
+  }
+
   /// Clipboard sent just before that computer hands us the mouse.
   final _pendingClip = <String, (String, DateTime)>{};
 
@@ -3221,6 +3256,22 @@ class KvmService {
         }
         await _arm();
         _notify();
+      case 'approve?':
+        final ask = confirmWithOwner;
+        final id = m['id'];
+        // Not awaited here: the owner may take a while, and everything else
+        // from that computer must keep coming meanwhile.
+        unawaited(() async {
+          var ok = false;
+          if (ask != null && id is String) {
+            _log('${pair?.name ?? from} ber om godkännande: ${m['title']}');
+            ok = await ask(from, '${m['title'] ?? ''}', '${m['detail'] ?? ''}');
+          }
+          await p.link?.send({'t': 'approve', 'id': id, 'ok': ok});
+        }());
+      case 'approve':
+        final c = _approvals[m['id']];
+        if (c != null && !c.isCompleted) c.complete(m['ok'] == true);
       case 'drives':
         final o = m['offer'];
         p.drives = o is Map<String, dynamic> ? DriveOffer.fromJson(o) : null;

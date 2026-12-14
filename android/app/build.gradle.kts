@@ -71,4 +71,8 @@ flutter {
 
 dependencies {
     implementation("androidx.core:core:1.13.1") // FileProvider for updates
+    implementation("androidx.biometric:biometric:1.1.0") // fingerprint
+    implementation("androidx.fragment:fragment-ktx:1.8.5")
+    // Google's document scanner (camera → straightened PDF), via Play services
+    implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0-beta1")
 }

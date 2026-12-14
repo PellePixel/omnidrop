@@ -763,6 +763,33 @@ void InputController::HandleCall(
   } else if (name == "key") {
     InjectKey(GetInt(a, "code", -1), GetBool(a, "d", false));
     result->Success();
+  } else if (name == "checkPassword") {
+    // Setup of "Lås upp med telefonen": is this really the Windows password
+    // (before it is stored)? 0 = yes, else the Windows error.
+    auto wide = [](const std::string& u) {
+      std::wstring w;
+      const int n = MultiByteToWideChar(CP_UTF8, 0, u.c_str(),
+                                        static_cast<int>(u.size()), nullptr, 0);
+      if (n > 0) {
+        w.resize(static_cast<size_t>(n));
+        MultiByteToWideChar(CP_UTF8, 0, u.c_str(), static_cast<int>(u.size()),
+                            w.data(), n);
+      }
+      return w;
+    };
+    std::wstring user = wide(GetString(a, "user", ""));
+    std::wstring domain = wide(GetString(a, "domain", ""));
+    std::wstring pw = wide(GetString(a, "password", ""));
+    HANDLE tok = nullptr;
+    DWORD err = 0;
+    if (LogonUserW(user.c_str(), domain.c_str(), pw.c_str(),
+                   LOGON32_LOGON_INTERACTIVE, LOGON32_PROVIDER_DEFAULT, &tok)) {
+      CloseHandle(tok);
+    } else {
+      err = GetLastError();
+    }
+    SecureZeroMemory(pw.data(), pw.size() * sizeof(wchar_t));
+    result->Success(EncodableValue(static_cast<int32_t>(err)));
   } else if (name == "inputHelperRunning") {
     result->Success(EncodableValue(HelperRunning()));
   } else if (name == "typeText") {

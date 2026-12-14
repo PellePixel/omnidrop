@@ -19,6 +19,7 @@ import 'core/transfer.dart';
 import 'core/wire.dart';
 import 'input_backend.dart';
 import 'sensors.dart';
+import 'unlock.dart';
 import 'offline_network.dart';
 import 'update_service.dart';
 
@@ -36,6 +37,9 @@ class AppState {
   /// Programs on this computer (Claude Code via omnidrop-mcp) may see and
   /// use the paired computers' screens. Off by default.
   bool automation = false;
+
+  /// Phone: answers computers' sign-in screens (Lås upp med telefonen).
+  final phoneUnlock = PhoneUnlock();
   Automation? _automation;
 
   Future<void> setAutomation(bool on) async {
@@ -311,6 +315,10 @@ class AppState {
     k.appInfo = () => Health.instance.info;
     try {
       // A phone confirms what a computer asks with the fingerprint.
+      if (PhoneUnlock.supported) {
+        k.storeUnlockKey = PhoneUnlock.store;
+        unawaited(phoneUnlock.start());
+      }
       if (Sensors.supported) {
         k.confirmWithOwner = (from, title, detail) => Sensors.confirm(
           title,

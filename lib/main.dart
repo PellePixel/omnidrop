@@ -22,6 +22,7 @@ import 'offline_page.dart';
 import 'input_backend.dart';
 import 'input_helper.dart';
 import 'sensors.dart';
+import 'unlock.dart';
 import 'screen_view_page.dart';
 
 final app = AppState();
@@ -962,6 +963,7 @@ class _HomePageState extends State<HomePage> {
                         },
                       ),
                       if (InputHelper.supported) const _InputHelperRow(),
+                      if (WindowsUnlock.supported) _UnlockRow(app: app),
                       if (Autostart.supported) const _AutostartRow(),
                       const _UpdateRow(),
                       for (final e
@@ -1461,5 +1463,142 @@ class _InputHelperRowState extends State<_InputHelperRow> {
               });
             }
           },
+  );
+}
+
+/// Windows: sign in with the phone's fingerprint (a tile on the sign-in
+/// screen; the password stays encrypted with a key only the phone has).
+class _UnlockRow extends StatefulWidget {
+  const _UnlockRow({required this.app});
+  final AppState app;
+
+  @override
+  State<_UnlockRow> createState() => _UnlockRowState();
+}
+
+class _UnlockRowState extends State<_UnlockRow> {
+  String? _with = WindowsUnlock.configuredWith();
+  bool _busy = false;
+  String? _msg;
+
+  Future<void> _setUp() async {
+    final kvm = widget.app.kvm;
+    if (kvm == null) return;
+    final phones = [
+      for (final id in kvm.enabledIds)
+        if (kvm.peer(id).connected &&
+            (kvm.pairs[id]?.os == 'android' || kvm.pairs[id]?.os == 'ios'))
+          id,
+    ];
+    if (phones.isEmpty) {
+      setState(
+        () => _msg = 'Ingen telefon ansluten. Öppna OmniDrop på telefonen.',
+      );
+      return;
+    }
+    var phone = phones.first;
+    final pw = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => StatefulBuilder(
+        builder: (c, set) => AlertDialog(
+          title: const Text('Lås upp Windows med telefonen'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (phones.length > 1)
+                DropdownButton<String>(
+                  value: phone,
+                  items: [
+                    for (final id in phones)
+                      DropdownMenuItem(
+                        value: id,
+                        child: Text(kvm.pairs[id]?.name ?? id),
+                      ),
+                  ],
+                  onChanged: (v) => set(() => phone = v ?? phone),
+                ),
+              const Text(
+                'Skriv ditt Windows-lösenord (inte PIN-koden). Det sparas '
+                'bara krypterat, med en nyckel som bara telefonen har och '
+                'bara lämnar ut när du bekräftar med fingret. Bekräfta sedan '
+                'på telefonen.',
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                controller: pw,
+                obscureText: true,
+                autofocus: true,
+                decoration: const InputDecoration(
+                  labelText: 'Windows-lösenord',
+                ),
+                onSubmitted: (_) => Navigator.pop(c, true),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(c, false),
+              child: const Text('Avbryt'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(c, true),
+              child: const Text('Fortsätt'),
+            ),
+          ],
+        ),
+      ),
+    );
+    final password = pw.text;
+    pw.dispose();
+    if (ok != true || password.isEmpty) return;
+    setState(() {
+      _busy = true;
+      _msg = 'Bekräfta med fingret på telefonen…';
+    });
+    final err = await WindowsUnlock.setUp(kvm, phone, password);
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _with = WindowsUnlock.configuredWith();
+      _msg =
+          err ??
+          'Klart. Lås datorn (Windows+L) och välj "Lås upp med telefonen".';
+    });
+  }
+
+  Future<void> _remove() async {
+    setState(() => _busy = true);
+    await WindowsUnlock.remove();
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _with = WindowsUnlock.configuredWith();
+      _msg = null;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => ListTile(
+    contentPadding: EdgeInsets.zero,
+    leading: const Icon(Icons.fingerprint),
+    title: const Text('Lås upp Windows med telefonen'),
+    subtitle: Text(
+      _msg ??
+          (_with == null
+              ? 'En ruta på inloggningsskärmen: bekräfta med fingret på '
+                    'telefonen i stället för att skriva lösenordet.'
+              : 'På, med $_with. OmniDrop måste vara öppet på telefonen.'),
+    ),
+    trailing: _busy
+        ? const SizedBox(
+            width: 20,
+            height: 20,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          )
+        : _with == null
+        ? FilledButton.tonal(onPressed: _setUp, child: const Text('Sätt upp'))
+        : TextButton(onPressed: _remove, child: const Text('Ta bort')),
   );
 }

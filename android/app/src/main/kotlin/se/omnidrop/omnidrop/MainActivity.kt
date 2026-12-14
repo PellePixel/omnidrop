@@ -25,6 +25,7 @@ import java.io.File
 
 class MainActivity : FlutterFragmentActivity() {
     private val sensors by lazy { Sensors(this) }
+    private val unlock by lazy { Unlock(this) }
 
     private var netChannel: MethodChannel? = null
     private var hotspot: WifiManager.LocalOnlyHotspotReservation? = null
@@ -56,6 +57,13 @@ class MainActivity : FlutterFragmentActivity() {
         }
         preferLocalWifi()
         // Camera (document scanner), NFC and fingerprint for the computers.
+        // Unlocking a computer's sign-in screen with the fingerprint.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "omnidrop/unlock")
+            .setMethodCallHandler { call, result ->
+                @Suppress("UNCHECKED_CAST")
+                val args = (call.arguments as? Map<String, Any?>) ?: emptyMap()
+                unlock.handle(call.method, args, result)
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "omnidrop/sensors")
             .setMethodCallHandler { call, result ->
                 @Suppress("UNCHECKED_CAST")

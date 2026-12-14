@@ -966,6 +966,36 @@ class KvmService {
     }
   }
 
+  /// Phone side: keep computer [from]'s unlock key (Lås upp med telefonen)
+  /// behind the owner's fingerprint. Set on phones.
+  Future<bool> Function(String from, String name, String k, String rk)?
+  storeUnlockKey;
+
+  /// Computer side: gives phone [peerId] the key for "Lås upp med
+  /// telefonen"; true once its owner confirmed and it is stored.
+  Future<bool> sendUnlockKey(String peerId, String k, String rk) async {
+    final link = peer(peerId).link;
+    if (link == null) return false;
+    final id = '${DateTime.now().microsecondsSinceEpoch}-${_approvalSeq++}';
+    final c = Completer<bool>();
+    _approvals[id] = c;
+    try {
+      await link.send({
+        't': 'unlockKey',
+        'id': id,
+        'name': myName,
+        'k': k,
+        'rk': rk,
+      });
+      return await c.future.timeout(
+        const Duration(minutes: 2),
+        onTimeout: () => false,
+      );
+    } finally {
+      _approvals.remove(id);
+    }
+  }
+
   /// Clipboard sent just before that computer hands us the mouse.
   final _pendingClip = <String, (String, DateTime)>{};
 
@@ -3266,6 +3296,24 @@ class KvmService {
           if (ask != null && id is String) {
             _log('${pair?.name ?? from} ber om godkännande: ${m['title']}');
             ok = await ask(from, '${m['title'] ?? ''}', '${m['detail'] ?? ''}');
+          }
+          await p.link?.send({'t': 'approve', 'id': id, 'ok': ok});
+        }());
+      case 'unlockKey':
+        final store = storeUnlockKey;
+        final id = m['id'];
+        unawaited(() async {
+          var ok = false;
+          if (store != null && pair != null) {
+            ok = await store(
+              from,
+              '${m['name'] ?? pair.name}',
+              '${m['k']}',
+              '${m['rk']}',
+            );
+            _log(
+              '${pair.name}: nyckel för att låsa upp ${ok ? 'sparad' : 'inte sparad'}',
+            );
           }
           await p.link?.send({'t': 'approve', 'id': id, 'ok': ok});
         }());

@@ -121,6 +121,44 @@ Get-Process omnidrop_input -ErrorAction SilentlyContinue | Stop-Process -Force
 Remove-Item -LiteralPath (Join-Path $env:ProgramData 'OmniDrop') -Recurse -Force -ErrorAction SilentlyContinue
 ''';
 
+  /// Installs the sign-in tile "Lås upp med telefonen": the DLL [dll] and
+  /// its settings [config] (JSON: no secret by itself, the key is on the
+  /// phone) in an admin-only folder, registered with Windows. Needs admin.
+  static String unlockInstall(String dll, String config) =>
+      r'''
+$dir = Join-Path $env:ProgramData 'OmniDrop'
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+icacls $dir /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+# A new name each time: the sign-in screen may still hold the old one.
+$name = 'omnidrop_unlock-' + [DateTime]::UtcNow.Ticks + '.dll'
+Copy-Item -LiteralPath '@DLL@' -Destination (Join-Path $dir $name) -Force
+$cfg = Join-Path $dir 'unlock.json'
+[IO.File]::WriteAllText($cfg, '@CONFIG@')
+icacls $cfg /inheritance:r /grant '*S-1-5-32-544:F' '*S-1-5-18:F' | Out-Null
+$clsid = '{B7C4E2D1-6A3F-4E59-9C1D-0D5A7E3F2B81}'
+$c = "HKLM:\SOFTWARE\Classes\CLSID\$clsid"
+New-Item -Path "$c\InprocServer32" -Force | Out-Null
+Set-Item -Path $c -Value 'OmniDrop - Las upp med telefonen'
+Set-Item -Path "$c\InprocServer32" -Value (Join-Path $dir $name)
+Set-ItemProperty -Path "$c\InprocServer32" -Name 'ThreadingModel' -Value 'Apartment'
+$p = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\$clsid"
+New-Item -Path $p -Force | Out-Null
+Set-Item -Path $p -Value 'OmniDrop'
+Get-ChildItem $dir -Filter 'omnidrop_unlock-*.dll' | Where-Object { $_.Name -ne $name } | Remove-Item -Force -ErrorAction SilentlyContinue
+'''
+          .replaceAll('@DLL@', _q(dll))
+          .replaceAll('@CONFIG@', _q(config));
+
+  /// Removes the sign-in tile. Needs admin.
+  static const unlockUninstall = r'''
+$clsid = '{B7C4E2D1-6A3F-4E59-9C1D-0D5A7E3F2B81}'
+Remove-Item -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers\$clsid" -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -Path "HKLM:\SOFTWARE\Classes\CLSID\$clsid" -Recurse -Force -ErrorAction SilentlyContinue
+$dir = Join-Path $env:ProgramData 'OmniDrop'
+Remove-Item -LiteralPath (Join-Path $dir 'unlock.json') -Force -ErrorAction SilentlyContinue
+Get-ChildItem $dir -Filter 'omnidrop_unlock-*.dll' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+''';
+
   /// Inside single quotes in PowerShell, a quote is written twice.
   static String _q(String s) => s.replaceAll("'", "''");
 }

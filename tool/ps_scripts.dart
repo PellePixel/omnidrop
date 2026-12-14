@@ -27,5 +27,13 @@ void main(List<String> args) {
   );
   File('${dir.path}/input-helper-uninstall.ps1')
       .writeAsStringSync(WinScripts.inputHelperUninstall);
+  File('${dir.path}/unlock-install.ps1').writeAsStringSync(
+    WinScripts.unlockInstall(
+      r"C:\Users\Test O'Brien\OmniDrop\omnidrop_unlock.dll",
+      '{"pc":"abc","name":"Test O\'Brien PC","phones":["192.168.1.5"]}',
+    ),
+  );
+  File('${dir.path}/unlock-uninstall.ps1')
+      .writeAsStringSync(WinScripts.unlockUninstall);
   stdout.writeln('skrev skripten till ${dir.path}');
 }

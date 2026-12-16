@@ -967,7 +967,7 @@ class _HomePageState extends State<HomePage> {
                         },
                       ),
                       if (InputHelper.supported) const _InputHelperRow(),
-                      if (WindowsUnlock.supported) _UnlockRow(app: app),
+                      if (ComputerUnlock.supported) _UnlockRow(app: app),
                       if (Autostart.supported) const _AutostartRow(),
                       const _UpdateRow(),
                       for (final e
@@ -1481,7 +1481,9 @@ class _UnlockRow extends StatefulWidget {
 }
 
 class _UnlockRowState extends State<_UnlockRow> {
-  String? _with = WindowsUnlock.configuredWith();
+  static String _os() => Platform.isMacOS ? 'Macen' : 'Windows';
+
+  String? _with = ComputerUnlock.configuredWith();
   bool _busy = false;
   String? _msg;
 
@@ -1506,7 +1508,7 @@ class _UnlockRowState extends State<_UnlockRow> {
       context: context,
       builder: (c) => StatefulBuilder(
         builder: (c, set) => AlertDialog(
-          title: const Text('Lås upp Windows med telefonen'),
+          title: Text('Lås upp ${_os()} med telefonen'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -1523,8 +1525,8 @@ class _UnlockRowState extends State<_UnlockRow> {
                   ],
                   onChanged: (v) => set(() => phone = v ?? phone),
                 ),
-              const Text(
-                'Skriv ditt Windows-lösenord (inte PIN-koden). Det sparas '
+              Text(
+                '${Platform.isMacOS ? 'Skriv lösenordet du loggar in på Macen med.' : 'Skriv lösenordet till ditt Microsoft-konto (eller Windows-kontot om du inte har något), inte PIN-koden.'} Det sparas '
                 'bara krypterat, med en nyckel som bara telefonen har och '
                 'bara lämnar ut när du bekräftar med fingret. Bekräfta sedan '
                 'på telefonen.',
@@ -1534,8 +1536,10 @@ class _UnlockRowState extends State<_UnlockRow> {
                 controller: pw,
                 obscureText: true,
                 autofocus: true,
-                decoration: const InputDecoration(
-                  labelText: 'Windows-lösenord',
+                decoration: InputDecoration(
+                  labelText: Platform.isMacOS
+                      ? 'Macens lösenord'
+                      : 'Lösenord (inte PIN-kod)',
                 ),
                 onSubmitted: (_) => Navigator.pop(c, true),
               ),
@@ -1561,24 +1565,25 @@ class _UnlockRowState extends State<_UnlockRow> {
       _busy = true;
       _msg = 'Bekräfta med fingret på telefonen…';
     });
-    final err = await WindowsUnlock.setUp(kvm, phone, password);
+    final err = await ComputerUnlock.setUp(kvm, phone, password);
     if (!mounted) return;
     setState(() {
       _busy = false;
-      _with = WindowsUnlock.configuredWith();
+      _with = ComputerUnlock.configuredWith();
       _msg =
           err ??
-          'Klart. Lås datorn (Windows+L) och välj "Lås upp med telefonen".';
+          'Klart. Lås datorn (${Platform.isMacOS ? '⌃⌘Q' : 'Windows+L'}) så '
+              'frågar den telefonen.';
     });
   }
 
   Future<void> _remove() async {
     setState(() => _busy = true);
-    await WindowsUnlock.remove();
+    await ComputerUnlock.remove();
     if (!mounted) return;
     setState(() {
       _busy = false;
-      _with = WindowsUnlock.configuredWith();
+      _with = ComputerUnlock.configuredWith();
       _msg = null;
     });
   }
@@ -1587,13 +1592,13 @@ class _UnlockRowState extends State<_UnlockRow> {
   Widget build(BuildContext context) => ListTile(
     contentPadding: EdgeInsets.zero,
     leading: const Icon(Icons.fingerprint),
-    title: const Text('Lås upp Windows med telefonen'),
+    title: Text('Lås upp ${_os()} med telefonen'),
     subtitle: Text(
       _msg ??
           (_with == null
-              ? 'En ruta på inloggningsskärmen: bekräfta med fingret på '
-                    'telefonen i stället för att skriva lösenordet.'
-              : 'På, med $_with. OmniDrop måste vara öppet på telefonen.'),
+              ? 'När skärmen är låst kommer frågan upp på telefonen: bekräfta '
+                    'med fingret i stället för att skriva lösenordet.'
+              : 'På, med $_with. Frågan kommer upp när skärmen låses.'),
     ),
     trailing: _busy
         ? const SizedBox(

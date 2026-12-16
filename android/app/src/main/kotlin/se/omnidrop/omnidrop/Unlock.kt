@@ -37,6 +37,30 @@ import javax.crypto.spec.SecretKeySpec
  * request.
  */
 class Unlock(private val activity: FragmentActivity) {
+    companion object {
+        fun computers(c: Context) = c.getSharedPreferences("omnidrop-unlock", Context.MODE_PRIVATE)
+            .all.keys.count { it.startsWith("pc.") }
+
+        /** The name of the computer asking, or null when [request] isn't
+         *  from one we hold a key for (it alone has rk). */
+        fun nameIfGenuine(c: Context, request: String): String? = try {
+            val r = JSONObject(request)
+            val pc = r.getString("pc")
+            val o = c.getSharedPreferences("omnidrop-unlock", Context.MODE_PRIVATE)
+                .getString("pc.$pc", null)?.let { JSONObject(it) }
+            if (o == null || r.optString("t") != "unlock?") null else {
+                val mac = Mac.getInstance("HmacSHA256")
+                mac.init(SecretKeySpec(Base64.decode(o.getString("rk"), Base64.DEFAULT), "HmacSHA256"))
+                val want = mac.doFinal("unlock?|$pc|${r.getString("n")}|${r.getString("e")}".toByteArray())
+                if (MessageDigest.isEqual(want, Base64.decode(r.getString("m"), Base64.DEFAULT))) {
+                    o.optString("name", "datorn")
+                } else null
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     private val prefs = activity.getSharedPreferences("omnidrop-unlock", Context.MODE_PRIVATE)
 
     fun handle(method: String, args: Map<String, Any?>, result: MethodChannel.Result) {
@@ -45,7 +69,6 @@ class Unlock(private val activity: FragmentActivity) {
                 args["pc"] as String, args["name"] as String,
                 args["k"] as String, args["rk"] as String, result,
             )
-            "answer" -> answer(args["request"] as String, result)
             "list" -> result.success(
                 prefs.all.keys.filter { it.startsWith("pc.") }.map {
                     val o = JSONObject(prefs.getString(it, "{}")!!)
@@ -55,6 +78,7 @@ class Unlock(private val activity: FragmentActivity) {
             "remove" -> {
                 val pc = args["pc"] as String
                 prefs.edit().remove("pc.$pc").apply()
+                UnlockService.update(activity)
                 try {
                     KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
                         .deleteEntry(alias(pc))
@@ -148,6 +172,8 @@ class Unlock(private val activity: FragmentActivity) {
                         .put("iv", b64(c.iv))
                         .put("k", b64(sealed))
                     prefs.edit().putString("pc.$pc", o.toString()).apply()
+                    UnlockService.update(activity)
+                    UnlockService.askPermissions(activity)
                     result.success(true)
                 } catch (e: Exception) {
                     result.error("unlock", e.message, null)
@@ -159,38 +185,32 @@ class Unlock(private val activity: FragmentActivity) {
     }
 
     /** A sign-in screen asks: the answer to send back (null: not ours / bad). */
-    private fun answer(request: String, result: MethodChannel.Result) {
+    fun answer(request: String, done: (String?) -> Unit) {
         try {
             val r = JSONObject(request)
             val pc = r.getString("pc")
-            val stored = prefs.getString("pc.$pc", null) ?: return result.success(null)
+            val stored = prefs.getString("pc.$pc", null) ?: return done(null)
             val o = JSONObject(stored)
             val n64 = r.getString("n")
             val e64 = r.getString("e")
-            // Only that computer can ask (it alone has rk).
-            val mac = Mac.getInstance("HmacSHA256")
-            mac.init(SecretKeySpec(unb64(o.getString("rk")), "HmacSHA256"))
-            val want = mac.doFinal("unlock?|$pc|$n64|$e64".toByteArray())
-            if (!MessageDigest.isEqual(want, unb64(r.getString("m")))) {
-                return result.success(null)
-            }
+            if (nameIfGenuine(activity, request) == null) return done(null)
             val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
             val key = ks.getKey(alias(pc), null) as? SecretKey
-                ?: return result.success(declined(n64))
+                ?: return done(declined(n64))
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, unb64(o.getString("iv"))))
             prompt("Lås upp ${o.optString("name")}?", "Bekräfta med fingret", cipher) { c ->
-                if (c == null) return@prompt result.success(declined(n64))
+                if (c == null) return@prompt done(declined(n64))
                 try {
                     val k = c.doFinal(unb64(o.getString("k")))
-                    result.success(sealFor(pc, n64, unb64(n64), unb64(e64), k))
+                    done(sealFor(pc, n64, unb64(n64), unb64(e64), k))
                     k.fill(0)
                 } catch (e: Exception) {
-                    result.success(declined(n64))
+                    done(declined(n64))
                 }
             }
         } catch (e: Exception) {
-            result.success(null)
+            done(null)
         }
     }
 

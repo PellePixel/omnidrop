@@ -1,6 +1,7 @@
 // omnidrop_unlock.dll: a sign-in tile, "Lås upp med telefonen", next to
 // Windows' own (PIN, password…; nothing is hidden or replaced). Choosing it
-// asks the paired phone (unlock_crypto.h); once its owner confirms with the
+// asks the paired phone (unlock_crypto.h), and so does the sign-in screen
+// showing up, whatever tile is chosen; once its owner confirms with the
 // fingerprint, the phone sends the key that opens the stored Windows
 // password, and Windows signs in with it. Loaded by LogonUI as SYSTEM:
 // everything here is defensive (no exceptions, every failure just shows on
@@ -236,6 +237,13 @@ std::wstring AskPhone(const Config& c, const std::atomic<bool>& keep,
   return result;
 }
 
+// When the mouse or keyboard was last used (changes when it is).
+DWORD LastInput() {
+  LASTINPUTINFO li{};
+  li.cbSize = sizeof(li);
+  return GetLastInputInfo(&li) ? li.dwTime : 0;
+}
+
 // KERB_INTERACTIVE_UNLOCK_LOGON in one block, pointers as offsets.
 HRESULT PackLogon(CREDENTIAL_PROVIDER_USAGE_SCENARIO cpus,
                   const std::wstring& domain, const std::wstring& user,
@@ -360,10 +368,8 @@ class Credential : public ICredentialProviderCredential {
     Start();
     return S_OK;
   }
-  IFACEMETHODIMP SetDeselected() override {
-    keep_ = false;
-    return S_OK;
-  }
+  // Another tile chosen: the phone may still answer, whichever is first.
+  IFACEMETHODIMP SetDeselected() override { return S_OK; }
   IFACEMETHODIMP GetFieldState(DWORD id, CREDENTIAL_PROVIDER_FIELD_STATE* s,
                                CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE* is)
       override {
@@ -428,6 +434,8 @@ class Credential : public ICredentialProviderCredential {
   }
 
   void Start();
+  // The sign-in screen goes away.
+  void Cancel() { keep_ = false; }
 
  private:
   static DWORD WINAPI Work(void* p);
@@ -446,6 +454,7 @@ class Credential : public ICredentialProviderCredential {
   std::atomic<bool> keep_{false};
   std::atomic<bool> ready_{false};
   std::atomic<bool> busy_{false};
+  std::atomic<bool> again_{false};  // "Lås upp" pressed while waiting
   HANDLE worker_ = nullptr;
 };
 
@@ -453,14 +462,27 @@ class Provider : public ICredentialProvider {
  public:
   Provider() { g_refs++; }
   ~Provider() {
-    if (cred_) cred_->Release();
+    if (cred_) {
+      cred_->Cancel();
+      cred_->Release();
+    }
     if (events_) events_->Release();
     g_refs--;
   }
 
   // The phone approved: Windows asks for the credential right away.
   void Approved() {
-    if (events_) events_->CredentialsChanged(context_);
+    ICredentialProviderEvents* e = nullptr;
+    UINT_PTR ctx = 0;
+    AcquireSRWLockExclusive(&lock_);
+    e = events_;
+    ctx = context_;
+    if (e) e->AddRef();
+    ReleaseSRWLockExclusive(&lock_);
+    if (e) {
+      e->CredentialsChanged(ctx);
+      e->Release();
+    }
   }
 
   IFACEMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
@@ -496,15 +518,14 @@ class Provider : public ICredentialProvider {
     return E_NOTIMPL;
   }
   IFACEMETHODIMP Advise(ICredentialProviderEvents* e, UINT_PTR ctx) override {
-    if (events_) events_->Release();
-    events_ = e;
-    if (events_) events_->AddRef();
-    context_ = ctx;
+    SetEvents(e, ctx);
+    // The sign-in screen is here: ask the phone at once.
+    if (cred_) cred_->Start();
     return S_OK;
   }
   IFACEMETHODIMP UnAdvise() override {
-    if (events_) events_->Release();
-    events_ = nullptr;
+    if (cred_) cred_->Cancel();
+    SetEvents(nullptr, 0);
     return S_OK;
   }
   IFACEMETHODIMP GetFieldDescriptorCount(DWORD* n) override {
@@ -544,15 +565,30 @@ class Provider : public ICredentialProvider {
   }
 
  private:
+  void SetEvents(ICredentialProviderEvents* e, UINT_PTR ctx) {
+    if (e) e->AddRef();
+    AcquireSRWLockExclusive(&lock_);
+    ICredentialProviderEvents* old = events_;
+    events_ = e;
+    context_ = ctx;
+    ReleaseSRWLockExclusive(&lock_);
+    if (old) old->Release();
+  }
+
   std::atomic<long> refs_{1};
+  SRWLOCK lock_ = SRWLOCK_INIT;
   Credential* cred_ = nullptr;
   ICredentialProviderEvents* events_ = nullptr;
   UINT_PTR context_ = 0;
 };
 
 void Credential::Start() {
-  if (ready_ || busy_.exchange(true)) return;
+  if (ready_) return;
   keep_ = true;
+  if (busy_.exchange(true)) {
+    again_ = true;
+    return;
+  }
   SetStatus(L"Bekräfta med fingret på telefonen…");
   if (worker_) {
     CloseHandle(worker_);
@@ -571,18 +607,40 @@ void Credential::Start() {
 
 DWORD WINAPI Credential::Work(void* p) {
   auto* self = static_cast<Credential*>(p);
-  std::wstring why;
-  std::wstring pw = AskPhone(self->config_, self->keep_, &why);
+  std::wstring why, pw;
+  while (self->keep_) {
+    why.clear();
+    self->again_ = false;
+    pw = AskPhone(self->config_, self->keep_, &why);
+    if (!pw.empty() || !self->keep_) break;
+    // Declined, or nobody there: asked again when someone comes back to
+    // this PC (mouse or keys after a while of nothing), or on the button.
+    self->SetStatus(why + L" – frågar igen när datorn används");
+    const ULONGLONG ended = GetTickCount64();
+    DWORD last = LastInput();
+    ULONGLONG quiet_from = GetTickCount64();
+    while (self->keep_ && !self->again_) {
+      Sleep(200);
+      const DWORD now = LastInput();
+      const ULONGLONG t = GetTickCount64();
+      if (now != last) {
+        last = now;
+        if (t - quiet_from > 5000 && t - ended > 5000) break;
+        quiet_from = t;
+      }
+    }
+    self->SetStatus(L"Bekräfta med fingret på telefonen…");
+  }
   if (!pw.empty()) {
     self->password_ = pw;
     SecureZeroMemory(pw.data(), pw.size() * sizeof(wchar_t));
     self->ready_ = true;
     self->SetStatus(L"Godkänt – loggar in…");
     self->owner_->Approved();
-  } else {
-    self->SetStatus(why + L" – tryck Lås upp för att försöka igen");
   }
   self->busy_ = false;
+  // Shown again just as this was ending.
+  if (self->keep_ && !self->ready_) self->Start();
   Provider* owner = self->owner_;
   self->Release();
   owner->Release();

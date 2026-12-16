@@ -14,11 +14,11 @@
 
 namespace {
 
-void Bench(FILE* f, bool hw, int w, int h, int rate) {
+void Bench(FILE* f, int w, int h, int rate) {
   using Clock = std::chrono::steady_clock;
   H264Encoder e;
   const auto t0 = Clock::now();
-  if (!e.Init(w, h, rate, hw)) {
+  if (!e.Init(w, h, rate)) {
     fprintf(f, "%dx%d: ingen kodare\n", w, h);
     return;
   }
@@ -65,9 +65,9 @@ void Bench(FILE* f, bool hw, int w, int h, int rate) {
   }
   std::sort(ms.begin(), ms.end());
   fprintf(f,
-          "%dx%d %s: start %.0f ms, median %.1f ms, 95%% %.1f ms, max %.1f ms, "
+          "%dx%d: start %.0f ms, median %.1f ms, 95%% %.1f ms, max %.1f ms, "
           "%zu kB/bild, %d hela, %d visade, fel %.1f\n",
-          w, h, e.name().c_str(), init, ms[ms.size() / 2],
+          w, h, init, ms[ms.size() / 2],
           ms[ms.size() * 95 / 100], ms.back(), bytes / ms.size() / 1024, keys,
           shown, diff);
   fflush(f);
@@ -84,10 +84,9 @@ bool RunVideoBench(const wchar_t* command_line) {
   FILE* f = nullptr;
   if (_wfopen_s(&f, path.c_str(), L"w") != 0 || !f) return true;
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-  for (const bool hw : {true, false}) {
-    Bench(f, hw, 1280, 800, 8000000);
-    Bench(f, hw, 1920, 1080, 15000000);
-  }
+  Bench(f, 1280, 800, 5000000);
+  Bench(f, 1920, 1080, 10000000);
+  Bench(f, 2560, 1440, 18000000);
   fclose(f);
   CoUninitialize();
   return true;

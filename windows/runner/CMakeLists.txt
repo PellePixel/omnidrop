@@ -13,7 +13,6 @@ add_executable(${BINARY_NAME} WIN32
   "screen_capture.cpp"
   "proxy_window.cpp"
   "video_codec.cpp"
-  "hw_encoder.cpp"
   "video_bench.cpp"
   "wgc_capture.cpp"
   "main.cpp"

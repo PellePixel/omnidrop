@@ -156,6 +156,8 @@ std::string ScreenCapture::Summary() {
 
 bool ScreenCapture::RunWindowVideo(WgcWindow* wgc, int max_width) {
   using Clock = std::chrono::steady_clock;
+  // Someone uses this window right now: not behind everything else.
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
   // Windows' timers tick every 15.6 ms unless asked for better.
   timeBeginPeriod(1);
   struct Restore {
@@ -173,12 +175,10 @@ bool ScreenCapture::RunWindowVideo(WgcWindow* wgc, int max_width) {
       WaitForSingleObject(wake_, 100);
       continue;
     }
-    // At most 60 pictures a second on the graphics card. On the processor
-    // 30, and as much rest as work, so the PC stays usable.
-    const auto gap = encoder.hardware()
-                         ? std::chrono::microseconds(15000)
-                         : std::chrono::microseconds(std::max(
-                               30000, static_cast<int>(encode_ms_ * 2000)));
+    // At most 60 pictures a second, and as much rest as work for a window
+    // that takes long to encode, so the PC stays usable.
+    const auto gap = std::chrono::microseconds(
+        std::max(15000, static_cast<int>(encode_ms_ * 2000)));
     const auto since = Clock::now() - last_start;
     if (since < gap) std::this_thread::sleep_for(gap - since);
 
@@ -189,7 +189,6 @@ bool ScreenCapture::RunWindowVideo(WgcWindow* wgc, int max_width) {
       key_ = true;
       return false;
     }
-    const size_t row = static_cast<size_t>(fw) * 4;
     bool changed = false;
     if (fresh) {
       changed = key || fw != sw || fh != sh || shown.size() != frame.size() ||
@@ -200,7 +199,7 @@ bool ScreenCapture::RunWindowVideo(WgcWindow* wgc, int max_width) {
         sh = fh;
       }
     }
-    const int passes = encoder.hardware() ? 8 : 5;
+    const int passes = 5;
     const bool sharpen =
         !changed && !key && !shown.empty() && sharpened < passes &&
         Clock::now() - last_change >
@@ -213,11 +212,10 @@ bool ScreenCapture::RunWindowVideo(WgcWindow* wgc, int max_width) {
     last_start = Clock::now();
     const int w = sw & ~1, h = sh & ~1;
     const double px = static_cast<double>(w) * h * quality_ / 0.8;
-    // Hardware: for 60 pictures a second. Room must stay on a 100 Mbit/s
-    // port and on Wi-Fi; a still picture is sharpened afterwards.
-    const int rate = static_cast<int>(
-        encoder.hardware() ? std::min(25e6, std::max(6e6, px * 60 * 0.12))
-                           : std::min(16e6, std::max(3e6, px * 30 * 0.08)));
+    // Room must stay on a 100 Mbit/s port and on Wi-Fi; a still picture is
+    // sharpened afterwards.
+    const int rate =
+        static_cast<int>(std::min(20e6, std::max(4e6, px * 60 * 0.08)));
     bool whole = key;
     if (!encoder.ready() || encoder.width() != w || encoder.height() != h) {
       if (!encoder.Init(w, h, rate)) {
@@ -225,14 +223,10 @@ bool ScreenCapture::RunWindowVideo(WgcWindow* wgc, int max_width) {
         return false;
       }
       whole = true;
-      // The processor's encoder is heavy: the PC's own programs first.
-      SetThreadPriority(GetCurrentThread(),
-                        encoder.hardware() ? THREAD_PRIORITY_NORMAL
-                                           : THREAD_PRIORITY_BELOW_NORMAL);
     }
     encoder.SetBitrate(rate);
     bool is_whole = false;
-    if (!encoder.Encode(shown.data(), static_cast<int>(row == 0 ? 0 : static_cast<size_t>(sw) * 4),
+    if (!encoder.Encode(shown.data(), sw * 4,
                         whole, &piece, &is_whole)) {
       key_ = true;
       return false;
@@ -243,7 +237,7 @@ bool ScreenCapture::RunWindowVideo(WgcWindow* wgc, int max_width) {
     {
       std::lock_guard<std::mutex> lock(flow_mu_);
       encode_ms_ = encode_ms_ == 0 ? ms : encode_ms_ * 0.9 + ms * 0.1;
-      how_ = encoder.name() + " " + std::to_string(w) + "x" + std::to_string(h);
+      how_ = std::to_string(w) + "x" + std::to_string(h);
     }
     if (changed || key) {
       sharpened = 0;

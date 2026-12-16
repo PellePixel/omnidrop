@@ -173,6 +173,7 @@ final class InputController {
 
   init(channel: FlutterMethodChannel) {
     self.channel = channel
+    MacUnlock.shared.start()
     channel.setMethodCallHandler { [weak self] call, result in
       guard let self = self else { return }
       let a = call.arguments as? [String: Any] ?? [:]
@@ -280,6 +281,18 @@ final class InputController {
         self.injectPoint(
           CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0),
           anywhere: a["any"] as? Bool ?? false)
+        result(nil)
+      case "unlockCheck":
+        // Can take a moment (a wrong one is answered slowly).
+        let pw = a["password"] as? String ?? ""
+        DispatchQueue.global().async {
+          let ok = MacUnlock.check(password: pw)
+          DispatchQueue.main.async { result(ok) }
+        }
+      case "unlockConfigure":
+        result(MacUnlock.shared.configure(a["config"] as? String ?? ""))
+      case "unlockRemove":
+        MacUnlock.shared.remove()
         result(nil)
       case "idleSeconds":
         // kCGAnyInputEventType

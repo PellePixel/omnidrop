@@ -56,6 +56,7 @@ class MainActivity : FlutterFragmentActivity() {
             }
         }
         preferLocalWifi()
+        UnlockService.update(this)
         // Camera (document scanner), NFC and fingerprint for the computers.
         // Unlocking a computer's sign-in screen with the fingerprint.
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "omnidrop/unlock")
@@ -255,6 +256,17 @@ class MainActivity : FlutterFragmentActivity() {
         return mapOf("ssid" to c?.SSID, "password" to c?.preSharedKey, "wpa3Only" to false)
     }
 
+    override fun onStart() {
+        super.onStart()
+        visible = true
+        if (Unlock.computers(this) > 0) UnlockService.askPermissions(this)
+    }
+
+    override fun onStop() {
+        visible = false
+        super.onStop()
+    }
+
     override fun onDestroy() {
         stopHotspot()
         val cm = getSystemService(ConnectivityManager::class.java)
@@ -327,6 +339,10 @@ class MainActivity : FlutterFragmentActivity() {
 
     companion object {
         private const val REQ_HOTSPOT = 4782
+
+        /** Someone is looking at OmniDrop: it may open a question itself. */
+        var visible = false
+            private set
     }
 
     @Deprecated("Activity results for the document scanner")

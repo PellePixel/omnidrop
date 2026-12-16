@@ -13,7 +13,6 @@
 #include <emmintrin.h>
 
 #include <algorithm>
-#include <atomic>
 #include <cstdlib>
 #include <cstring>
 
@@ -215,7 +214,6 @@ bool H264Available() {
 H264Encoder::~H264Encoder() { Release(); }
 
 void H264Encoder::Release() {
-  hw_.reset();
   if (mft_) {
     mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
     mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
@@ -226,26 +224,10 @@ void H264Encoder::Release() {
   header_.clear();
 }
 
-// The graphics card's encoder failed while in use: not again this run.
-static std::atomic<int> g_hw_failures{0};
-
-bool H264Encoder::Init(int w, int h, int bitrate, bool allow_hw) {
+bool H264Encoder::Init(int w, int h, int bitrate) {
   Release();
   StartMF();
   if (w < 16 || h < 16 || (w & 1) || (h & 1)) return false;
-  if (allow_hw && g_hw_failures < 3) {
-    auto hw = std::make_unique<HwEncoder>();
-    if (hw->Init(w, h, 60, bitrate)) {
-      hw_ = std::move(hw);
-      w_ = w;
-      h_ = h;
-      rate_ = bitrate;
-      nv12_.resize(static_cast<size_t>(w) * h * 3 / 2);
-      start_ = std::chrono::steady_clock::now();
-      last_time_ = -1;
-      return true;
-    }
-  }
   if (FAILED(CoCreateInstance(CLSID_CMSH264EncoderMFT, nullptr,
                               CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mft_)))) {
     return false;
@@ -313,7 +295,6 @@ bool H264Encoder::Init(int w, int h, int bitrate, bool allow_hw) {
 void H264Encoder::SetBitrate(int bitrate) {
   if (std::abs(bitrate - rate_) <= rate_ / 20) return;
   rate_ = bitrate;
-  if (hw_) return hw_->SetBitrate(bitrate);
   SetU32(api_, CODECAPI_AVEncCommonMeanBitRate, static_cast<ULONG>(bitrate));
 }
 
@@ -321,7 +302,7 @@ bool H264Encoder::Encode(const uint8_t* bgra, int stride, bool key,
                          std::vector<uint8_t>* out, bool* whole) {
   out->clear();
   *whole = false;
-  if (!ready()) return false;
+  if (!mft_) return false;
   BgraToNv12(bgra, stride, w_, h_, nv12_.data());
   // Real time stamps (100 ns), so the bit rate is spread over real time.
   long long t = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -330,16 +311,6 @@ bool H264Encoder::Encode(const uint8_t* bgra, int stride, bool key,
                 10;
   if (t <= last_time_) t = last_time_ + 1;
   last_time_ = t;
-  if (hw_) {
-    if (hw_->Encode(nv12_, t, key, out, whole)) return true;
-    // The card's encoder gave up: the processor takes over, from a whole
-    // picture.
-    g_hw_failures++;
-    out->clear();
-    *whole = false;
-    if (!Init(w_, h_, rate_, false)) return false;
-    return Encode(bgra, stride, true, out, whole);
-  }
   if (key) SetU32(api_, CODECAPI_AVEncVideoForceKeyFrame, 1);
   IMFSample* s = SampleOf(nv12_.data(), nv12_.size());
   if (!s) return false;

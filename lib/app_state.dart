@@ -39,7 +39,6 @@ class AppState {
   bool automation = false;
 
   /// Phone: answers computers' sign-in screens (Lås upp med telefonen).
-  final phoneUnlock = PhoneUnlock();
   Automation? _automation;
 
   Future<void> setAutomation(bool on) async {
@@ -320,7 +319,6 @@ class AppState {
       // A phone confirms what a computer asks with the fingerprint.
       if (PhoneUnlock.supported) {
         k.storeUnlockKey = PhoneUnlock.store;
-        unawaited(phoneUnlock.start());
       }
       if (Sensors.supported) {
         k.confirmWithOwner = (from, title, detail) => Sensors.confirm(

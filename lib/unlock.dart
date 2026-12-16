@@ -1,9 +1,8 @@
-// "Lås upp med telefonen": the Windows sign-in screen asks the paired phone,
+// "Lås upp med telefonen": the sign-in screen asks the paired phone,
 // the owner confirms with the fingerprint. Protocol and storage:
 // windows/runner/unlock_crypto.h; tile: unlock_provider.cpp; phone:
-// android/.../Unlock.kt. The Windows password is kept only encrypted with a
+// android/.../Unlock.kt. The password is kept only encrypted with a
 // key K that lives on the phone, behind its fingerprint.
-import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -14,66 +13,11 @@ import 'package:flutter/services.dart';
 import 'core/kvm.dart';
 import 'core/win_scripts.dart';
 
-const kUnlockPort = 47823;
-
-/// Phone side: keeps the keys and answers sign-in screens.
+/// Phone side: keeps the keys. The questions themselves are heard and shown
+/// by android/.../UnlockService.kt, also when the app isn't open.
 class PhoneUnlock {
   static const _ch = MethodChannel('omnidrop/unlock');
   static bool get supported => Platform.isAndroid;
-
-  RawDatagramSocket? _sock;
-  final _seen = <String>{};
-  bool _asking = false;
-
-  /// Listens for sign-in screens asking (while the app runs).
-  Future<void> start() async {
-    if (!supported || _sock != null) return;
-    try {
-      _sock = await RawDatagramSocket.bind(
-        InternetAddress.anyIPv4,
-        kUnlockPort,
-        reuseAddress: true,
-      );
-    } on Object {
-      return;
-    }
-    _sock!.listen((e) {
-      if (e != RawSocketEvent.read) return;
-      final dg = _sock?.receive();
-      if (dg == null || dg.data.length > 4096) return;
-      unawaited(_onRequest(dg));
-    });
-  }
-
-  Future<void> _onRequest(Datagram dg) async {
-    Map<String, dynamic> m;
-    try {
-      m = jsonDecode(utf8.decode(dg.data)) as Map<String, dynamic>;
-    } on Object {
-      return;
-    }
-    final n = m['n'];
-    if (m['t'] != 'unlock?' || n is! String) return;
-    // It repeats the question every few seconds: answer it once.
-    if (_asking || !_seen.add(n)) return;
-    if (_seen.length > 100) _seen.remove(_seen.first);
-    _asking = true;
-    try {
-      final answer = await _ch.invokeMethod<String>('answer', {
-        'request': utf8.decode(dg.data),
-      });
-      if (answer != null) {
-        for (var i = 0; i < 3; i++) {
-          _sock?.send(utf8.encode(answer), dg.address, dg.port);
-          await Future<void>.delayed(const Duration(milliseconds: 150));
-        }
-      }
-    } on Object {
-      // not ours
-    } finally {
-      _asking = false;
-    }
-  }
 
   /// Setup from a computer: keep its key behind the owner's fingerprint.
   static Future<bool> store(String pc, String name, String k, String rk) async {
@@ -91,13 +35,17 @@ class PhoneUnlock {
   }
 }
 
-/// Windows side: sets the tile up (and removes it).
-class WindowsUnlock {
+/// Computer side: sets it up (and removes it). Windows: a tile on the
+/// sign-in screen. Mac: macos/Runner/MacUnlock.swift.
+class ComputerUnlock {
   static const _input = MethodChannel('omnidrop/input');
-  static bool get supported => Platform.isWindows;
+  static bool get supported => Platform.isWindows || Platform.isMacOS;
 
   static File get _marker => File(
-    '${Platform.environment['APPDATA']}\\se.omnidrop\\omnidrop\\unlock-phone.txt',
+    Platform.isMacOS
+        ? '${Platform.environment['HOME']}/Library/Application Support/'
+              'se.omnidrop.omnidrop/unlock-phone.txt'
+        : '${Platform.environment['APPDATA']}\\se.omnidrop\\omnidrop\\unlock-phone.txt',
   );
 
   /// The phone it is set up with (its name), or null.
@@ -119,14 +67,23 @@ class WindowsUnlock {
   ) async {
     final user = Platform.environment['USERNAME'] ?? '';
     final domain = Platform.environment['USERDOMAIN'] ?? '';
-    final err = await _input.invokeMethod<int>('checkPassword', {
-      'user': user,
-      'domain': domain,
-      'password': password,
-    });
+    if (Platform.isMacOS) {
+      final ok = await _input.invokeMethod<bool>('unlockCheck', {
+        'password': password,
+      });
+      if (ok != true) return 'Fel lösenord (det du loggar in på Macen med)';
+    }
+    final err = Platform.isMacOS
+        ? 0
+        : await _input.invokeMethod<int>('checkPassword', {
+            'user': user,
+            'domain': domain,
+            'password': password,
+          });
     if (err != 0) {
       return err == 1326
-          ? 'Fel lösenord (det du loggar in i Windows med, inte PIN-koden)'
+          ? 'Fel lösenord. Det är lösenordet till ditt Microsoft-konto (eller '
+                'Windows-kontot om du inte har något), inte PIN-koden.'
           : 'Windows godtog inte lösenordet (fel $err)';
     }
     final rnd = Random.secure();
@@ -159,10 +116,17 @@ class WindowsUnlock {
       'pw': base64Encode(blob),
       'phones': [?phoneAddr],
     });
-    final dir = File(Platform.resolvedExecutable).parent.path;
-    await _elevated(
-      WinScripts.unlockInstall('$dir\\omnidrop_unlock.dll', config),
-    );
+    if (Platform.isMacOS) {
+      final ok = await _input.invokeMethod<bool>('unlockConfigure', {
+        'config': config,
+      });
+      if (ok != true) return 'Kunde inte spara';
+    } else {
+      final dir = File(Platform.resolvedExecutable).parent.path;
+      await _elevated(
+        WinScripts.unlockInstall('$dir\\omnidrop_unlock.dll', config),
+      );
+    }
     final name = kvm.pairs[phoneId]?.name ?? 'telefonen';
     try {
       _marker.writeAsStringSync(name);
@@ -173,7 +137,9 @@ class WindowsUnlock {
   }
 
   static Future<void> remove() async {
-    await _elevated(WinScripts.unlockUninstall);
+    Platform.isMacOS
+        ? await _input.invokeMethod<void>('unlockRemove')
+        : await _elevated(WinScripts.unlockUninstall);
     try {
       _marker.deleteSync();
     } on Object {

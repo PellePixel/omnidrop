@@ -149,8 +149,28 @@ std::vector<VddDevice> VddDevices() {
   return out;
 }
 
+// Windows puts the cursor in the middle of the main screen whenever the
+// displays change: back to where the user had it.
+class KeepCursor {
+ public:
+  KeepCursor() { ok_ = GetCursorPos(&at_) != FALSE; }
+  ~KeepCursor() {
+    POINT now;
+    if (!ok_ || !GetCursorPos(&now)) return;
+    if (now.x == at_.x && now.y == at_.y) return;
+    if (MonitorFromPoint(at_, MONITOR_DEFAULTTONULL)) SetCursorPos(at_.x, at_.y);
+  }
+  KeepCursor(const KeepCursor&) = delete;
+  KeepCursor& operator=(const KeepCursor&) = delete;
+
+ private:
+  POINT at_{};
+  bool ok_ = false;
+};
+
 // Makes a driver output part of the desktop, to the right of everything.
 bool AttachVdd(const std::wstring& dev) {
+  KeepCursor keep;
   DEVMODEW dm{};
   dm.dmSize = sizeof(dm);
   if (!EnumDisplaySettingsW(dev.c_str(), ENUM_REGISTRY_SETTINGS, &dm) ||
@@ -177,6 +197,7 @@ bool AttachVdd(const std::wstring& dev) {
 // the real screens. Left on, it is a screen nobody sees that swallows the
 // cursor and windows.
 void DetachVdd(const std::wstring& dev) {
+  KeepCursor keep;
   DEVMODEW dm{};
   dm.dmSize = sizeof(dm);
   dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
@@ -1423,6 +1444,13 @@ bool InputController::OnRemoteMouse(WPARAM msg, const MSLLHOOKSTRUCT* m) {
           if (!near_park && GetTickCount64() - park_time_ < 200) break;
           await_park_ = false;
         }
+        // The motion is counted from where the cursor really is. Moved by
+        // something else (Windows centres it when the displays change), a
+        // stale position would add the same big jump to every movement.
+        POINT cur;
+        if (GetCursorPos(&cur) && (cur.x != park.x || cur.y != park.y)) {
+          park_ = park = cur;
+        }
       }
       const double dx = (m->pt.x - park.x) / scale;
       const double dy = (m->pt.y - park.y) / scale;
@@ -1768,6 +1796,7 @@ std::wstring InputController::VirtualDeviceW() const {
 
 // Sets the stand-in monitor's resolution, if the driver offers that mode.
 bool InputController::SizeVirtual(DWORD w, DWORD h) {
+  KeepCursor keep;
   const std::wstring dev = VirtualDeviceW();
   if (dev.empty() || w == 0 || h == 0) return false;
   DEVMODEW cur{};
@@ -1858,6 +1887,7 @@ bool SetMonitorScale(const std::wstring& gdi, UINT32 percent) {
 }  // namespace
 
 void InputController::SizeVirtualSharp(DWORD w, DWORD h, bool sharp) {
+  KeepCursor keep;
   // Twice the pixels at 200 %: windows dragged there are drawn sharp for a
   // retina screen, and still take the other computer's size in the layout.
   if (sharp && SizeVirtual(w * 2, h * 2)) {
@@ -1878,6 +1908,7 @@ void InputController::SizeVirtualSharp(DWORD w, DWORD h, bool sharp) {
 std::string InputController::ExtendStart(const std::string& id, int w,
                                          int h, double dpr) {
   if (w < 200 || h < 200) return "badsize";
+  KeepCursor keep;
   ExtendStop(id);
   // A driver monitor that is neither the mouse-sharing stand-in nor
   // another device's extended screen.
@@ -2046,6 +2077,7 @@ bool InputController::PlaceVirtual(LONG x, LONG y) {
 }
 
 bool InputController::PlaceDevice(const std::wstring& dev, LONG x, LONG y) {
+  KeepCursor keep;
   if (dev.empty()) return false;
   DEVMODEW dm{};
   dm.dmSize = sizeof(dm);

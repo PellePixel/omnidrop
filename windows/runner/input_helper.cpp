@@ -100,6 +100,10 @@ bool ReadAll(HANDLE h, void* p, DWORD n) {
 }  // namespace
 
 int APIENTRY wWinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ wchar_t*, _In_ int) {
+  // Positions come in real pixels. Without this Windows takes them for
+  // points of a desktop it has scaled for us, and with a 200 % monitor the
+  // cursor lands somewhere else entirely.
+  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   HANDLE once = CreateMutexW(nullptr, TRUE, L"Local\\se.omnidrop.input-helper");
   if (once && GetLastError() == ERROR_ALREADY_EXISTS) return 0;
   const std::wstring allowed = AllowedClient();

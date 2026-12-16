@@ -142,6 +142,7 @@ final class InputController {
   /// The window under the cursor when the button went down (a drag of it
   /// towards another computer needs that computer's stand-in display).
   private var pressed: (id: Int, rect: CGRect)?
+  private var pressedAt = CGPoint.zero
   private var standInAskedAt: TimeInterval = 0
   private var escTimes: [TimeInterval] = []
   private var pendingDX = 0.0
@@ -415,7 +416,10 @@ final class InputController {
   }
 
   private func notePressed(at p: CGPoint) {
-    locked { pressed = nil }
+    locked {
+      pressed = nil
+      pressedAt = p
+    }
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       let w = Self.windowAt(p)
       self?.locked { self?.pressed = w }
@@ -777,7 +781,39 @@ final class InputController {
         self?.sharpenStandIns()
       }
     }
+    keepUnderCursor(30)
     return !virtualIDs.isEmpty
+  }
+
+  /// New displays in the middle of a drag: macOS moves the dragged window
+  /// back onto the screen it was on, away from the cursor. Put it back
+  /// under the cursor for as long as the displays settle.
+  private func keepUnderCursor(_ times: Int) {
+    guard times > 0, let (w, at) = locked({ pressed.map { ($0, pressedAt) } }),
+      heldButtons.contains(0)
+        || CGEventSource.buttonState(.hidSystemState, button: .left)
+        || CGEventSource.buttonState(.combinedSessionState, button: .left)
+    else { return }
+    if let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(w.id))
+      as? [[String: Any]],
+      let bd = info.first?[kCGWindowBounds as String] as? NSDictionary,
+      let r = CGRect(dictionaryRepresentation: bd as CFDictionary),
+      let c = CGEvent(source: nil)?.location
+    {
+      let want = CGPoint(x: c.x + w.rect.minX - at.x, y: c.y + w.rect.minY - at.y)
+      let moved = hypot(r.minX - w.rect.minX, r.minY - w.rect.minY) > 4
+      if moved, hypot(r.minX - want.x, r.minY - want.y) > 60,
+        let (ax, _) = axWindow(id: w.id)
+      {
+        var p = want
+        if let v = AXValueCreate(.cgPoint, &p) {
+          AXUIElementSetAttributeValue(ax, kAXPositionAttribute as CFString, v)
+        }
+      }
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+      self?.keepUnderCursor(times - 1)
+    }
   }
 
   private func sharpenStandIns() {

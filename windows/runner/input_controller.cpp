@@ -444,6 +444,14 @@ void InputController::HandleCall(
     }
     result->Success(EncodableValue(true));
     OnDisplayChange();
+    // Left on a screen nobody sees: back where it can be found.
+    POINT at;
+    RECT vr;
+    if (!remote_ && GetCursorPos(&at) && CachedVirtualRect(&vr) &&
+        PtInRect(&vr, at)) {
+      const POINT back = Inside(at);
+      SetCursorPos(back.x, back.y);
+    }
   } else if (name == "arm") {
     std::vector<RECT> rects;
     if (a) {

@@ -802,6 +802,7 @@ class KvmService {
   final _proxyRect = <String, (List<double>, String)>{};
   bool get peersShowingWindows => _proxies.isNotEmpty;
   bool _scanBusy = false;
+  bool _strandedChecked = false;
 
   /// [peerId]'s point for a point of ours inside its placed rectangle.
   List<double> _toPeerRect(String peerId, List<double> r) {
@@ -841,6 +842,16 @@ class KvmService {
       final found = nativeReady && virtualScreens.isNotEmpty
           ? await backend.standInWindows()
           : const <Map<String, dynamic>>[];
+      if (myOs == 'windows' && !_strandedChecked && virtualScreens.isNotEmpty) {
+        // Windows there when we have only just started were not put there
+        // by anyone now: they were lost on it earlier. Home with them.
+        _strandedChecked = true;
+        for (final w in found) {
+          _log('fönstret "${w['title']}" hade hamnat utanför – tas hem');
+          await backend.bringBackWindow((w['id'] as num).toInt());
+        }
+        if (found.isNotEmpty) return;
+      }
       final seen = <int>{};
       for (final w in found) {
         final id = (w['id'] as num).toInt();

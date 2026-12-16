@@ -1,5 +1,7 @@
 #include "proxy_window.h"
 
+#include <atomic>
+#include <climits>
 #include <cstdlib>
 
 #include <dwmapi.h>
@@ -285,7 +287,32 @@ LRESULT CALLBACK ProxyWindows::WndProc(HWND hwnd, UINT msg, WPARAM wp,
   return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-void ProxyWindows::Pointer(Proxy* p, LPARAM lp) {
+namespace {
+// Where the cursor was when a copy last said so, or when another computer
+// put it somewhere.
+std::atomic<LONG> g_seen_x{LONG_MIN}, g_seen_y{LONG_MIN};
+}  // namespace
+
+void ProxyWindows::CursorPutAt(POINT p) {
+  g_seen_x = p.x;
+  g_seen_y = p.y;
+}
+
+void ProxyWindows::Pointer(Proxy* p, LPARAM lp, bool real) {
+  // Windows also says "the mouse moved" when a window moves, opens or
+  // closes under a cursor that lies still. Sent on, that would pull the
+  // other computer's cursor back here again and again.
+  POINT at;
+  if (!GetCursorPos(&at)) return;
+  const bool same = at.x == g_seen_x && at.y == g_seen_y;
+  g_seen_x = at.x;
+  g_seen_y = at.y;
+  if (!real) {
+    LASTINPUTINFO li{sizeof(li)};
+    const bool quiet =
+        GetLastInputInfo(&li) && GetTickCount() - li.dwTime > 250;
+    if (same || quiet) return;
+  }
   RECT c;
   GetClientRect(p->hwnd, &c);
   // Relative to the picture as drawn (fitted into this window).
@@ -306,7 +333,7 @@ void ProxyWindows::Button(Proxy* p, LPARAM lp, int b, bool down) {
   } else {
     ReleaseCapture();
   }
-  Pointer(p, lp);
+  Pointer(p, lp, true);
   emit_(EncodableMap{{EncodableValue("t"), EncodableValue("wev")},
                      {EncodableValue("key"), EncodableValue(p->key)},
                      {EncodableValue("k"), EncodableValue("btn")},

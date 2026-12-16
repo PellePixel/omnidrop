@@ -111,8 +111,28 @@ class FakeBackend implements InputBackend {
   Future<void> stopCapture({String? ext}) async =>
       calls.add(ext != null ? 'stopCapture $ext' : 'stopCapture');
   @override
-  Future<void> pointTo(double x, double y, {bool anywhere = false}) async =>
-      calls.add('pointTo ${x.round()},${y.round()}${anywhere ? ' any' : ''}');
+  Future<bool> pointTo(
+    double x,
+    double y, {
+    bool anywhere = false,
+    bool window = false,
+  }) async {
+    calls.add('pointTo ${x.round()},${y.round()}${anywhere ? ' any' : ''}');
+    return !ownMouse;
+  }
+
+  /// This computer's own mouse is being used (set by the test).
+  bool ownMouse = false;
+  @override
+  Future<void> pointBy(
+    double dx,
+    double dy, {
+    String? ext,
+    bool home = false,
+  }) async => calls.add('pointBy ${dx.round()},${dy.round()} $ext');
+  @override
+  Future<void> placeExtended(String id, double x, double y) async =>
+      calls.add('placeExtended $id ${x.round()},${y.round()}');
 
   /// Windows lying on the stand-in display (set by the test).
   List<Map<String, dynamic>> windows = [];
@@ -711,6 +731,13 @@ Future<void> main() async {
     'skärmen skapas innan den fångas',
   );
   check(a.extendedBy.contains('bbb'), 'Macen vet vem som är utökad skärm');
+  // The device's screen as a touchpad: relative, also on that extra screen.
+  check(b.peer('aaa').touchpad, 'Macen kan ta emot styrplattan');
+  b.viewMove('aaa', 12, -7, home: true);
+  await until(
+    () => ma.calls.contains('pointBy 12,-7 bbb'),
+    'styrplattan flyttar pekaren från där den är',
+  );
   b.peer('aaa').frame = null;
   ma.fire({
     't': 'frame',
@@ -838,6 +865,19 @@ Future<void> main() async {
     () => ma.calls.contains('pointTo $ex,$ey any'),
     'fönstret kan inte styra något utanför sig självt',
   );
+  // Two cursors never pull at each other: the Mac's own mouse is in use.
+  ma.calls.clear();
+  ma.ownMouse = true;
+  mb.fire({'t': 'wev', 'key': 'aaa|42', 'k': 'ptr', 'fx': 0.2, 'fy': 0.2});
+  mb.fire({'t': 'wev', 'key': 'aaa|42', 'k': 'btn', 'b': 1, 'd': true});
+  mb.fire({'t': 'wev', 'key': 'aaa|42', 'k': 'btn', 'b': 1, 'd': false});
+  await until(() => ma.calls.isNotEmpty, 'läget kommer fram');
+  await Future<void>.delayed(const Duration(milliseconds: 200));
+  check(
+    !ma.calls.any((c) => c.startsWith('button')),
+    'inget klick där Macens egen mus råkar vara',
+  );
+  ma.ownMouse = false;
   // Its copy dragged on the PC: the real window on the Mac goes to the
   // same place (here: dropped where it already was, so the same spot).
   final shown = mb.calls

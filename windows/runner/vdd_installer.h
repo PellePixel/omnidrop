@@ -11,7 +11,7 @@
 //
 // The install/uninstall functions need administrator rights. The app runs
 // them by relaunching itself elevated (see RunElevated) with
-// "--install-vdd W H" or "--uninstall-vdd".
+// "--install-vdd W H [monitors [WxH ...]]" or "--uninstall-vdd".
 
 namespace vdd {
 
@@ -22,6 +22,10 @@ constexpr int kRebootNeeded = 2;
 
 // True if the virtual display device exists on this PC.
 bool IsInstalled();
+
+// The installed driver is set up with fewer than [count] monitors, or lacks
+// one of [sizes] ("1560x720 ...").
+bool Outdated(int count, const std::string& sizes);
 
 // Handles "--install-vdd" / "--uninstall-vdd". Returns -1 if the command line
 // is not one of ours, otherwise the exit code to return from wWinMain.

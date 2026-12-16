@@ -198,7 +198,11 @@ class _KvmPageState extends State<KvmPage> {
       if (kvm.controller == p.id) return 'Styr den här datorn';
       if (st.connected && !KvmService.isComputer(p.os)) {
         return kvm.extendedBy.contains(p.id)
-            ? 'Extra skärm – placera den i systemets skärminställningar'
+            ? Platform.isWindows
+                  ? 'Extra skärm – heter "VDD by MTT" i Windows '
+                        'skärminställningar'
+                  : 'Extra skärm – heter "OmniDrop – ${p.name}" i '
+                        'skärminställningarna'
             : 'Ansluten';
       }
       if (st.connected) {
@@ -362,6 +366,18 @@ class _KvmPageState extends State<KvmPage> {
             rect: kvm.pairs[id]!.rect!,
           ),
     ];
+    // Phones that are extra screens: real displays of this computer.
+    final phones = [
+      for (final id in on)
+        if (kvm.extendedBy.contains(id) && kvm.peer(id).extRect != null)
+          _PeerView(
+            id: id,
+            label: name(id),
+            screens: [kvm.peer(id).extRect!],
+            rect: kvm.peer(id).extRect!,
+            extra: true,
+          ),
+    ];
     return [
       for (final p in notReady)
         Card(
@@ -395,20 +411,26 @@ class _KvmPageState extends State<KvmPage> {
           'dators skärm och vara extra skärm, men musen går inte över till dem.',
           style: TextStyle(color: cs.onSurfaceVariant),
         ),
-      if (on.any(computer)) ...[
+      if (on.any(computer) || phones.isNotEmpty) ...[
         Text(
-          'Dra datorerna dit de står. Musen går över där skärmarna möts'
+          'Dra enheterna dit de står. Musen går över där skärmarna möts'
           '${kvm.virtualMode && !Platform.isMacOS ? ' – samma placering syns i systemets skärminställningar' : ''}:',
           style: TextStyle(color: cs.onSurfaceVariant),
         ),
         const SizedBox(height: 8),
         _Arrangement(
           mine: kvm.myScreens,
-          peers: views,
+          peers: [...views, ...phones],
           myLabel: widget.app.name,
-          onRect: kvm.setRect,
+          onRect: (id, r) => phones.any((p) => p.id == id)
+              ? kvm.placeExtended(id, r[0], r[1])
+              : kvm.setRect(id, r),
         ),
         const SizedBox(height: 16),
+        if (Platform.isWindows && phones.isNotEmpty)
+          _PhoneScreensCard(kvm: kvm, input: widget.app.input),
+      ],
+      if (on.any(computer)) ...[
         _VirtualCard(kvm: kvm, input: widget.app.input),
         const SizedBox(height: 16),
         _DisksCard(kvm: kvm, on: on.where(computer).toList()),
@@ -429,7 +451,9 @@ class _PeerView {
     required this.label,
     required this.screens,
     required this.rect,
+    this.extra = false,
   });
+  final bool extra; // a phone, shown as a screen of this computer
   final String id;
   final String label;
   final List<List<double>> screens; // in its own coordinates
@@ -650,7 +674,10 @@ class _ArrangementState extends State<_Arrangement> {
               for (var i = 0; i < widget.peers.length; i++)
                 ...() {
                   final v = widget.peers[i];
-                  final (fill, border, text) = palette[i % palette.length];
+                  // A phone is a screen of this computer: same colour.
+                  final (fill, border, text) = v.extra
+                      ? (cs.primaryContainer, cs.primary, cs.onPrimaryContainer)
+                      : palette[i % palette.length];
                   final at = placedOf(v);
                   final rs = _screensAt(v, at);
                   return [
@@ -721,6 +748,108 @@ class _ArrangementState extends State<_Arrangement> {
 }
 
 /// Lets the other computer show up as a real display in the OS settings.
+/// What the Windows display driver must offer for the linked devices: one
+/// monitor for a computer plus one per phone, in the phones' own shape.
+({int count, List<String> sizes}) _vddWants(KvmService kvm) {
+  final sizes = <String>{'1560x720', '1600x720'};
+  for (final id in kvm.extendedBy) {
+    final e = kvm.peer(id).extendsUs;
+    final w = (e?['w'] as num?)?.toDouble() ?? 0;
+    final h = (e?['h'] as num?)?.toDouble() ?? 0;
+    final k = ((e?['dpr'] as num?)?.toDouble() ?? 1).clamp(1.0, 1.5);
+    if (w < 200 || h < 200) continue;
+    sizes.add('${(w / k).round() & ~1}x${(h / k).round() & ~1}');
+  }
+  final phones = kvm.pairs.values
+      .where((p) => !KvmService.isComputer(p.os))
+      .length;
+  return (count: (1 + phones).clamp(2, kMaxPeers + 1), sizes: sizes.toList());
+}
+
+/// Windows: the phones' screens can't have the right shape (or share a
+/// single monitor with the mouse sharing) until the driver is set up for it.
+class _PhoneScreensCard extends StatefulWidget {
+  const _PhoneScreensCard({required this.kvm, required this.input});
+  final KvmService kvm;
+  final ChannelInputBackend? input;
+
+  @override
+  State<_PhoneScreensCard> createState() => _PhoneScreensCardState();
+}
+
+class _PhoneScreensCardState extends State<_PhoneScreensCard> {
+  bool _needed = false;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_check());
+  }
+
+  Future<void> _check() async {
+    final w = _vddWants(widget.kvm);
+    final n = await widget.input?.vddOutdated(w.count, w.sizes) ?? false;
+    if (mounted) setState(() => _needed = n);
+  }
+
+  Future<void> _setUp() async {
+    final input = widget.input;
+    if (input == null) return;
+    final w = _vddWants(widget.kvm);
+    final screens = widget.kvm.peer(widget.kvm.virtualPeer ?? '').screens;
+    final u = unionOf(screens);
+    setState(() => _busy = true);
+    var code = -1;
+    if (await input.vddInstall(
+      u?[2].round() ?? 0,
+      u?[3].round() ?? 0,
+      count: w.count,
+      sizes: w.sizes,
+    )) {
+      code = await input.vddWait();
+      await Future<void>.delayed(const Duration(seconds: 2));
+      if (widget.kvm.virtualMode) {
+        await widget.kvm.setVirtualMode(
+          true,
+          monitor: widget.kvm.virtualMonitor,
+        );
+      }
+      await widget.kvm.remakeExtended();
+    }
+    await _check();
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (code == 1) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Det gick inte att ställa in skärmarna.')),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!_needed) return const SizedBox.shrink();
+    return Card(
+      child: ListTile(
+        leading: const Icon(Icons.smartphone),
+        title: const Text('Ge telefonen en egen skärm i rätt form'),
+        subtitle: const Text(
+          'Windows behöver ställa in sin virtuella skärm en gång. Skärmarna '
+          'blinkar till.',
+        ),
+        trailing: _busy
+            ? const SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : FilledButton(onPressed: _setUp, child: const Text('Ställ in')),
+      ),
+    );
+  }
+}
+
 class _VirtualCard extends StatefulWidget {
   const _VirtualCard({required this.kvm, required this.input});
   final KvmService kvm;
@@ -766,7 +895,13 @@ class _VirtualCardState extends State<_VirtualCard> {
     }
     setState(() => _installing = 'Godkänn i Windows-rutorna som dyker upp…');
     try {
-      if (!await input.vddInstall(w.round(), h.round())) {
+      final wants = _vddWants(widget.kvm);
+      if (!await input.vddInstall(
+        w.round(),
+        h.round(),
+        count: wants.count,
+        sizes: wants.sizes,
+      )) {
         if (mounted) setState(() => _installing = null);
         return; // UAC declined
       }

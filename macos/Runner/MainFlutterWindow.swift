@@ -130,6 +130,14 @@ final class InputController {
   /// (keyed by that device's id).
   private var extDisplays: [String: CGVirtualDisplay] = [:]
   private var extSerial: UInt32 = 0
+  /// Extra screens with a place of their own (remembered or dragged there).
+  private var extPlaced = Set<CGDirectDisplayID>()
+  /// When this Mac's own mouse last moved its own cursor.
+  private var ownMoveAt: TimeInterval = 0
+  /// Windows found through Accessibility before. macOS leaves windows out of
+  /// an app's list now and then (on another space, or a busy app).
+  private var axKnown: [Int: AXUIElement] = [:]
+  private var axNote = ""
   private var remote = false
   private var cursorHidden = false
   /// The event tap runs on a thread of its own: every mouse move and key of
@@ -278,9 +286,22 @@ final class InputController {
         }
         result(nil)
       case "pointTo":
-        self.injectPoint(
-          CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0),
-          anywhere: a["any"] as? Bool ?? false)
+        result(
+          self.injectPoint(
+            CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0),
+            anywhere: a["any"] as? Bool ?? false, window: a["win"] as? Bool ?? false))
+      case "pointBy":
+        self.injectPointBy(
+          dx: a["dx"] as? Double ?? 0, dy: a["dy"] as? Double ?? 0,
+          ext: a["ext"] as? String ?? "", home: a["home"] as? Bool ?? false)
+        result(nil)
+      case "placeExtended":
+        if let d = self.extDisplays[a["id"] as? String ?? ""] {
+          self.extPlaced.insert(d.displayID)  // no longer put below by itself
+          self.place(
+            d.displayID, at: CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0))
+          self.emit(["t": "screens"])
+        }
         result(nil)
       case "unlockCheck":
         // Can take a moment (a wrong one is answered slowly).
@@ -518,7 +539,10 @@ final class InputController {
 
     if !remote {
       // Someone moved this Mac's own mouse: our tracked position is stale.
-      if isMove { injPos = nil }
+      if isMove {
+        injPos = nil
+        ownMoveAt = ProcessInfo.processInfo.systemUptime
+      }
       // The cursor never stays on the stand-in display: entering it means
       // crossing to the other computer, otherwise it is pushed back.
       // Dragging (a window) onto the other computer's stand-in display:
@@ -894,7 +918,7 @@ final class InputController {
     for delay in [0.0, 0.5, 1.5] {
       DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
         guard let self = self, self.extDisplays[id]?.displayID == extID else { return }
-        self.placeBelow(extID)
+        if !self.extPlaced.contains(extID) { self.placeBelow(extID) }
         self.ensureRealMain()
       }
     }
@@ -929,7 +953,11 @@ final class InputController {
       let r = CGRect(origin: o, size: me.size).insetBy(dx: 1, dy: 1)
       return !blocked.contains { $0.intersects(r) }
     } ?? candidates[0]
-    if me.origin == want { return }
+    place(id, at: want)
+  }
+
+  private func place(_ id: CGDirectDisplayID, at want: CGPoint) {
+    if CGDisplayBounds(id).origin == want { return }
     var cfg: CGDisplayConfigRef?
     guard CGBeginDisplayConfiguration(&cfg) == .success else { return }
     CGConfigureDisplayOrigin(cfg, id, Int32(want.x), Int32(want.y))
@@ -1089,9 +1117,14 @@ final class InputController {
   }
 
   /// Viewer clicked/moved at an absolute point of our desktop.
-  private func injectPoint(_ want: CGPoint, anywhere: Bool = false) {
+  /// [window]: from a copy of one of our windows; false = ignored because
+  /// this Mac's own mouse is being used. (Two that pull at one cursor make
+  /// it jump back and forth: whoever sits here goes first.)
+  @discardableResult
+  private func injectPoint(_ want: CGPoint, anywhere: Bool = false, window: Bool = false) -> Bool {
     mu.lock()
     defer { mu.unlock() }
+    if window, !remote, ProcessInfo.processInfo.systemUptime - ownMoveAt < 0.5 { return false }
     let p = anywhere ? want : clampToScreens(want)
     let type: CGEventType
     let btn: CGMouseButton
@@ -1106,7 +1139,24 @@ final class InputController {
     }
     injPos = p
     injTime = ProcessInfo.processInfo.systemUptime
+    ProxyView.putAt = p
     post(mouseEvent(type: type, at: p, button: btn))
+    return true
+  }
+
+  /// Relative movement (a phone used as a touchpad): over our own screens
+  /// and the phone's, never onto a stand-in display. With [home], first
+  /// onto the screen of device [ext] if the cursor isn't there.
+  private func injectPointBy(dx: Double, dy: Double, ext: String, home: Bool) {
+    mu.lock()
+    defer { mu.unlock() }
+    var cur = CGEvent(source: nil)?.location ?? .zero
+    if let p = injPos, ProcessInfo.processInfo.systemUptime - injTime < 0.25 { cur = p }
+    if home, let d = extDisplays[ext] {
+      let r = CGDisplayBounds(d.displayID)
+      if !r.isEmpty, !r.contains(cur) { cur = CGPoint(x: r.midX, y: r.midY) }
+    }
+    injectPoint(CGPoint(x: cur.x + dx, y: cur.y + dy))
   }
 
   // MARK: - Windows on the other computer
@@ -1150,6 +1200,7 @@ final class InputController {
     }
     let key = "w\(id)"
     stopCapture(key: key)
+    _ = axWindow(id: id)  // found now: it can be moved later
     let s = ScreenStreamer(
       displayID: 0, windowID: CGWindowID(id), maxWidth: maxWidth, fps: 30,
       codec: codec == "h264" ? codec : nil, density: density
@@ -1189,7 +1240,7 @@ final class InputController {
   /// Returns what happened (for the log).
   private func moveWindow(id: Int, to: CGPoint, size want: CGSize? = nil) -> String {
     guard AXIsProcessTrusted() else { return "ingen behörighet (Hjälpmedel)" }
-    guard let (w, current) = axWindow(id: id) else { return "hittade inte fönstret" }
+    guard let (w, current) = axWindow(id: id) else { return "hittade inte fönstret \(axNote)" }
     var size = current
     // Its copy was snapped, maximized or resized over there: same size here
     // (as far as the app allows).
@@ -1252,11 +1303,33 @@ final class InputController {
       let bd = info[kCGWindowBounds as String] as? NSDictionary,
       let r = CGRect(dictionaryRepresentation: bd as CFDictionary)
     else { return nil }
+    if let w = axKnown[id] {
+      var sv: CFTypeRef?
+      var wid: CGWindowID = 0
+      var size = r.size
+      if _AXUIElementGetWindow(w, &wid) == .success, Int(wid) == id,
+        AXUIElementCopyAttributeValue(w, kAXSizeAttribute as CFString, &sv) == .success,
+        let sAX = sv
+      {
+        AXValueGetValue(sAX as! AXValue, .cgSize, &size)
+        return (w, size)
+      }
+      axKnown[id] = nil
+    }
     let app = AXUIElementCreateApplication(pid)
     var value: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success,
-      let windows = value as? [AXUIElement]
-    else { return nil }
+    let err = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value)
+    var windows = value as? [AXUIElement] ?? []
+    // Not always in the list: the one in use is also given separately.
+    for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+      var one: CFTypeRef?
+      if AXUIElementCopyAttributeValue(app, attr as CFString, &one) == .success, let o = one,
+        CFGetTypeID(o) == AXUIElementGetTypeID()
+      {
+        windows.append(o as! AXUIElement)
+      }
+    }
+    axNote = "(\(err.rawValue), \(windows.count) fönster)"
     // By its window number (exact), else by where it is.
     for w in windows {
       var wid: CGWindowID = 0
@@ -1268,6 +1341,7 @@ final class InputController {
         {
           AXValueGetValue(sAX as! AXValue, .cgSize, &size)
         }
+        axKnown[id] = w
         return (w, size)
       }
     }
@@ -2159,7 +2233,16 @@ final class ProxyView: NSView {
     tracking = t
   }
 
-  private func pointer(_ e: NSEvent) {
+  /// Where another computer last put the cursor (top-left origin): that
+  /// movement is not the user's and is not sent back to it.
+  static var putAt: CGPoint?
+
+  private func pointer(_ e: NSEvent, real: Bool = false) {
+    if !real, let q = Self.putAt, let at = e.cgEvent?.location,
+      abs(q.x - at.x) < 1.5, abs(q.y - at.y) < 1.5
+    {
+      return
+    }
     let p = convert(e.locationInWindow, from: nil)
     guard bounds.width > 0, bounds.height > 0 else { return }
     emit([
@@ -2170,7 +2253,7 @@ final class ProxyView: NSView {
   }
 
   private func button(_ e: NSEvent, _ b: Int, _ down: Bool) {
-    pointer(e)
+    pointer(e, real: true)
     emit(["t": "wev", "key": key, "k": "btn", "b": b, "d": down])
   }
 

@@ -110,7 +110,27 @@ abstract class InputBackend {
   /// Moves the cursor to an absolute desktop point (viewer clicks there).
   /// With [anywhere], also onto the stand-in displays (a window there is
   /// being used from the other computer).
-  Future<void> pointTo(double x, double y, {bool anywhere = false}) async {}
+  /// With [window], it comes from a copy of one of our windows: ignored
+  /// (returns false) while this computer's own mouse is being used.
+  Future<bool> pointTo(
+    double x,
+    double y, {
+    bool anywhere = false,
+    bool window = false,
+  }) async => true;
+
+  /// Moves the cursor from where it is (a phone used as a touchpad), over
+  /// our own screens and the extra screen of device [ext]. With [home],
+  /// first onto that extra screen if it isn't there.
+  Future<void> pointBy(
+    double dx,
+    double dy, {
+    String? ext,
+    bool home = false,
+  }) async {}
+
+  /// Moves the extra screen of device [id] in the system's arrangement.
+  Future<void> placeExtended(String id, double x, double y) async {}
 
   // ---- Windows on the other computer (default: not available) ----
 
@@ -228,6 +248,7 @@ class PairInfo {
     this.rect,
     this.placed = false,
     this.layoutTime = 0,
+    this.screenAt,
   });
 
   factory PairInfo.fromJson(Map<String, dynamic> j) => PairInfo(
@@ -238,6 +259,7 @@ class PairInfo {
     rect: (j['rect'] as List?)?.map((v) => (v as num).toDouble()).toList(),
     placed: j['placed'] as bool? ?? false,
     layoutTime: j['time'] as int? ?? 0,
+    screenAt: (j['at'] as List?)?.map((v) => (v as num).toDouble()).toList(),
   );
 
   final String id;
@@ -260,6 +282,10 @@ class PairInfo {
   /// computers keep the newest valid one.
   int layoutTime;
 
+  /// Where the extra screen shown on this device was last ([x, y] in our
+  /// coordinates), so it comes back there.
+  List<double>? screenAt;
+
   Map<String, dynamic> toJson() => {
     'id': id,
     'name': name,
@@ -268,6 +294,7 @@ class PairInfo {
     'rect': rect,
     'placed': placed,
     'time': layoutTime,
+    if (screenAt != null) 'at': screenAt,
   };
 }
 
@@ -354,6 +381,9 @@ class PeerState {
   /// It answers messages with a receipt (older versions don't).
   bool receipts = false;
 
+  /// It can move its cursor relatively (a phone used as a touchpad).
+  bool touchpad = false;
+
   /// Video formats it can show our windows in (older versions: none).
   List<String> video = const [];
 
@@ -372,6 +402,9 @@ class SharedWindow {
   List<double> remote; // where it shows on [peer]
   String title;
   final flow = FrameFlow();
+
+  /// The last pointer position from its copy was used (see pointTo).
+  bool pointed = true;
 }
 
 /// One picture of another computer's screen.
@@ -696,6 +729,21 @@ class KvmService {
     await link.send({'t': 'extend?'});
   }
 
+  /// Moves the extra screen shown on [peerId] (dragged in our arrangement).
+  Future<void> placeExtended(String peerId, double x, double y) =>
+      backend.placeExtended(peerId, x, y);
+
+  /// Makes the extra screens anew (the display driver was set up again).
+  Future<void> remakeExtended() async {
+    for (final id in extendedBy) {
+      if (_captures.remove(id)) await backend.stopCapture(ext: id);
+      _keptDisplays.remove(id);
+      await backend.extendStop(id);
+      peer(id).extRect = null;
+    }
+    await _updateCapture();
+  }
+
   /// Stops [peerId] being our extended screen.
   Future<void> endExtend(String peerId) async {
     final p = peer(peerId);
@@ -756,6 +804,15 @@ class KvmService {
   /// buttons, wheel and keys (as USB HID usages).
   Future<void> viewPointer(String peerId, double x, double y) =>
       peer(peerId).link?.send({'t': 'vptr', 'x': x, 'y': y}) ?? Future.value();
+  Future<void> viewMove(
+    String peerId,
+    double dx,
+    double dy, {
+    bool home = false,
+  }) =>
+      peer(peerId).link
+          ?.send({'t': 'vrel', 'dx': dx, 'dy': dy, if (home) 'home': true}) ??
+      Future.value();
   Future<void> viewButton(String peerId, int b, bool down) =>
       peer(peerId).link?.send({'t': 'vbtn', 'b': b, 'd': down}) ??
       Future.value();
@@ -1128,6 +1185,13 @@ class KvmService {
     final id = int.tryParse(key.substring(bar + 1));
     final link = peer(from).link;
     if (id == null || link == null) return;
+    // Our mouse is over on another computer: nobody is using the copy here.
+    // What it says then (our parked cursor, or one that computer moved)
+    // would only pull that computer's cursor away from the user.
+    if (role == KvmRole.controlling &&
+        const {'ptr', 'btn', 'wheel'}.contains(e['k'])) {
+      return;
+    }
     switch (e['k']) {
       case 'whole':
         await link.send({'t': 'wkey?', 'id': id});
@@ -1250,17 +1314,29 @@ class KvmService {
       case 'wptr':
         final w = shared[id];
         if (w == null || w.peer != from) return;
+        // Another computer's mouse is moving our cursor already: two that
+        // pull at it make it jump back and forth.
+        if (role == KvmRole.controlled) {
+          w.pointed = false;
+          return;
+        }
         // Only inside that window: never anywhere else on our desktop.
         final fx = (m['fx'] as num).toDouble().clamp(0.0, 1.0);
         final fy = (m['fy'] as num).toDouble().clamp(0.0, 1.0);
-        await backend.pointTo(
+        w.pointed = await backend.pointTo(
           w.local[0] + fx * (w.local[2] - 1),
           w.local[1] + fy * (w.local[3] - 1),
           anywhere: true,
+          window: true,
         );
       case 'wbtn':
-        if (shared[id]?.peer == from) {
-          await _press(peer(from), m['b'] as int, m['d'] as bool, window: true);
+        final w = shared[id];
+        if (w != null && w.peer == from) {
+          final down = m['d'] == true;
+          // Never click where our own mouse happens to be.
+          if (down && !w.pointed) return;
+          if (!down && !peer(from).heldWinButtons.contains(m['b'])) return;
+          await _press(peer(from), m['b'] as int, down, window: true);
         }
       case 'wwheel':
         if (shared[id]?.peer == from) {
@@ -1418,11 +1494,23 @@ class KvmService {
           await _fail([key], err);
           continue;
         }
+        final at = pairs[key]?.screenAt;
+        if (!reuse && at != null && at.length == 2) {
+          await backend.placeExtended(key, at[0], at[1]);
+        }
         _log('${_name(key)} är utökad skärm (${w}x$h)');
       }
       _captures.add(key);
     }
     _notify();
+  }
+
+  static bool _same(List<double>? a, List<double> b) {
+    if (a == null || a.length != b.length) return false;
+    for (var i = 0; i < b.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
   }
 
   /// Sends a captured picture to everyone watching who is ready for one
@@ -1438,7 +1526,17 @@ class KvmService {
     for (final id in watchers) {
       final p = peer(id);
       if ((p.extendsUs != null ? id : 'desk') != key) continue;
-      if (p.extendsUs != null) p.extRect = rect;
+      if (p.extendsUs != null && !_same(p.extRect, rect)) {
+        // New, or moved in the system's settings: remembered for next time.
+        p.extRect = rect;
+        final pair = pairs[id];
+        final at = [rect[0], rect[1]];
+        if (pair != null && !_same(pair.screenAt, at)) {
+          pair.screenAt = at;
+          persist();
+        }
+        _notify();
+      }
       // Older versions only understand whole pictures: ask for one.
       if (!p.binary && !whole) {
         p.flow.wantWhole();
@@ -1594,6 +1692,15 @@ class KvmService {
           }
           // On its extra screen (not one of "our" screens to Windows).
           await backend.pointTo(x, y, anywhere: onExtra);
+        }
+      case 'vrel':
+        if (p.watchingUs) {
+          await backend.pointBy(
+            (m['dx'] as num).toDouble(),
+            (m['dy'] as num).toDouble(),
+            ext: p.extendsUs != null ? from : null,
+            home: m['home'] == true,
+          );
         }
       case 'vbtn':
         if (p.watchingUs) await _press(p, m['b'] as int, m['d'] as bool);
@@ -2883,6 +2990,7 @@ class KvmService {
       'bin': true,
       'msgok': true, // we answer messages with a receipt
       'vid': await _videoCodecs(),
+      'rel': true, // relative pointer movement (touchpad)
       'vlane': true, // pictures may come on a connection of their own
     });
     await link.send({'t': 'screens', 'screens': myScreens, 'scale': myScale});
@@ -3230,6 +3338,7 @@ class KvmService {
     'extend?',
     'viewerr',
     'vptr',
+    'vrel',
     'vbtn',
     'vwheel',
     'vkey', //
@@ -3385,6 +3494,7 @@ class KvmService {
         p.binary = m['bin'] == true;
         p.receipts = m['msgok'] == true;
         p.vlane = m['vlane'] == true;
+        p.touchpad = m['rel'] == true;
         if (p.vlane) unawaited(_dialPictures(from));
         p.video = [
           for (final c in m['vid'] as List? ?? const [])

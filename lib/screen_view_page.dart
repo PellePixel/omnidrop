@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'app_state.dart';
 import 'core/kvm.dart';
+import 'touchpad.dart';
 
 /// Shows another computer's screen and lets you control it: mouse, wheel,
 /// keyboard, or touch on phones. On computers it can shrink to an
@@ -90,6 +91,48 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
   // Zoom on phones (a desktop is hard to read and hit at phone size).
   double _zoom = 1;
   Offset _pan = Offset.zero;
+
+  /// Phones: the screen works like a laptop's touchpad (else the pointer
+  /// jumps to the finger). Remembered while the app runs.
+  static bool _padOn = true;
+  static bool _padHintSeen = false;
+  bool get _usePad => _phone && widget.extend && _padOn && peer.touchpad;
+  late final _pad = Touchpad(
+    move: _padMove,
+    button: (b, down) {
+      _flushPad();
+      if (!_control) return;
+      down ? _down.add(b) : _down.remove(b);
+      unawaited(kvm.viewButton(widget.peerId, b, down));
+    },
+    wheel: (dx, dy) {
+      if (_control) {
+        unawaited(kvm.viewWheel(widget.peerId, dx * _padK, dy * _padK));
+      }
+    },
+  );
+  double _padK = 1; // that computer's units per point here
+  Offset _padRest = Offset.zero;
+  Timer? _padTimer;
+  bool _padHome = true; // first movement: fetch the pointer to this screen
+
+  // Movements are sent at most ~120 times a second, none is lost.
+  void _padMove(double dx, double dy) {
+    _padRest += Offset(dx, dy) * _padK;
+    _padTimer ??= Timer(const Duration(milliseconds: 8), _flushPad);
+  }
+
+  void _flushPad() {
+    _padTimer?.cancel();
+    _padTimer = null;
+    final d = _padRest;
+    if (!_control || (d == Offset.zero && !_padHome)) return;
+    _padRest = Offset.zero;
+    unawaited(kvm.viewMove(widget.peerId, d.dx, d.dy, home: _padHome));
+    _padHome = false;
+  }
+
+  bool _padHint = false;
 
   // Two-finger scrolling on touch screens.
   final _touches = <int, Offset>{};
@@ -182,6 +225,12 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
   /// a display of exactly that size.
   Future<void> _startExtend() async {
     if (_phone) {
+      if (!_padHintSeen) {
+        _padHintSeen = _padHint = true;
+        Timer(const Duration(seconds: 9), () {
+          if (mounted) setState(() => _padHint = false);
+        });
+      }
       unawaited(_keepScreenOn(true));
       await SystemChrome.setPreferredOrientations([
         DeviceOrientation.landscapeLeft,
@@ -297,6 +346,8 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
       unawaited(s.cancel());
     }
     _fpsTimer?.cancel();
+    _pad.cancel();
+    _padTimer?.cancel();
     _releaseAll();
     final left = (_open[widget.peerId] ?? 1) - 1;
     if (left <= 0) {
@@ -415,10 +466,15 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
           );
           shown = Rect.fromLTWH(left, top, zw, zh);
         }
+        _padK = rect[2] / shown.width;
         return Listener(
           behavior: HitTestBehavior.opaque,
           onPointerHover: (e) => _pointer(e.localPosition, shown, rect),
           onPointerMove: (e) {
+            if (_usePad && e.kind == PointerDeviceKind.touch) {
+              _pad.moveTo(e.pointer, e.localPosition);
+              return;
+            }
             if (e.kind == PointerDeviceKind.touch &&
                 _touches.containsKey(e.pointer)) {
               _touches[e.pointer] = e.localPosition;
@@ -448,6 +504,7 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
           },
           onPointerCancel: (e) {
             // A system gesture or call took the touch: let go everywhere.
+            _pad.cancel();
             _touches.remove(e.pointer);
             if (_touches.isEmpty) _scrolling = false;
             for (final b in _down.toList()) {
@@ -464,6 +521,10 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
           },
           onPointerDown: (e) {
             _focus.requestFocus();
+            if (_usePad && e.kind == PointerDeviceKind.touch) {
+              _pad.down(e.pointer, e.localPosition);
+              return;
+            }
             if (e.kind == PointerDeviceKind.touch) {
               _touches[e.pointer] = e.localPosition;
               if (_touches.length >= 2) {
@@ -487,6 +548,10 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
             unawaited(kvm.viewButton(widget.peerId, b, true));
           },
           onPointerUp: (e) {
+            if (_pad.touched) {
+              _pad.up(e.pointer);
+              return;
+            }
             _touches.remove(e.pointer);
             if (_touches.isEmpty) _scrolling = false;
             // Exactly where it was let go (moves are thinned out).
@@ -670,11 +735,57 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
                 right: 4,
                 child: Opacity(
                   opacity: 0.35,
-                  child: IconButton(
-                    tooltip: 'Sluta vara skärm',
-                    color: Colors.white,
-                    icon: const Icon(Icons.close),
-                    onPressed: () => Navigator.of(context).maybePop(),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (peer.touchpad)
+                        IconButton(
+                          tooltip: _padOn
+                              ? 'Styrplatta (tryck för direkt pekning)'
+                              : 'Direkt pekning (tryck för styrplatta)',
+                          color: Colors.white,
+                          icon: Icon(
+                            _padOn ? Icons.mouse_outlined : Icons.touch_app,
+                          ),
+                          onPressed: () => setState(() {
+                            _pad.cancel();
+                            _padOn = !_padOn;
+                          }),
+                        ),
+                      IconButton(
+                        tooltip: 'Sluta vara skärm',
+                        color: Colors.white,
+                        icon: const Icon(Icons.close),
+                        onPressed: () => Navigator.of(context).maybePop(),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            if (_padHint && _usePad && img != null)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 24,
+                child: IgnorePointer(
+                  child: Center(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 10,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.black87,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: const Text(
+                        'Skärmen är en styrplatta: dra med ett finger, tryck '
+                        'för att klicka.\nTvå fingrar rullar eller '
+                        'högerklickar. Tryck två gånger och håll för att dra.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: Colors.white),
+                      ),
+                    ),
                   ),
                 ),
               ),

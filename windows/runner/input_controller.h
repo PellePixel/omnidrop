@@ -128,7 +128,18 @@ class InputController {
 
   void InjectMove(double dx, double dy);
   // Absolute (screen viewer). [anywhere]: also onto the stand-in monitor.
-  void InjectPoint(double x, double y, bool anywhere = false);
+  // [window]: from a copy of one of our windows; false = ignored because
+  // our own mouse is being used.
+  bool InjectPoint(double x, double y, bool anywhere = false,
+                   bool window = false);
+  // Relative (a phone used as a touchpad): over our own monitors and the
+  // extra screen of device [ext].
+  void InjectPointBy(double dx, double dy, const std::string& ext, bool home);
+  void PutCursor(POINT p);
+  bool PlaceDevice(const std::wstring& dev, LONG x, LONG y);
+  bool PlaceExtended(const std::string& id, LONG x, LONG y);
+  // Next to our monitors where no other monitor or computer is.
+  void PlaceExtendedFree(const std::wstring& dev);
   flutter::EncodableList StandInWindows() const;
   void InjectButton(int b, bool down);
   void InjectWheel(double dx, double dy);
@@ -154,6 +165,8 @@ class InputController {
   mutable std::mutex mu_;  // guards the fields below that aren't atomic
   std::atomic<bool> armed_{false};
   std::atomic<bool> remote_{false};
+  // When our own mouse last moved our own cursor.
+  std::atomic<ULONGLONG> own_move_{0};
   std::atomic<bool> cursor_hidden_{false};
   // The other computers' desktops placed on ours (physical pixels).
   std::vector<RECT> peer_rects_;

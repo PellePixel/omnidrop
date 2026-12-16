@@ -92,8 +92,34 @@ class ChannelInputBackend implements InputBackend {
   }
 
   /// Starts the elevated installer (UAC prompt). False if declined.
-  Future<bool> vddInstall(int w, int h) async =>
-      await _ch.invokeMethod<bool>('vddInstall', {'w': w, 'h': h}) ?? false;
+  /// [count]: monitors at once (one for a computer plus one per phone);
+  /// [sizes]: extra resolutions, e.g. '1560x720' for a phone.
+  Future<bool> vddInstall(
+    int w,
+    int h, {
+    int count = 2,
+    List<String> sizes = const [],
+  }) async =>
+      await _ch.invokeMethod<bool>('vddInstall', {
+        'w': w,
+        'h': h,
+        'n': count,
+        'sizes': sizes.join(' '),
+      }) ??
+      false;
+
+  /// The installed driver has too few monitors or lacks one of [sizes].
+  Future<bool> vddOutdated(int count, List<String> sizes) async {
+    try {
+      return await _ch.invokeMethod<bool>('vddOutdated', {
+            'n': count,
+            'sizes': sizes.join(' '),
+          }) ??
+          false;
+    } on Object {
+      return false;
+    }
+  }
 
   Future<bool> vddUninstall() async =>
       await _ch.invokeMethod<bool>('vddUninstall') ?? false;
@@ -235,8 +261,41 @@ class ChannelInputBackend implements InputBackend {
   }
 
   @override
-  Future<void> pointTo(double x, double y, {bool anywhere = false}) =>
-      _ch.invokeMethod('pointTo', {'x': x, 'y': y, 'any': anywhere});
+  Future<bool> pointTo(
+    double x,
+    double y, {
+    bool anywhere = false,
+    bool window = false,
+  }) async =>
+      await _ch.invokeMethod<Object?>('pointTo', {
+        'x': x,
+        'y': y,
+        'any': anywhere,
+        'win': window,
+      }) !=
+      false;
+
+  @override
+  Future<void> pointBy(
+    double dx,
+    double dy, {
+    String? ext,
+    bool home = false,
+  }) => _ch.invokeMethod('pointBy', {
+    'dx': dx,
+    'dy': dy,
+    'ext': ext ?? '',
+    'home': home,
+  });
+
+  @override
+  Future<void> placeExtended(String id, double x, double y) async {
+    try {
+      await _ch.invokeMethod('placeExtended', {'id': id, 'x': x, 'y': y});
+    } on Object {
+      // not supported
+    }
+  }
 
   DateTime _scanErrorAt = DateTime.fromMillisecondsSinceEpoch(0);
 
@@ -484,7 +543,21 @@ class NullInputBackend implements InputBackend {
   @override
   Future<void> extendStop(String id) async {}
   @override
-  Future<void> pointTo(double x, double y, {bool anywhere = false}) async {}
+  Future<bool> pointTo(
+    double x,
+    double y, {
+    bool anywhere = false,
+    bool window = false,
+  }) async => true;
+  @override
+  Future<void> pointBy(
+    double dx,
+    double dy, {
+    String? ext,
+    bool home = false,
+  }) async {}
+  @override
+  Future<void> placeExtended(String id, double x, double y) async {}
   @override
   Future<List<Map<String, dynamic>>> standInWindows() async => [];
   @override

@@ -96,7 +96,21 @@ class FakeBackend implements InputBackend {
   @override
   Future<void> stopCapture({String? ext}) async {}
   @override
-  Future<void> pointTo(double x, double y, {bool anywhere = false}) async {}
+  Future<bool> pointTo(
+    double x,
+    double y, {
+    bool anywhere = false,
+    bool window = false,
+  }) async => true;
+  @override
+  Future<void> pointBy(
+    double dx,
+    double dy, {
+    String? ext,
+    bool home = false,
+  }) async {}
+  @override
+  Future<void> placeExtended(String id, double x, double y) async {}
   @override
   Future<List<Map<String, dynamic>>> standInWindows() async => [];
   @override

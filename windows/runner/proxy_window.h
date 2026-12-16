@@ -28,6 +28,9 @@ class ProxyWindows {
                ConvertFn to_layout, ConvertFn to_physical);
   ~ProxyWindows();
 
+  // The cursor was put there by another computer, not by someone here.
+  static void CursorPutAt(POINT p);
+
   void Show(const std::string& key, RECT r, const std::wstring& title);
   // [patch] (x, y, w, h; may be null = whole picture): the part of a
   // [pw]x[ph] picture that [jpeg] shows. [video]: [jpeg] is a piece of
@@ -71,7 +74,8 @@ class ProxyWindows {
 
   static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   LRESULT Handle(Proxy* p, UINT msg, WPARAM wp, LPARAM lp);
-  void Pointer(Proxy* p, LPARAM lp);
+  // [real]: sent with a button; else only when the user moved the mouse.
+  void Pointer(Proxy* p, LPARAM lp, bool real = false);
   void Button(Proxy* p, LPARAM lp, int b, bool down);
   void AskWhole(Proxy* p);
   // The visible rect (client area) on screen, and telling the other

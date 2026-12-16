@@ -54,8 +54,11 @@ bool HasOurHardwareId(HDEVINFO set, SP_DEVINFO_DATA* d) {
 }
 
 // The driver reads its modes from C:\VirtualDisplayDriver\vdd_settings.xml.
-// One monitor; the other computer's size first, then common sizes.
-void WriteSettings(int width, int height) {
+// [count] monitors (one stands in for a computer, one per phone; unused ones
+// are kept off the desktop); the other computer's size first, then [extra]
+// (the phones' shapes), then common sizes.
+void WriteSettings(int width, int height, int count,
+                   const std::vector<std::pair<int, int>>& extra) {
   CreateDirectoryW(kSettingsDir, nullptr);
   std::wstring path = std::wstring(kSettingsDir) + L"\\vdd_settings.xml";
   std::vector<std::pair<int, int>> sizes;
@@ -64,6 +67,7 @@ void WriteSettings(int width, int height) {
     // Twice that, run at 200 %: windows shown on a retina screen are sharp.
     sizes.push_back({width * 2, height * 2});
   }
+  sizes.insert(sizes.end(), extra.begin(), extra.end());
   for (auto s : std::vector<std::pair<int, int>>{{1280, 800},
                                                  {1440, 900},
                                                  {1512, 982},
@@ -81,7 +85,9 @@ void WriteSettings(int width, int height) {
   std::ostringstream x;
   x << "<?xml version='1.0' encoding='utf-8'?>\n"
        "<vdd_settings>\n"
-       "  <monitors><count>1</count></monitors>\n"
+       "  <monitors><count>"
+    << count
+    << "</count></monitors>\n"
        "  <gpu><friendlyname>default</friendlyname></gpu>\n"
        "  <global><g_refresh_rate>60</g_refresh_rate></global>\n"
        "  <resolutions>\n";
@@ -114,11 +120,12 @@ std::wstring FindInf(const std::wstring& dir, int depth = 0) {
   return found;
 }
 
-int Install(int width, int height) {
+int Install(int width, int height, int count,
+            const std::vector<std::pair<int, int>>& extra) {
   const std::wstring inf = FindInf(ExeDir() + L"\\vdd");
   Log("Hittar drivrutinsfiler (vdd\\...\\MttVDD.inf)", !inf.empty());
   if (inf.empty()) return kFailed;
-  WriteSettings(width, height);
+  WriteSettings(width, height, count, extra);
   Log("Skriver C:\\VirtualDisplayDriver\\vdd_settings.xml", true);
 
   if (!IsInstalled()) {
@@ -190,6 +197,30 @@ bool IsInstalled() {
   return found;
 }
 
+bool Outdated(int count, const std::string& sizes) {
+  if (!IsInstalled()) return false;
+  std::ifstream f(std::wstring(kSettingsDir) + L"\\vdd_settings.xml",
+                  std::ios::binary);
+  std::stringstream all;
+  all << f.rdbuf();
+  const std::string x = all.str();
+  const size_t at = x.find("<count>");
+  if (at == std::string::npos || std::atoi(x.c_str() + at + 7) < count) {
+    return true;
+  }
+  std::istringstream want(sizes);
+  std::string one;
+  while (want >> one) {
+    const size_t k = one.find('x');
+    if (k == std::string::npos) continue;
+    if (x.find("<width>" + one.substr(0, k) + "</width><height>" +
+               one.substr(k + 1) + "</height>") == std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
 int HandleCommandLine(const wchar_t* command_line) {
   if (!command_line) return -1;
   int argc = 0;
@@ -199,7 +230,16 @@ int HandleCommandLine(const wchar_t* command_line) {
   if (argc >= 1 && wcscmp(argv[0], L"--install-vdd") == 0) {
     const int w = argc >= 2 ? _wtoi(argv[1]) : 0;
     const int h = argc >= 3 ? _wtoi(argv[2]) : 0;
-    result = Install(w, h);
+    const int n = argc >= 4 ? std::clamp(_wtoi(argv[3]), 1, 6) : 1;
+    std::vector<std::pair<int, int>> extra;
+    for (int i = 4; i < argc && extra.size() < 16; i++) {
+      int ew = 0, eh = 0;
+      if (swscanf_s(argv[i], L"%dx%d", &ew, &eh) == 2 && ew >= 320 &&
+          eh >= 320 && ew <= 7680 && eh <= 7680) {
+        extra.push_back({ew, eh});
+      }
+    }
+    result = Install(w, h, n, extra);
   } else if (argc >= 1 && wcscmp(argv[0], L"--uninstall-vdd") == 0) {
     result = Uninstall();
   }

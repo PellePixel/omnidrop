@@ -350,6 +350,9 @@ void InputController::HandleCall(
     result->Success(EncodableValue(ok));
   } else if (name == "vddInstalled") {
     result->Success(EncodableValue(vdd::IsInstalled()));
+  } else if (name == "vddOutdated") {
+    result->Success(EncodableValue(
+        vdd::Outdated(GetInt(a, "n", 1), GetString(a, "sizes", ""))));
   } else if (name == "vddInstall" || name == "vddUninstall") {
     if (vdd_process_) {
       result->Success(EncodableValue(false));  // already running
@@ -358,7 +361,14 @@ void InputController::HandleCall(
     std::wstring args = L"--uninstall-vdd";
     if (name == "vddInstall") {
       args = L"--install-vdd " + std::to_wstring(GetInt(a, "w", 0)) + L" " +
-             std::to_wstring(GetInt(a, "h", 0));
+             std::to_wstring(GetInt(a, "h", 0)) + L" " +
+             std::to_wstring(GetInt(a, "n", 1));
+      // Only digits, 'x' and spaces go on the command line.
+      for (char c : " " + GetString(a, "sizes", "")) {
+        if (c == ' ' || c == 'x' || (c >= '0' && c <= '9')) {
+          args += static_cast<wchar_t>(c);
+        }
+      }
     }
     vdd_process_ = vdd::RunElevated(args);
     result->Success(EncodableValue(vdd_process_ != nullptr));
@@ -603,9 +613,20 @@ void InputController::HandleCall(
     result->Success();
     OnDisplayChange();
   } else if (name == "pointTo") {
-    InjectPoint(GetDouble(a, "x", 0), GetDouble(a, "y", 0),
-                GetBool(a, "any", false));
+    result->Success(EncodableValue(
+        InjectPoint(GetDouble(a, "x", 0), GetDouble(a, "y", 0),
+                    GetBool(a, "any", false), GetBool(a, "win", false))));
+  } else if (name == "pointBy") {
+    InjectPointBy(GetDouble(a, "dx", 0), GetDouble(a, "dy", 0),
+                  GetString(a, "ext", ""), GetBool(a, "home", false));
     result->Success();
+  } else if (name == "placeExtended") {
+    const bool ok =
+        PlaceExtended(GetString(a, "id", ""),
+                      static_cast<LONG>(std::lround(GetDouble(a, "x", 0))),
+                      static_cast<LONG>(std::lround(GetDouble(a, "y", 0))));
+    result->Success(EncodableValue(ok));
+    OnDisplayChange();
   } else if (name == "idleSeconds") {
     LASTINPUTINFO li{};
     li.cbSize = sizeof(li);
@@ -1266,6 +1287,7 @@ LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,
   if (code == HC_ACTION && g_instance && !g_instance->remote_) {
     const auto* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lparam);
     const bool local = !(m->flags & LLMHF_INJECTED);
+    if (local) g_instance->own_move_ = GetTickCount64();
     if (local && wparam == WM_LBUTTONDOWN) g_instance->lbutton_ = true;
     if (local && wparam == WM_LBUTTONUP) {
       g_instance->lbutton_ = false;
@@ -1601,9 +1623,12 @@ std::string InputController::ResolveVirtual(bool enable,
     std::lock_guard<std::mutex> lock(mu_);
     virtual_device_ = dev;
   }
-  if (!enable && !chosen.empty()) {
+  // The driver's monitors nobody uses are off the desktop (also the spare
+  // ones next to our stand-in).
+  if (!dev.empty() || (!enable && !chosen.empty())) {
     for (const auto& v : vdds) {
-      if (v.attached && taken.count(Utf8(v.name.c_str())) == 0) {
+      const std::string n = Utf8(v.name.c_str());
+      if (v.attached && n != dev && taken.count(n) == 0) {
         DetachVdd(v.name);
       }
     }
@@ -1920,8 +1945,65 @@ std::string InputController::ExtendStart(const std::string& id, int w,
     std::lock_guard<std::mutex> lock(mu_);
     ext_devices_[id] = dev8;
   }
+  PlaceExtendedFree(dev);
   RefreshVirtualCache();
   return std::string();
+}
+
+void InputController::PlaceExtendedFree(const std::wstring& dev) {
+  RECT me{};
+  std::vector<RECT> real, blocked;
+  for (const auto& m : AllMonitors()) {
+    if (m.device == dev) {
+      me = m.rect;
+      continue;
+    }
+    blocked.push_back(m.rect);
+    if (AdapterOf(m.device).find("Virtual Display") == std::string::npos) {
+      if (m.primary) {
+        real.insert(real.begin(), m.rect);
+      } else {
+        real.push_back(m.rect);
+      }
+    }
+  }
+  const LONG w = me.right - me.left, h = me.bottom - me.top;
+  if (w <= 0 || h <= 0) return;
+  {
+    // Where the other computers are: the mouse must still get to them.
+    std::lock_guard<std::mutex> lock(mu_);
+    blocked.insert(blocked.end(), peer_rects_.begin(), peer_rects_.end());
+  }
+  for (const RECT& r : real) {
+    const LONG cx = (r.left + r.right - w) / 2, cy = (r.top + r.bottom - h) / 2;
+    for (const POINT& p : {POINT{cx, r.bottom}, POINT{r.right, cy},
+                           POINT{r.left - w, cy}, POINT{cx, r.top - h}}) {
+      const RECT at{p.x, p.y, p.x + w, p.y + h};
+      const bool hit =
+          std::any_of(blocked.begin(), blocked.end(), [&at](const RECT& b) {
+            RECT x;
+            return IntersectRect(&x, &at, &b) != FALSE;
+          });
+      if (hit) continue;
+      PlaceDevice(dev, p.x, p.y);
+      return;
+    }
+  }
+}
+
+bool InputController::PlaceExtended(const std::string& id, LONG x, LONG y) {
+  std::string dev;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = ext_devices_.find(id);
+    if (it != ext_devices_.end()) dev = it->second;
+  }
+  for (const auto& m : AllMonitors()) {
+    if (Utf8(m.device.c_str()) != dev) continue;
+    if (m.rect.left == x && m.rect.top == y) return true;
+    return PlaceDevice(m.device, x, y);
+  }
+  return false;
 }
 
 void InputController::ExtendStop(const std::string& id) {
@@ -1960,7 +2042,10 @@ bool InputController::ExtRect(const std::string& id, RECT* out) const {
 
 // Moves the stand-in monitor in Windows' display arrangement.
 bool InputController::PlaceVirtual(LONG x, LONG y) {
-  const std::wstring dev = VirtualDeviceW();
+  return PlaceDevice(VirtualDeviceW(), x, y);
+}
+
+bool InputController::PlaceDevice(const std::wstring& dev, LONG x, LONG y) {
   if (dev.empty()) return false;
   DEVMODEW dm{};
   dm.dmSize = sizeof(dm);
@@ -2111,11 +2196,54 @@ EncodableList InputController::StandInWindows() const {
   return s.out;
 }
 
-void InputController::InjectPoint(double x, double y, bool anywhere) {
+void InputController::InjectPointBy(double dx, double dy,
+                                    const std::string& ext, bool home) {
+  RECT er{};
+  const bool has_ext = ExtRect(ext, &er);
+  POINT cur;
+  if (inj_valid_ && GetTickCount64() - inj_time_ < 250) {
+    cur = inj_pos_;  // GetCursorPos may not have caught up with SendInput
+  } else {
+    GetCursorPos(&cur);
+    move_rest_x_ = move_rest_y_ = 0;
+  }
+  if (home && has_ext && !PtInRect(&er, cur)) {
+    cur = POINT{(er.left + er.right) / 2, (er.top + er.bottom) / 2};
+  }
+  move_rest_x_ += dx;
+  move_rest_y_ += dy;
+  const LONG ix = static_cast<LONG>(move_rest_x_);
+  const LONG iy = static_cast<LONG>(move_rest_y_);
+  const double rx = move_rest_x_ - ix, ry = move_rest_y_ - iy;
+  const POINT want{cur.x + ix, cur.y + iy};
+  POINT p = ClampToMonitors(want);
+  if (has_ext) {
+    const POINT q{std::clamp(want.x, er.left, er.right - 1),
+                  std::clamp(want.y, er.top, er.bottom - 1)};
+    if (std::hypot(double(q.x - want.x), double(q.y - want.y)) <=
+        std::hypot(double(p.x - want.x), double(p.y - want.y))) {
+      p = q;
+    }
+  }
+  PutCursor(p);
+  move_rest_x_ = rx;  // slow movement is made of parts of a pixel
+  move_rest_y_ = ry;
+}
+
+bool InputController::InjectPoint(double x, double y, bool anywhere,
+                                  bool window) {
+  // Two that pull at one cursor make it jump back and forth: whoever sits
+  // here goes first.
+  if (window && !remote_ && GetTickCount64() - own_move_ < 500) return false;
   ToPhysical(&x, &y);
   const POINT want{static_cast<LONG>(std::lround(x)),
                    static_cast<LONG>(std::lround(y))};
-  const POINT p = anywhere ? want : ClampToMonitors(want);
+  PutCursor(anywhere ? want : ClampToMonitors(want));
+  return true;
+}
+
+void InputController::PutCursor(POINT p) {
+  ProxyWindows::CursorPutAt(p);
   RECT u;
   u.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
   u.top = GetSystemMetrics(SM_YVIRTUALSCREEN);

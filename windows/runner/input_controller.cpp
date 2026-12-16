@@ -128,6 +128,65 @@ std::vector<MonitorEntry> AllMonitors() {
   return out;
 }
 
+struct VddDevice {
+  std::wstring name;
+  bool attached;  // part of the desktop right now
+};
+
+// The virtual display driver's outputs. Their names (\\.\DISPLAYn) change
+// when Windows restarts, so they are always found by their adapter.
+std::vector<VddDevice> VddDevices() {
+  std::vector<VddDevice> out;
+  DISPLAY_DEVICEW dd{};
+  dd.cb = sizeof(dd);
+  for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); i++) {
+    if (wcsstr(dd.DeviceString, L"Virtual Display") != nullptr) {
+      out.push_back({dd.DeviceName,
+                     (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0});
+    }
+    dd.cb = sizeof(dd);
+  }
+  return out;
+}
+
+// Makes a driver output part of the desktop, to the right of everything.
+bool AttachVdd(const std::wstring& dev) {
+  DEVMODEW dm{};
+  dm.dmSize = sizeof(dm);
+  if (!EnumDisplaySettingsW(dev.c_str(), ENUM_REGISTRY_SETTINGS, &dm) ||
+      dm.dmPelsWidth == 0 || dm.dmPelsHeight == 0) {
+    dm = DEVMODEW{};
+    dm.dmSize = sizeof(dm);
+    if (!EnumDisplaySettingsW(dev.c_str(), 0, &dm)) return false;
+  }
+  LONG right = 0;
+  for (const auto& m : AllMonitors()) right = std::max(right, m.rect.right);
+  dm.dmPosition.x = right;
+  dm.dmPosition.y = 0;
+  dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+  if (ChangeDisplaySettingsExW(dev.c_str(), &dm, nullptr,
+                               CDS_UPDATEREGISTRY | CDS_NORESET,
+                               nullptr) != DISP_CHANGE_SUCCESSFUL) {
+    return false;
+  }
+  return ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr) ==
+         DISP_CHANGE_SUCCESSFUL;
+}
+
+// Takes a driver output off the desktop: Windows moves its windows back to
+// the real screens. Left on, it is a screen nobody sees that swallows the
+// cursor and windows.
+void DetachVdd(const std::wstring& dev) {
+  DEVMODEW dm{};
+  dm.dmSize = sizeof(dm);
+  dm.dmFields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+  if (ChangeDisplaySettingsExW(dev.c_str(), &dm, nullptr,
+                               CDS_UPDATEREGISTRY | CDS_NORESET,
+                               nullptr) == DISP_CHANGE_SUCCESSFUL) {
+    ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
+  }
+}
+
 }  // namespace
 
 namespace {
@@ -197,6 +256,8 @@ InputController::InputController(flutter::BinaryMessenger* messenger,
 }
 
 InputController::~InputController() {
+  // Nobody looks after the virtual display when the app is closed.
+  if (virtual_wanted_.exchange(false)) ResolveVirtual(false, "app");
   captures_.clear();  // joins the capture threads before anything else goes
   proxies_.reset();
   if (hook_thread_.joinable()) {
@@ -325,6 +386,16 @@ void InputController::HandleCall(
           {EncodableValue("h"), EncodableValue((m.rect.bottom - m.rect.top) / s)},
       }));
     }
+    for (const auto& v : VddDevices()) {
+      if (v.attached) continue;  // above; these are only there when needed
+      list.push_back(EncodableValue(EncodableMap{
+          {EncodableValue("device"), EncodableValue(Utf8(v.name.c_str()))},
+          {EncodableValue("adapter"), EncodableValue("Virtual Display Driver")},
+          {EncodableValue("primary"), EncodableValue(false)},
+          {EncodableValue("w"), EncodableValue(0.0)},
+          {EncodableValue("h"), EncodableValue(0.0)},
+      }));
+    }
     result->Success(EncodableValue(list));
   } else if (name == "virtualScreens") {
     EncodableList list;
@@ -345,12 +416,10 @@ void InputController::HandleCall(
     }
     result->Success(EncodableValue(list));
   } else if (name == "setVirtual") {
-    const std::string dev =
-        GetBool(a, "enable", false) ? GetString(a, "monitor", "") : std::string();
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      virtual_device_ = dev;
-    }
+    const bool enable = GetBool(a, "enable", false);
+    const std::string chosen = GetString(a, "monitor", "");
+    virtual_wanted_ = enable;
+    const std::string dev = ResolveVirtual(enable, chosen);
     // Match the other computer's size so the scale is 1:1.
     if (!dev.empty() && a) {
       auto it = a->find(EncodableValue("sizes"));
@@ -953,6 +1022,26 @@ bool InputController::CachedVirtualRect(RECT* out) const {
 }
 
 void InputController::RefreshVirtualCache() {
+  // Every virtual display that isn't another device's extra screen is off
+  // limits for the cursor, also one that is not (yet) our stand-in.
+  std::set<std::string> ext, ghosts;
+  std::string dev;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& kv : ext_devices_) ext.insert(kv.second);
+    dev = virtual_device_;
+  }
+  for (const auto& v : VddDevices()) {
+    const std::string n = Utf8(v.name.c_str());
+    if (v.attached && ext.count(n) == 0) ghosts.insert(n);
+  }
+  if (!dev.empty()) ghosts.insert(dev);
+  const std::vector<RECT> real = Monitors();
+  {
+    std::lock_guard<std::mutex> lock(vr_mu_);
+    ghosts_ = std::move(ghosts);
+    real_cache_ = real;
+  }
   RECT r;
   const bool ok = VirtualRect(&r);
   double s = 1.0;
@@ -1025,6 +1114,8 @@ void InputController::DrainEvents() {
 
 // ---------------------------------------------------------------- capture
 
+static bool AnyButtonDown();
+
 void InputController::OnRawInput(LPARAM lparam) {
   if (remote_ || !armed_) return;
   RAWINPUT raw;
@@ -1043,10 +1134,10 @@ void InputController::OnRawInput(LPARAM lparam) {
   POINT p;
   GetCursorPos(&p);
   POINT q;
-  if (EdgePush(p, dx, dy, &q)) {
-    RECT vr;
-    // Dragging onto the stand-in monitor: the mouse hook lets it through.
-    if (lbutton_ && CachedVirtualRect(&vr) && PtInRect(&vr, q)) return;
+  // Something is being dragged: it stays here (a window goes on to the
+  // stand-in monitor; the mouse hook lets it through).
+  if (AnyButtonDown()) return;
+  if (PushedOver(p, dx, dy, &raw_gate_, &q)) {
     if (!EnterRemote(p)) return;
     EmitEdge(q, "local");
   }
@@ -1066,6 +1157,22 @@ void InputController::OnDisplayChange() {
       ensure_times_.push_back(now);
     }
     ensuring_ = false;
+  }
+  // Our stand-in's name can change (the driver restarted): find it again.
+  if (virtual_wanted_) {
+    RECT r;
+    if (!VirtualRect(&r)) {
+      for (const auto& v : VddDevices()) {
+        const std::string n = Utf8(v.name.c_str());
+        std::lock_guard<std::mutex> lock(mu_);
+        bool taken = false;
+        for (const auto& kv : ext_devices_) taken = taken || kv.second == n;
+        if (v.attached && !taken) {
+          virtual_device_ = n;
+          break;
+        }
+      }
+    }
   }
   RefreshVirtualCache();
   Emit(EncodableMap{{EncodableValue("t"), EncodableValue("screens")}});
@@ -1112,6 +1219,13 @@ bool InputController::EnsureRealScreen() {
   }
   ChangeDisplaySettingsExW(nullptr, nullptr, nullptr, 0, nullptr);
   return true;
+}
+
+static bool AnyButtonDown() {
+  for (int vk : {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON}) {
+    if (GetAsyncKeyState(vk) & 0x8000) return true;
+  }
+  return false;
 }
 
 // Whether the (logical) left button is physically down right now.
@@ -1196,10 +1310,15 @@ LRESULT CALLBACK InputController::MouseProc(int code, WPARAM wparam,
         SetCursorPos(back.x, back.y);
         return 1;
       }
-      if (g_instance->armed_) {
-        if (g_instance->EnterRemote(cur)) {
-          g_instance->EmitEdge(m->pt, "local");
-        }
+      // Up to the edge, and over it only when pushed (see EdgeGate).
+      const POINT edge = g_instance->ClampToMonitors(m->pt);
+      POINT q;
+      if (g_instance->armed_ && !AnyButtonDown() &&
+          g_instance->PushedOver(edge, m->pt.x - edge.x, m->pt.y - edge.y,
+                                 &g_instance->hook_gate_, &q)) {
+        if (g_instance->EnterRemote(cur)) g_instance->EmitEdge(q, "local");
+      } else if (edge.x != cur.x || edge.y != cur.y) {
+        SetCursorPos(edge.x, edge.y);
       }
       return 1;  // the cursor never stays on the stand-in monitor
     }
@@ -1430,9 +1549,84 @@ std::string InputController::VirtualDevice() const {
   return virtual_device_;
 }
 
+std::string InputController::ResolveVirtual(bool enable,
+                                            const std::string& chosen) {
+  std::set<std::string> taken;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& kv : ext_devices_) taken.insert(kv.second);
+  }
+  const auto vdds = VddDevices();
+  std::string dev;
+  if (enable) {
+    const VddDevice* best = nullptr;
+    for (const auto& v : vdds) {
+      if (taken.count(Utf8(v.name.c_str()))) continue;
+      const bool is_chosen = Utf8(v.name.c_str()) == chosen;
+      if (!best || (v.attached && !best->attached) ||
+          (is_chosen && v.attached == best->attached)) {
+        best = &v;
+      }
+    }
+    if (best) {
+      if (best->attached || AttachVdd(best->name)) {
+        dev = Utf8(best->name.c_str());
+      }
+    } else if (vdds.empty()) {
+      // Not our driver: a monitor the user picked (a dummy plug). Only if
+      // it is there and not the main screen (the names get reused).
+      for (const auto& m : AllMonitors()) {
+        if (!m.primary && Utf8(m.device.c_str()) == chosen) dev = chosen;
+      }
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    virtual_device_ = dev;
+  }
+  if (!enable && !chosen.empty()) {
+    for (const auto& v : vdds) {
+      if (v.attached && taken.count(Utf8(v.name.c_str())) == 0) {
+        DetachVdd(v.name);
+      }
+    }
+  }
+  return dev;
+}
+
 bool InputController::IsVirtual(HMONITOR mon) const {
-  const std::string dev = VirtualDevice();
-  return !dev.empty() && DeviceOf(mon) == dev;
+  const std::string d = DeviceOf(mon);
+  std::lock_guard<std::mutex> lock(vr_mu_);
+  return ghosts_.count(d) > 0;
+}
+
+std::vector<RECT> InputController::CachedMonitors() const {
+  {
+    std::lock_guard<std::mutex> lock(vr_mu_);
+    if (!real_cache_.empty()) return real_cache_;
+  }
+  return Monitors();
+}
+
+bool InputController::PushedOver(POINT at, double dx, double dy, EdgeGate* gate,
+                                 POINT* enter) const {
+  return EdgePush(at, dx, dy, enter) && gate->Push(dx, dy);
+}
+
+bool EdgeGate::Push(double dx, double dy) {
+  const ULONGLONG now = GetTickCount64();
+  if (now - last_ > 250) {
+    sum_ = 0;
+    since_ = now;
+  }
+  last_ = now;
+  const bool sideways = std::abs(dx) >= std::abs(dy);
+  sum_ += sideways ? std::abs(dx) : std::abs(dy);
+  if (sum_ < (sideways ? 40 : 120) || now - since_ < (sideways ? 60u : 180u)) {
+    return false;
+  }
+  last_ = 0;
+  return true;
 }
 
 bool InputController::VirtualRect(RECT* out) const {
@@ -1450,7 +1644,7 @@ bool InputController::VirtualRect(RECT* out) const {
 POINT InputController::ClampToMonitors(POINT p) const {
   POINT best = p;
   double best_d = std::numeric_limits<double>::max();
-  for (const RECT& r : Monitors()) {
+  for (const RECT& r : CachedMonitors()) {
     POINT c{std::clamp(p.x, r.left, r.right - 1),
             std::clamp(p.y, r.top, r.bottom - 1)};
     const double d = std::hypot(double(c.x - p.x), double(c.y - p.y));
@@ -1474,37 +1668,41 @@ double InputController::ScaleAt(POINT p) const {
   return dx / 96.0;
 }
 
-bool InputController::InPeer(POINT p) const {
+bool InputController::InPeer(POINT p, bool sideways) const {
   if (!armed_) return false;
   std::lock_guard<std::mutex> lock(mu_);
   for (RECT r : peer_rects_) {
-    InflateRect(&r, 3, 3);
+    InflateRect(&r, sideways ? 3 : 0, sideways ? 0 : 3);
     if (PtInRect(&r, p)) return true;
   }
   return false;
 }
 
+// Straight across the edge the two screens share, and not from the corners
+// of a screen: the clock, Start and "show desktop" are there.
 bool InputController::EdgePush(POINT p, double dx, double dy,
                                POINT* enter) const {
-  POINT probes[4];
-  int n = 0;
-  if (dx > 0) probes[n++] = POINT{p.x + 2, p.y};
-  if (dx < 0) probes[n++] = POINT{p.x - 2, p.y};
-  if (dy > 0) probes[n++] = POINT{p.x, p.y + 2};
-  if (dy < 0) probes[n++] = POINT{p.x, p.y - 2};
-  for (int i = 0; i < n; i++) {
-    if (!OnScreen(probes[i]) && InPeer(probes[i])) {
-      *enter = probes[i];
-      return true;
-    }
+  if (dx == 0 && dy == 0) return false;
+  const bool sideways = std::abs(dx) >= std::abs(dy);
+  const POINT q = sideways ? POINT{p.x + (dx > 0 ? 2 : -2), p.y}
+                           : POINT{p.x, p.y + (dy > 0 ? 2 : -2)};
+  if (OnScreen(q) || !InPeer(q, sideways)) return false;
+  MONITORINFO mi{sizeof(mi)};
+  HMONITOR mon = MonitorFromPoint(p, MONITOR_DEFAULTTONULL);
+  if (mon && GetMonitorInfoW(mon, &mi)) {
+    const RECT& r = mi.rcMonitor;
+    const LONG off = sideways ? std::min(p.y - r.top, r.bottom - 1 - p.y)
+                              : std::min(p.x - r.left, r.right - 1 - p.x);
+    if (off < 12) return false;
   }
-  return false;
+  *enter = q;
+  return true;
 }
 
 POINT InputController::Inside(POINT p, int inset) const {
   POINT best = p;
   double best_d = std::numeric_limits<double>::max();
-  for (RECT r : Monitors()) {
+  for (RECT r : CachedMonitors()) {
     InflateRect(&r, -std::min<LONG>(inset, (r.right - r.left) / 2 - 1),
                 -std::min<LONG>(inset, (r.bottom - r.top) / 2 - 1));
     POINT c{std::clamp(p.x, r.left, r.right - 1),
@@ -1660,6 +1858,17 @@ std::string InputController::ExtendStart(const std::string& id, int w,
       break;
     }
   }
+  if (dev.empty()) {
+    // One that is not on the desktop right now: put it there.
+    for (const auto& v : VddDevices()) {
+      any = true;
+      if (v.attached || taken.count(Utf8(v.name.c_str()))) continue;
+      if (AttachVdd(v.name)) {
+        dev = v.name;
+        break;
+      }
+    }
+  }
   if (!any) return "novdd";
   if (dev.empty()) {
     // Only taken by mouse sharing: say so, it can be switched off there.
@@ -1695,13 +1904,25 @@ std::string InputController::ExtendStart(const std::string& id, int w,
     std::lock_guard<std::mutex> lock(mu_);
     ext_devices_[id] = dev8;
   }
+  RefreshVirtualCache();
   return std::string();
 }
 
 void InputController::ExtendStop(const std::string& id) {
   captures_.erase(id);
-  std::lock_guard<std::mutex> lock(mu_);
-  ext_devices_.erase(id);
+  std::string dev;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = ext_devices_.find(id);
+    if (it == ext_devices_.end()) return;
+    dev = it->second;
+    ext_devices_.erase(it);
+    if (dev == virtual_device_) dev.clear();
+  }
+  for (const auto& v : VddDevices()) {
+    if (v.attached && Utf8(v.name.c_str()) == dev) DetachVdd(v.name);
+  }
+  RefreshVirtualCache();
 }
 
 bool InputController::ExtRect(const std::string& id, RECT* out) const {
@@ -1765,7 +1986,12 @@ void InputController::InjectMove(double dx, double dy) {
     p = ClampToMonitors(p);
     // Pushed off our screens: the computer with the mouse decides where the
     // cursor goes (back, on to another computer, or stays here).
-    EmitEdge(want, "inject");
+    POINT q;
+    if (!armed_) {
+      EmitEdge(want, "inject");  // no layout known here
+    } else if (!AnyButtonDown() && PushedOver(p, dx, dy, &inj_gate_, &q)) {
+      EmitEdge(q, "inject");
+    }
   }
   // Absolute coordinates are relative to the whole virtual desktop.
   RECT u;

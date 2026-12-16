@@ -81,7 +81,9 @@ class SecureLink {
     this.peerOs,
     this._txKey,
     this._rxKey,
-  );
+  ) {
+    remoteAddress;
+  }
 
   final Socket _sock;
   final SocketReader _reader;
@@ -98,7 +100,16 @@ class SecureLink {
   /// Set when the link was created by pairing: the key to persist.
   List<int>? newPairKey;
 
-  InternetAddress get remoteAddress => _sock.remoteAddress;
+  /// Kept from when it connected: a closed socket no longer knows it.
+  late final InternetAddress remoteAddress = _addressOf(_sock);
+  static InternetAddress _addressOf(Socket s) {
+    try {
+      return s.remoteAddress;
+    } on Object {
+      return InternetAddress.anyIPv4; // gone already
+    }
+  }
+
 
   static List<int> _nonce(int dir, int counter) {
     final b = ByteData(12)

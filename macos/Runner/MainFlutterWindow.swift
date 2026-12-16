@@ -132,6 +132,17 @@ final class InputController {
   private var extSerial: UInt32 = 0
   private var remote = false
   private var cursorHidden = false
+  /// The event tap runs on a thread of its own: every mouse move and key of
+  /// this whole Mac waits for its answer, and the main thread also does the
+  /// app's drawing, encryption and slow calls into other apps. Guards what
+  /// the two share; never held while waiting for anything slow.
+  private let mu = NSRecursiveLock()
+  private var gate = EdgeGate()
+  private var injGate = EdgeGate()
+  /// The window under the cursor when the button went down (a drag of it
+  /// towards another computer needs that computer's stand-in display).
+  private var pressed: (id: Int, rect: CGRect)?
+  private var standInAskedAt: TimeInterval = 0
   private var escTimes: [TimeInterval] = []
   private var pendingDX = 0.0
   private var pendingDY = 0.0
@@ -231,10 +242,11 @@ final class InputController {
             sizes: a["sizes"] as? [[Double]] ?? [],
             name: a["name"] as? String ?? "OmniDrop"))
       case "arm":
-        self.peerRects = ((a["rects"] as? [[Double]]) ?? []).compactMap {
+        let rects: [CGRect] = ((a["rects"] as? [[Double]]) ?? []).compactMap {
           $0.count == 4 && $0[2] > 0 && $0[3] > 0
             ? CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) : nil
         }
+        self.locked { self.peerRects = rects }
         result(nil)
       case "unitScale":
         result(1.0)
@@ -319,6 +331,8 @@ final class InputController {
         self.proxies.removeValue(forKey: a["key"] as? String ?? "")?.close()
         result(nil)
       case "warpTo":
+        self.mu.lock()
+        defer { self.mu.unlock() }
         let p = self.inside(CGPoint(x: a["x"] as? Double ?? 0, y: a["y"] as? Double ?? 0))
         CGWarpMouseCursorPosition(p)
         CGAssociateMouseAndMouseCursorPosition(1)  // no 250 ms freeze after the warp
@@ -368,7 +382,67 @@ final class InputController {
   }
 
   private func emit(_ e: [String: Any]) {
-    channel.invokeMethod("event", arguments: e)
+    if Thread.isMainThread {
+      channel.invokeMethod("event", arguments: e)
+    } else {
+      DispatchQueue.main.async { [weak self] in
+        self?.channel.invokeMethod("event", arguments: e)
+      }
+    }
+  }
+
+  private func locked<T>(_ f: () -> T) -> T {
+    mu.lock()
+    defer { mu.unlock() }
+    return f()
+  }
+
+  // MARK: - Dragging windows over
+
+  /// The topmost ordinary window at [p].
+  private static func windowAt(_ p: CGPoint) -> (id: Int, rect: CGRect)? {
+    let list = CGWindowListCopyWindowInfo(
+      [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+    for w in list ?? [] {
+      guard (w[kCGWindowLayer as String] as? Int) == 0,
+        let num = w[kCGWindowNumber as String] as? Int,
+        let bd = w[kCGWindowBounds as String] as? NSDictionary,
+        let r = CGRect(dictionaryRepresentation: bd as CFDictionary), r.contains(p)
+      else { continue }
+      return (num, r)
+    }
+    return nil
+  }
+
+  private func notePressed(at p: CGPoint) {
+    locked { pressed = nil }
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      let w = Self.windowAt(p)
+      self?.locked { self?.pressed = w }
+    }
+  }
+
+  /// Dragging against the edge towards another computer: if it is a window
+  /// (not a text selection or a slider), ask for the stand-in displays it
+  /// can go on to.
+  private func askStandIn() {
+    let now = ProcessInfo.processInfo.systemUptime
+    let w: (id: Int, rect: CGRect)? = locked {
+      guard now - standInAskedAt > 0.5 else { return nil }
+      standInAskedAt = now
+      return pressed
+    }
+    guard let w = w else { return }
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard
+        let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(w.id))
+          as? [[String: Any]],
+        let bd = info.first?[kCGWindowBounds as String] as? NSDictionary,
+        let r = CGRect(dictionaryRepresentation: bd as CFDictionary),
+        hypot(r.minX - w.rect.minX, r.minY - w.rect.minY) > 4
+      else { return }
+      self?.emit(["t": "standin"])
+    }
   }
 
   // MARK: - Capture
@@ -395,14 +469,22 @@ final class InputController {
     else { return false }
     self.tap = tap
     let src = CFMachPortCreateRunLoopSource(nil, tap, 0)
-    CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
-    CGEvent.tapEnable(tap: tap, enable: true)
+    let t = Thread {
+      CFRunLoopAddSource(CFRunLoopGetCurrent(), src, .commonModes)
+      CGEvent.tapEnable(tap: tap, enable: true)
+      CFRunLoopRun()
+    }
+    t.name = "omnidrop.input"
+    t.qualityOfService = .userInteractive
+    t.start()
     let cid = _CGSDefaultConnection()
     _ = CGSSetConnectionProperty(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
     return true
   }
 
   private func handle(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    mu.lock()
+    defer { mu.unlock() }
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
       if let tap = tap { CGEvent.tapEnable(tap: tap, enable: true) }
       return Unmanaged.passUnretained(event)
@@ -429,6 +511,7 @@ final class InputController {
         let ahead = CGPoint(x: event.location.x + dx, y: event.location.y + dy)
         if onStandIn || virtualIDs.contains(where: { CGDisplayBounds($0).contains(ahead) }) {
           draggedOver = true
+          askStandIn()  // keeps them while dragging there
           return Unmanaged.passUnretained(event)
         }
       }
@@ -451,7 +534,10 @@ final class InputController {
         }
         return Unmanaged.passUnretained(event)
       }
-      if type == .leftMouseDown { draggedOver = false }
+      if type == .leftMouseDown {
+        draggedOver = false
+        if !peerRects.isEmpty { notePressed(at: event.location) }
+      }
       if isMove, onStandIn {
         let at = event.location
         // Already there before this move: left there by the other computer
@@ -463,9 +549,12 @@ final class InputController {
           CGAssociateMouseAndMouseCursorPosition(1)
           return nil
         }
-        if !peerRects.isEmpty {
+        let edge = clampToScreens(at)
+        if type == .mouseMoved, let q = edgePush(at: edge, dx: dx, dy: dy),
+          gate.push(dx: dx, dy: dy)
+        {
           enterRemote()
-          emit(["t": "edge", "x": at.x, "y": at.y, "src": "local"])
+          emit(["t": "edge", "x": q.x, "y": q.y, "src": "local"])
         } else {
           CGWarpMouseCursorPosition(clampToScreens(at))
           CGAssociateMouseAndMouseCursorPosition(1)
@@ -473,6 +562,15 @@ final class InputController {
         return nil
       }
       if isMove, !peerRects.isEmpty, let q = edgePush(at: event.location, dx: dx, dy: dy) {
+        // Something is being dragged: it stays here, unless it is a window
+        // (then the stand-in display it can go on to is put there).
+        if type != .mouseMoved {
+          if type == .leftMouseDragged { askStandIn() }
+          return Unmanaged.passUnretained(event)
+        }
+        // Touching the edge is not enough: the menu bar, scroll bars and
+        // the Dock are there. Crossing takes a push.
+        guard gate.push(dx: dx, dy: dy) else { return Unmanaged.passUnretained(event) }
         enterRemote()
         emit(["t": "edge", "x": q.x, "y": q.y, "src": "local"])
         return nil
@@ -536,6 +634,8 @@ final class InputController {
   ]
 
   private func flushMove() {
+    mu.lock()
+    defer { mu.unlock() }
     moveScheduled = false
     if pendingDX == 0 && pendingDY == 0 { return }
     emit(["t": "move", "dx": pendingDX, "dy": pendingDY])
@@ -555,6 +655,8 @@ final class InputController {
   }
 
   private func enterRemote() {
+    mu.lock()
+    defer { mu.unlock() }
     localButtons = Set((0..<5).filter {
       CGEventSource.buttonState(.hidSystemState, button: CGMouseButton(rawValue: UInt32($0))!)
     })
@@ -575,6 +677,8 @@ final class InputController {
   }
 
   private func stopRemote(at p: CGPoint) {
+    mu.lock()
+    defer { mu.unlock() }
     remote = false
     draggedOver = false
     flushMove()
@@ -628,8 +732,8 @@ final class InputController {
 
   /// One virtual display per screen of the other computer.
   private func setVirtual(enable: Bool, sizes: [[Double]], name: String) -> Bool {
+    locked { virtualIDs = [] }
     virtualDisplays = []  // releasing them removes the displays
-    virtualIDs = []
     guard enable else {
       emit(["t": "screens"])
       return true
@@ -661,7 +765,7 @@ final class InputController {
       ]
       guard let d = CGVirtualDisplay(descriptor: desc), d.apply(settings) else { continue }
       virtualDisplays.append(d)
-      virtualIDs.append(d.displayID)
+      locked { virtualIDs.append(d.displayID) }
 
     }
     ensureRealMain()
@@ -727,7 +831,7 @@ final class InputController {
     guard let d = CGVirtualDisplay(descriptor: desc), d.apply(settings) else {
       return "macOS kunde inte skapa en extra skärm"
     }
-    extDisplays[id] = d
+    locked { extDisplays[id] = d }
     let extID = d.displayID
     // Pick the sharp mode: all the pixels, drawn at half size.
     let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
@@ -784,7 +888,7 @@ final class InputController {
 
   private func extendStop(id: String) {
     stopCapture(key: id)
-    guard extDisplays.removeValue(forKey: id) != nil else { return }  // releasing removes it
+    guard locked({ extDisplays.removeValue(forKey: id) }) != nil else { return }  // releasing removes it
     emit(["t": "screens"])
   }
 
@@ -805,17 +909,30 @@ final class InputController {
     localDisplays().contains { $0.contains(p) }
   }
 
-  /// If the cursor at [p] is pushed off our screens into the other
-  /// computer's rectangle, the point where it enters it.
+  /// If the cursor at [p] is pushed off our screens into one of the other
+  /// computers' screens, the point where it enters it. Only straight across
+  /// the edge they share, and not from the corners of a screen: those are
+  /// for hot corners, the clock, the Apple menu.
   private func edgePush(at p: CGPoint, dx: Double, dy: Double) -> CGPoint? {
-    let rects = peerRects.map { $0.insetBy(dx: -3, dy: -3) }
-    if rects.isEmpty { return nil }
-    var probes: [CGPoint] = []
-    if dx > 0 { probes.append(CGPoint(x: p.x + 2, y: p.y)) }
-    if dx < 0 { probes.append(CGPoint(x: p.x - 2, y: p.y)) }
-    if dy > 0 { probes.append(CGPoint(x: p.x, y: p.y + 2)) }
-    if dy < 0 { probes.append(CGPoint(x: p.x, y: p.y - 2)) }
-    return probes.first { q in !onScreen(q) && rects.contains { $0.contains(q) } }
+    if peerRects.isEmpty { return nil }
+    let corner: CGFloat = 12
+    let here = localDisplays().first { $0.contains(p) }
+    func go(_ q: CGPoint, _ sideways: Bool) -> CGPoint? {
+      if onScreen(q) { return nil }
+      if let h = here {
+        let off = sideways ? min(p.y - h.minY, h.maxY - 1 - p.y) : min(p.x - h.minX, h.maxX - 1 - p.x)
+        if off < corner { return nil }
+      }
+      let hit = peerRects.contains {
+        $0.insetBy(dx: sideways ? -3 : 0, dy: sideways ? 0 : -3).contains(q)
+      }
+      return hit ? q : nil
+    }
+    // The way it is pushed the most.
+    if abs(dx) >= abs(dy) {
+      return dx == 0 ? nil : go(CGPoint(x: p.x + (dx > 0 ? 2 : -2), y: p.y), true)
+    }
+    return go(CGPoint(x: p.x, y: p.y + (dy > 0 ? 2 : -2)), false)
   }
 
   /// Nearest point on our screens, a few points inside the edge.
@@ -863,6 +980,8 @@ final class InputController {
   }
 
   private func injectMove(dx: Double, dy: Double) {
+    mu.lock()
+    defer { mu.unlock() }
     let now = ProcessInfo.processInfo.systemUptime
     let cur: CGPoint
     if let p = injPos, now - injTime < 0.25 {
@@ -884,11 +1003,21 @@ final class InputController {
     {
       p = onStandIn(want) ? want : cur  // past its far edge: stay
       injDraggedOver = true
+      askStandIn()
     } else if !onScreen(want) {
       p = clampToScreens(want)
-      // Pushed off our screens: the computer with the mouse decides where
-      // the cursor goes (back, on to another computer, or stays here).
-      emit(["t": "edge", "x": want.x, "y": want.y, "src": "inject"])
+      if peerRects.isEmpty {
+        // No layout known here: the computer with the mouse decides.
+        emit(["t": "edge", "x": want.x, "y": want.y, "src": "inject"])
+      } else if let q = edgePush(at: p, dx: dx, dy: dy) {
+        // Pushed off our screens: the computer with the mouse decides where
+        // the cursor goes (back, on to another computer, or stays here).
+        if heldButtons.contains(0) {
+          askStandIn()
+        } else if heldButtons.isEmpty, injGate.push(dx: dx, dy: dy) {
+          emit(["t": "edge", "x": q.x, "y": q.y, "src": "inject"])
+        }
+      }
     }
     let type: CGEventType
     let btn: CGMouseButton
@@ -911,6 +1040,8 @@ final class InputController {
 
   /// Viewer clicked/moved at an absolute point of our desktop.
   private func injectPoint(_ want: CGPoint, anywhere: Bool = false) {
+    mu.lock()
+    defer { mu.unlock() }
     let p = anywhere ? want : clampToScreens(want)
     let type: CGEventType
     let btn: CGMouseButton
@@ -1228,6 +1359,8 @@ final class InputController {
   }
 
   private func injectButton(_ b: Int, down: Bool) {
+    mu.lock()
+    defer { mu.unlock() }
     // Click where our last injected move put the cursor, not where the
     // system position still lags behind.
     let p: CGPoint
@@ -1246,6 +1379,7 @@ final class InputController {
       }
       lastDown = (b, now, count, p)
       heldButtons.insert(b)
+      if b == 0 { notePressed(at: p) }
     } else {
       count = lastDown?.button == b ? lastDown!.count : 1
       heldButtons.remove(b)
@@ -1318,6 +1452,32 @@ final class InputController {
   }
 }
 
+
+/// How hard the cursor must be pushed against an edge to go over to the
+/// other computer. Sideways a light push; up and down (the menu bar, the
+/// Dock, the taskbar are there) a firm one that lasts a moment.
+/// The same numbers are in windows/runner/input_controller.cpp.
+struct EdgeGate {
+  private var sum = 0.0
+  private var since: TimeInterval = 0
+  private var last: TimeInterval = 0
+
+  mutating func push(dx: Double, dy: Double) -> Bool {
+    let now = ProcessInfo.processInfo.systemUptime
+    if now - last > 0.25 {
+      sum = 0
+      since = now
+    }
+    last = now
+    let sideways = abs(dx) >= abs(dy)
+    sum += sideways ? abs(dx) : abs(dy)
+    guard sum >= (sideways ? 40 : 120), now - since >= (sideways ? 0.06 : 0.18) else {
+      return false
+    }
+    last = 0
+    return true
+  }
+}
 
 /// Captures one display with ScreenCaptureKit and hands out JPEGs.
 @available(macOS 12.3, *)

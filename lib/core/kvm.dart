@@ -530,6 +530,23 @@ class KvmService {
   String? virtualMonitor;
   String? virtualPeerChoice;
   List<List<double>> virtualScreens = [];
+
+  /// The stand-in displays are only there while a window is dragged to or
+  /// shown on another computer. Having them all the time costs a lot: the
+  /// system draws them, apps open windows there that nobody sees, and every
+  /// reconnect rearranges the whole desktop.
+  bool standInsOnDemand = false;
+  DateTime _standInUntil = DateTime(0);
+
+  void _keepStandIns(Duration d) {
+    final t = DateTime.now().add(d);
+    if (t.isAfter(_standInUntil)) _standInUntil = t;
+  }
+
+  bool get _standInsNeeded =>
+      !standInsOnDemand ||
+      shared.isNotEmpty ||
+      DateTime.now().isBefore(_standInUntil);
   List<double>? get virtualRect => unionOf(virtualScreens);
   String? _virtualApplied;
 
@@ -594,6 +611,7 @@ class KvmService {
   /// ago: one that is off would leave a screen nobody sees, where windows
   /// (even ours) open and vanish.
   bool _wantsVirtual(String id) {
+    if (!_standInsNeeded) return false;
     final p = peer(id);
     if (p.connected) return true;
     final g = p.goneSince;
@@ -917,6 +935,7 @@ class KvmService {
     final w = shared.remove(id);
     _missed.remove(id);
     if (w == null) return;
+    _keepStandIns(const Duration(seconds: 10));
     _log(
       'fönstret "${w.title}" visas inte längre på ${_name(w.peer)}'
       '${why == null ? '' : ' ($why)'}',
@@ -1801,6 +1820,12 @@ class KvmService {
     // connection: TCP keeps waiting for minutes. Quiet for 15 s = gone, so
     // we reconnect as soon as it is back.
     final now = DateTime.now();
+    if (standInsOnDemand &&
+        virtualScreens.isNotEmpty &&
+        !_standInsNeeded &&
+        !_standInBusy) {
+      await _applyVirtual();
+    }
     for (final p in _peers.values) {
       final link = p.link;
       // A phone used as screen may doze a little: give it longer.
@@ -2754,6 +2779,7 @@ class KvmService {
     // again on the next scan, and it sends its own again.
     for (final e in shared.entries.toList()) {
       if (e.value.peer == id) {
+        _keepStandIns(const Duration(seconds: 20));
         shared.remove(e.key);
         await backend.stopWindowCapture(e.key);
       }
@@ -2812,7 +2838,9 @@ class KvmService {
     final rects = [
       for (final id in enabledIds)
         if (peer(id).connected && peer(id).ready && pairs[id]?.rect != null)
-          pairs[id]!.rect!,
+          // Its screens, not the box around them: where it has no screen
+          // there is nothing to cross to.
+          ..._mappedPeer(id, pairs[id]!.rect!),
     ];
     await backend.arm(rects);
   }
@@ -2876,6 +2904,8 @@ class KvmService {
     final ours = <int>[];
     for (final e in shared.entries.toList()) {
       if (e.value.peer == peerId) {
+        // Until they have been brought back (or it is here again).
+        _keepStandIns(windowRescueDelay + const Duration(seconds: 15));
         shared.remove(e.key);
         ours.add(e.key);
         await backend.stopWindowCapture(e.key);
@@ -2955,6 +2985,7 @@ class KvmService {
 
   // ------------------------------------------------- events from this machine
 
+  bool _standInBusy = false;
   DateTime _lastEdgeLog = DateTime.fromMillisecondsSinceEpoch(0);
 
   Future<void> _onLocalEvent(Map<String, dynamic> e) async {
@@ -2992,6 +3023,20 @@ class KvmService {
     }
     final link = _linkOf(target);
     switch (e['t']) {
+      case 'standin':
+        // A window is being dragged against the edge towards another
+        // computer: now the display it can go on to is needed.
+        if (!standInsOnDemand || !virtualMode) return;
+        final had = virtualScreens.isNotEmpty;
+        _keepStandIns(const Duration(seconds: 15));
+        if (had || _standInBusy) return;
+        _standInBusy = true;
+        try {
+          await _applyVirtual();
+        } finally {
+          _standInBusy = false;
+        }
+        _log('ett fönster dras över: ${virtualScreens.length} skärm(ar) för det');
       case 'edge':
         final x = (e['x'] as num).toDouble(), y = (e['y'] as num).toDouble();
         if (e['src'] == 'inject') {

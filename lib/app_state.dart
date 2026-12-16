@@ -311,6 +311,9 @@ class AppState {
     } on Object {
       // first run
     }
+    // On a Mac a stand-in display can be made in a moment, so it is only
+    // there while a window goes over.
+    k.standInsOnDemand = Platform.isMacOS;
     _kvm = k;
     k.appInfo = () => Health.instance.info;
     try {

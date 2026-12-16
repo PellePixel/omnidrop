@@ -20,6 +20,20 @@
 #include <thread>
 #include <vector>
 
+// How hard the cursor must be pushed against an edge to go over to the
+// other computer. Sideways a light push; up and down (the taskbar, title
+// bars and menus are there) a firm one that lasts a moment.
+// The same numbers are in macos/Runner/MainFlutterWindow.swift.
+class EdgeGate {
+ public:
+  bool Push(double dx, double dy);
+
+ private:
+  double sum_ = 0;
+  ULONGLONG since_ = 0;
+  ULONGLONG last_ = 0;
+};
+
 // Captures the local mouse/keyboard when the cursor leaves the screen towards
 // the other computer, and injects input coming from it.
 class InputController {
@@ -90,7 +104,14 @@ class InputController {
   POINT ClampToMonitors(POINT p) const;
   bool OnScreen(POINT p) const;
   double ScaleAt(POINT p) const;
-  bool InPeer(POINT p) const;
+  bool InPeer(POINT p, bool sideways) const;
+  // At the edge towards another computer, and pushed hard enough.
+  bool PushedOver(POINT at, double dx, double dy, EdgeGate* gate,
+                  POINT* enter) const;
+  // Picks the stand-in monitor (and puts it on the desktop), or with
+  // [enable] off takes the driver's monitors off it. Returns its name.
+  std::string ResolveVirtual(bool enable, const std::string& chosen);
+  std::vector<RECT> CachedMonitors() const;  // Monitors(), cheap
   bool EdgePush(POINT p, double dx, double dy, POINT* enter) const;
   POINT Inside(POINT p, int inset = 3) const;
   bool PlaceVirtual(LONG x, LONG y);
@@ -138,6 +159,10 @@ class InputController {
   // Device name (\\.\DISPLAYn) of the monitor standing in for the other
   // computer, e.g. from a virtual display driver. Empty = none.
   std::string virtual_device_;
+  std::atomic<bool> virtual_wanted_{false};
+  EdgeGate raw_gate_;   // platform thread
+  EdgeGate hook_gate_;  // hook thread
+  EdgeGate inj_gate_;   // platform thread
   // Extended screens: other device's id -> monitor device name.
   std::map<std::string, std::string> ext_devices_;
   POINT park_{0, 0};
@@ -161,6 +186,8 @@ class InputController {
   mutable std::mutex vr_mu_;
   RECT vr_cache_{0, 0, 0, 0};
   bool vr_valid_ = false;
+  std::set<std::string> ghosts_;  // virtual displays: no place for the cursor
+  std::vector<RECT> real_cache_;
   double vr_scale_ = 1.0;  // the stand-in's DPI scale (1 or 2)
   std::mutex remote_mu_;  // EnterRemote / StopRemote one at a time
   std::atomic<bool> ensuring_{false};

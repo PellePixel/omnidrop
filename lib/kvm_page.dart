@@ -398,7 +398,7 @@ class _KvmPageState extends State<KvmPage> {
       if (on.any(computer)) ...[
         Text(
           'Dra datorerna dit de står. Musen går över där skärmarna möts'
-          '${kvm.virtualMode ? ' – samma placering syns i systemets skärminställningar' : ''}:',
+          '${kvm.virtualMode && !Platform.isMacOS ? ' – samma placering syns i systemets skärminställningar' : ''}:',
           style: TextStyle(color: cs.onSurfaceVariant),
         ),
         const SizedBox(height: 8),
@@ -857,12 +857,12 @@ class _VirtualCardState extends State<_VirtualCard> {
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
               title: Text(
-                mac ? 'Visa $peerName i Systeminställningar → Skärmar' : 'Använd en virtuell skärm i Windows bildskärmsinställningar',
+                mac ? 'Dra fönster från Macen till $peerName' : 'Använd en virtuell skärm i Windows bildskärmsinställningar',
               ),
               subtitle: Text(
                 mac
-                    ? 'Skapar en virtuell skärm i samma storlek som '
-                          '$peerName. Dra den på plats som en vanlig skärm.'
+                    ? 'Dra ett fönster mot kanten och håll kvar ett ögonblick: '
+                          'det fortsätter på $peerName.'
                     : 'Windows får en virtuell skärm i samma storlek som '
                           '$peerName som du placerar under '
                           'Inställningar → System → Bildskärm.',
@@ -948,26 +948,18 @@ class _VirtualCardState extends State<_VirtualCard> {
                   child: const Text('Avinstallera virtuell skärm'),
                 ),
             ],
-            if (on) ...[
+            if (on && !mac) ...[
               const SizedBox(height: 4),
               Text(
-                mac
-                    ? 'Musen stannar aldrig på den virtuella skärmen; den går '
-                          'direkt över till $peerName. Om en app någon '
-                          'gång öppnar ett fönster där: stäng av och på igen.'
-                    : 'Placera skärmen dit $peerName står. Musen '
-                          'stannar aldrig på den; den går direkt över.',
+                'Placera skärmen dit $peerName står. Musen '
+                'stannar aldrig på den; den går direkt över.',
                 style: TextStyle(color: cs.onSurfaceVariant),
               ),
               const SizedBox(height: 8),
               FilledButton.tonalIcon(
-                onPressed: () => _open(
-                  mac
-                      ? 'x-apple.systempreferences:com.apple.Displays-Settings.extension'
-                      : 'ms-settings:display',
-                ),
+                onPressed: () => _open('ms-settings:display'),
                 icon: const Icon(Icons.desktop_windows_outlined),
-                label: Text(mac ? 'Öppna Skärmar' : 'Öppna Bildskärm'),
+                label: const Text('Öppna Bildskärm'),
               ),
             ],
           ],

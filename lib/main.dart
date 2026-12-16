@@ -558,9 +558,11 @@ class _HomePageState extends State<HomePage> {
       context: context,
       barrierDismissible: false,
       builder: (c) {
-        done.then((_) {
+        void close(Object? _) {
           if (c.mounted) Navigator.of(c).pop(false);
-        });
+        }
+
+        done.then(close, onError: close);
         return AlertDialog(
           icon: const Icon(Icons.nfc, size: 40),
           title: const Text('Håll taggen mot telefonens baksida'),
@@ -586,6 +588,7 @@ class _HomePageState extends State<HomePage> {
     }
     if (tag == null) return;
     final text = Sensors.describeTag(tag);
+    _snack('Läst. Ta bort telefonen från taggen. Skickar till $name …');
     String? id;
     for (final p in app.discovery.peers.values) {
       if (p.address == addr) id = p.id;

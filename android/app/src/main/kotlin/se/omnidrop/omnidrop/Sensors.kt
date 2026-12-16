@@ -28,7 +28,10 @@ import java.nio.charset.Charset
  */
 class Sensors(private val activity: FragmentActivity) {
     private var scanResult: MethodChannel.Result? = null
-    private var nfcResult: MethodChannel.Result? = null
+    @Volatile private var nfcResult: MethodChannel.Result? = null
+
+    /** Counts scans and planned stops, so an old one never stops a new. */
+    private var nfcUse = 0
     private val main = Handler(Looper.getMainLooper())
 
     fun handle(method: String, args: Map<String, Any?>, result: MethodChannel.Result) {
@@ -45,9 +48,13 @@ class Sensors(private val activity: FragmentActivity) {
             "scanDocument" -> scan(result)
             "readNfc" -> readNfc((args["timeout"] as? Int) ?: 30, result)
             "cancelNfc" -> {
-                stopNfc()
-                nfcResult?.success(null)
-                nfcResult = null
+                // Without a scan underway a tag just read may still be held
+                // to the phone: leave that wait alone.
+                nfcResult?.let {
+                    nfcResult = null
+                    stopNfcSoon(GRACE_MS)
+                    it.success(null)
+                }
                 result.success(null)
             }
             "confirm" -> confirm(
@@ -126,20 +133,27 @@ class Sensors(private val activity: FragmentActivity) {
         if (!nfc.isEnabled) return result.error("nfcoff", "NFC är avstängt", null)
         nfcResult?.success(null)
         nfcResult = result
+        nfcUse++ // a stop planned for an earlier scan no longer applies
         val flags = NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_NFC_B or
             NfcAdapter.FLAG_READER_NFC_F or NfcAdapter.FLAG_READER_NFC_V or
             NfcAdapter.FLAG_READER_NO_PLATFORM_SOUNDS
         nfc.enableReaderMode(activity, { tag -> onTag(tag) }, flags, Bundle())
         main.postDelayed({
             if (nfcResult === result) {
-                stopNfc()
                 nfcResult = null
+                stopNfcSoon(GRACE_MS)
                 result.success(null)
             }
         }, timeout * 1000L)
     }
 
     private fun onTag(tag: Tag) {
+        // Nobody waits (just cancelled, or the same tag again): only keep
+        // Android from acting on it.
+        if (nfcResult == null) {
+            main.post { if (nfcResult == null) holdTag(tag) }
+            return
+        }
         val records = mutableListOf<Map<String, String>>()
         try {
             Ndef.get(tag)?.let { ndef ->
@@ -176,10 +190,33 @@ class Sensors(private val activity: FragmentActivity) {
         val id = tag.id.joinToString(":") { "%02X".format(it) }
         val techs = tag.techList.map { it.substringAfterLast('.') }
         main.post {
-            stopNfc()
-            nfcResult?.success(mapOf("id" to id, "techs" to techs, "records" to records))
+            val waiting = nfcResult
             nfcResult = null
+            holdTag(tag)
+            waiting?.success(mapOf("id" to id, "techs" to techs, "records" to records))
         }
+    }
+
+    /** Reading stays on until [tag] is taken away: stopped while it is still
+     *  there, Android finds it anew and does its own thing with it (asks to
+     *  pair a speaker, opens a link). */
+    private fun holdTag(tag: Tag) {
+        val use = nfcUse + 1 // the one stopNfcSoon below gives it
+        val held = try {
+            NfcAdapter.getDefaultAdapter(activity)?.ignore(
+                tag, GONE_MS, { if (use == nfcUse) stopNfc() }, main,
+            ) == true
+        } catch (e: Exception) {
+            false
+        }
+        // Not possible to follow (already gone): a moment is enough.
+        stopNfcSoon(if (held) HOLD_MS else GRACE_MS)
+    }
+
+    /** Stops reading after [ms], unless a new scan or tag came in between. */
+    private fun stopNfcSoon(ms: Long) {
+        val use = ++nfcUse
+        main.postDelayed({ if (use == nfcUse) stopNfc() }, ms)
     }
 
     private fun stopNfc() {
@@ -220,6 +257,15 @@ class Sensors(private val activity: FragmentActivity) {
 
     companion object {
         private const val SCAN_REQUEST = 0x5CA7
+
+        /** A tag unseen this long has been taken away. */
+        private const val GONE_MS = 1000
+
+        /** After a cancelled scan: time to take the phone away. */
+        private const val GRACE_MS = 2500L
+
+        /** At most this long with a tag left against the phone. */
+        private const val HOLD_MS = 60_000L
         private val AUTH = if (Build.VERSION.SDK_INT >= 30) {
             BiometricManager.Authenticators.BIOMETRIC_STRONG or
                 BiometricManager.Authenticators.DEVICE_CREDENTIAL

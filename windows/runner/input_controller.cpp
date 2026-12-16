@@ -1618,10 +1618,10 @@ std::vector<RECT> InputController::CachedMonitors() const {
 
 bool InputController::PushedOver(POINT at, double dx, double dy, EdgeGate* gate,
                                  POINT* enter) const {
-  return EdgePush(at, dx, dy, enter) && gate->Push(dx, dy);
+  return EdgePush(at, dx, dy, enter) && gate->Push(dx, dy, gate != &inj_gate_);
 }
 
-bool EdgeGate::Push(double dx, double dy) {
+bool EdgeGate::Push(double dx, double dy, bool timed) {
   const ULONGLONG now = GetTickCount64();
   if (now - last_ > 250) {
     sum_ = 0;
@@ -1630,9 +1630,8 @@ bool EdgeGate::Push(double dx, double dy) {
   last_ = now;
   const bool sideways = std::abs(dx) >= std::abs(dy);
   sum_ += sideways ? std::abs(dx) : std::abs(dy);
-  if (sum_ < (sideways ? 40 : 120) || now - since_ < (sideways ? 60u : 180u)) {
-    return false;
-  }
+  if (sum_ < (sideways ? 40 : 120)) return false;
+  if (timed && now - since_ < (sideways ? 60u : 180u)) return false;
   last_ = 0;
   return true;
 }

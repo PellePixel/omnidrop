@@ -1014,7 +1014,7 @@ final class InputController {
         // the cursor goes (back, on to another computer, or stays here).
         if heldButtons.contains(0) {
           askStandIn()
-        } else if heldButtons.isEmpty, injGate.push(dx: dx, dy: dy) {
+        } else if heldButtons.isEmpty, injGate.push(dx: dx, dy: dy, timed: false) {
           emit(["t": "edge", "x": q.x, "y": q.y, "src": "inject"])
         }
       }
@@ -1462,7 +1462,9 @@ struct EdgeGate {
   private var since: TimeInterval = 0
   private var last: TimeInterval = 0
 
-  mutating func push(dx: Double, dy: Double) -> Bool {
+  /// [timed] false: moves from another computer come in bursts over the
+  /// network, so only how far counts, not for how long.
+  mutating func push(dx: Double, dy: Double, timed: Bool = true) -> Bool {
     let now = ProcessInfo.processInfo.systemUptime
     if now - last > 0.25 {
       sum = 0
@@ -1471,7 +1473,7 @@ struct EdgeGate {
     last = now
     let sideways = abs(dx) >= abs(dy)
     sum += sideways ? abs(dx) : abs(dy)
-    guard sum >= (sideways ? 40 : 120), now - since >= (sideways ? 0.06 : 0.18) else {
+    guard sum >= (sideways ? 40 : 120), !timed || now - since >= (sideways ? 0.06 : 0.18) else {
       return false
     }
     last = 0

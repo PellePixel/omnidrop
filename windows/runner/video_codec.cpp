@@ -187,6 +187,10 @@ bool H264Encoder::Init(int w, int h, int bitrate) {
   SetU32(api_, CODECAPI_AVEncCommonMeanBitRate, static_cast<ULONG>(bitrate));
   SetU32(api_, CODECAPI_AVEncMPVDefaultBPictureCount, 0);
   SetU32(api_, CODECAPI_AVEncMPVGOPSize, 3600);
+  // The encoder runs on the processor: fast settings and two threads, not
+  // all of them, or a big moving window makes the whole PC slow.
+  SetU32(api_, CODECAPI_AVEncCommonQualityVsSpeed, 0);
+  SetU32(api_, CODECAPI_AVEncNumWorkerThreads, 2);
 
   bool ok = false;
   IMFMediaType* out = nullptr;

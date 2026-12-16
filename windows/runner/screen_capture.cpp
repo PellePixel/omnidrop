@@ -109,6 +109,8 @@ void ScreenCapture::Stop() {
 
 void ScreenCapture::Run(int max_width, int fps) {
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  // The PC's own programs and the mouse come first.
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
   IWICImagingFactory* factory = nullptr;
   CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                    IID_PPV_ARGS(&factory));
@@ -234,6 +236,7 @@ void ScreenCapture::Run(int max_width, int fps) {
           fbi.bmiHeader.biPlanes = 1;
           fbi.bmiHeader.biBitCount = 32;
           fbi.bmiHeader.biCompression = BI_RGB;
+          if (wgc_w == w && wgc_h == h) SetStretchBltMode(mem, COLORONCOLOR);
           StretchDIBits(mem, 0, 0, w, h, 0, 0, wgc_w, wgc_h,
                         wgc_frame.data(), &fbi, DIB_RGB_COLORS, SRCCOPY);
           drawn = true;
@@ -395,7 +398,11 @@ void ScreenCapture::Run(int max_width, int fps) {
                                                    std::chrono::milliseconds(200))
                                         : interval;
     const auto spent = std::chrono::steady_clock::now() - started;
-    if (spent < pace) std::this_thread::sleep_for(pace - spent);
+    // Rest at least as long as the work took: a huge window that always
+    // moves gets fewer pictures instead of taking the whole processor.
+    const auto rest = std::max<std::chrono::steady_clock::duration>(
+        pace - spent, spent);
+    std::this_thread::sleep_for(rest);
   }
 
   if (dib) {

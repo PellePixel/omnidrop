@@ -26,7 +26,9 @@
 // The same numbers are in macos/Runner/MainFlutterWindow.swift.
 class EdgeGate {
  public:
-  bool Push(double dx, double dy);
+  // [timed] false: moves from another computer come in bursts over the
+  // network, so only how far counts, not for how long.
+  bool Push(double dx, double dy, bool timed);
 
  private:
   double sum_ = 0;

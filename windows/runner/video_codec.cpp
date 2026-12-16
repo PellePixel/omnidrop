@@ -211,6 +211,43 @@ bool H264Available() {
 
 // ------------------------------------------------------------------ encoder
 
+void HalfSize(const uint8_t* bgra, int stride, int w, int h,
+              std::vector<uint8_t>* out, int* ow, int* oh) {
+  const int hw = (w / 2) & ~1, hh = (h / 2) & ~1;
+  *ow = hw;
+  *oh = hh;
+  out->resize(static_cast<size_t>(hw) * hh * 4);
+  for (int y = 0; y < hh; y++) {
+    const uint8_t* a = bgra + static_cast<size_t>(2 * y) * stride;
+    const uint8_t* b = a + stride;
+    uint8_t* d = out->data() + static_cast<size_t>(y) * hw * 4;
+    int x = 0;
+    for (; x + 4 <= hw; x += 4) {
+      const auto row = [x](const uint8_t* p, int k) {
+        return _mm_loadu_si128(
+            reinterpret_cast<const __m128i*>(p + x * 8 + k * 16));
+      };
+      const __m128 l =
+          _mm_castsi128_ps(_mm_avg_epu8(row(a, 0), row(b, 0)));
+      const __m128 r =
+          _mm_castsi128_ps(_mm_avg_epu8(row(a, 1), row(b, 1)));
+      const __m128i even =
+          _mm_castps_si128(_mm_shuffle_ps(l, r, _MM_SHUFFLE(2, 0, 2, 0)));
+      const __m128i odd =
+          _mm_castps_si128(_mm_shuffle_ps(l, r, _MM_SHUFFLE(3, 1, 3, 1)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(d + x * 4),
+                       _mm_avg_epu8(even, odd));
+    }
+    for (; x < hw; x++) {
+      for (int c = 0; c < 4; c++) {
+        d[x * 4 + c] = static_cast<uint8_t>(
+            (a[x * 8 + c] + a[x * 8 + 4 + c] + b[x * 8 + c] +
+             b[x * 8 + 4 + c] + 2) >> 2);
+      }
+    }
+  }
+}
+
 H264Encoder::~H264Encoder() { Release(); }
 
 void H264Encoder::Release() {

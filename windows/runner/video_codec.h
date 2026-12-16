@@ -19,6 +19,11 @@ struct IMFSample;
 // the Media Feature Pack).
 bool H264Available();
 
+// Half the width and height: every 2x2 pixels become their average.
+// [out] is [w]/2 x [h]/2 (both rounded down to even), tightly packed.
+void HalfSize(const uint8_t* bgra, int stride, int w, int h,
+              std::vector<uint8_t>* out, int* ow, int* oh);
+
 class H264Encoder {
  public:
   H264Encoder() = default;

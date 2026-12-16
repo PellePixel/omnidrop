@@ -182,6 +182,9 @@ final class InputController {
   init(channel: FlutterMethodChannel) {
     self.channel = channel
     MacUnlock.shared.start()
+    // Questions to other apps wait for their answer, by default for many
+    // seconds if one hangs: everything here, the links too, would stop.
+    AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.5)
     channel.setMethodCallHandler { [weak self] call, result in
       guard let self = self else { return }
       let a = call.arguments as? [String: Any] ?? [:]
@@ -1412,22 +1415,28 @@ final class InputController {
 
   /// Our window [id]: closed, minimized or neither.
   private func windowState(id: Int) -> String {
+    // macOS leaves minimized windows out of its window list: ask the window
+    // itself (found while it was shown).
+    if let w = axKnown[id] {
+      var v: CFTypeRef?
+      let err = AXUIElementCopyAttributeValue(w, kAXMinimizedAttribute as CFString, &v)
+      if err == .success, (v as? Bool) == true { return "min" }
+      if err == .invalidUIElement {
+        axKnown[id] = nil
+        return "gone"
+      }
+    }
     guard
       let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(id))
         as? [[String: Any]])?.first
     else { return "gone" }
     if (info[kCGWindowIsOnscreen as String] as? Bool) == true { return "ok" }
-    guard let (w, _) = axWindow(id: id) else {
-      // Some apps keep a closed window around, unseen.
-      return axNote.hasPrefix("(0,") ? "gone" : "ok"
-    }
-    var v: CFTypeRef?
-    AXUIElementCopyAttributeValue(w, kAXMinimizedAttribute as CFString, &v)
-    return (v as? Bool) == true ? "min" : "ok"
+    // Some apps keep a closed window around, unseen.
+    return axWindow(id: id) == nil && axNote.hasPrefix("(0,") ? "gone" : "ok"
   }
 
   private func windowAct(id: Int, act: String) {
-    guard let (w, _) = axWindow(id: id) else { return }
+    guard let w = axKnown[id] ?? axWindow(id: id)?.0 else { return }
     switch act {
     case "restore":
       AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanFalse)

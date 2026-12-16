@@ -148,9 +148,12 @@ void ScreenCapture::Send(std::vector<uint8_t> data, RECT area, int w, int h,
 
 std::string ScreenCapture::Summary() {
   std::lock_guard<std::mutex> lock(flow_mu_);
-  char b[160];
-  snprintf(b, sizeof(b), "%s, kodning %.1f ms, fram och visad %.0f ms, %lld bilder",
-           how_.c_str(), encode_ms_, trip_ms_, pictures_);
+  char b[200];
+  snprintf(b, sizeof(b),
+           "%s, kodning %.1f ms (i r\xC3\xB6" "relse %.1f ms, %lld bilder), "
+           "fram och visad %.0f ms, %lld bilder",
+           how_.c_str(), encode_ms_, quick_ms_, quick_pictures_, trip_ms_,
+           pictures_);
   return b;
 }
 
@@ -163,8 +166,14 @@ bool ScreenCapture::RunWindowVideo(WgcWindow* wgc, int max_width) {
   struct Restore {
     ~Restore() { timeEndPeriod(1); }
   } restore;
-  H264Encoder encoder;
-  std::vector<uint8_t> frame, shown, piece;
+  // [encoder]: every pixel. [quick]: half the size, while much of a big
+  // window moves (scrolling, dragging): a quarter of the work and data, so
+  // it follows the hand. Sharp again as soon as it calms down.
+  H264Encoder encoder, quick;
+  std::vector<uint8_t> frame, shown, piece, half;
+  bool moving = false;
+  double sharp_ms = 0, quick_ms = 0;
+  auto last_big = Clock::time_point{};
   int fw = 0, fh = 0, sw = 0, sh = 0;
   int sharpened = 0;
   auto last_change = Clock::now();
@@ -178,7 +187,7 @@ bool ScreenCapture::RunWindowVideo(WgcWindow* wgc, int max_width) {
     // At most 60 pictures a second, and as much rest as work for a window
     // that takes long to encode, so the PC stays usable.
     const auto gap = std::chrono::microseconds(
-        std::max(15000, static_cast<int>(encode_ms_ * 2000)));
+        std::max(15000, static_cast<int>((moving ? quick_ms : sharp_ms) * 2000)));
     const auto since = Clock::now() - last_start;
     if (since < gap) std::this_thread::sleep_for(gap - since);
 
@@ -190,56 +199,92 @@ bool ScreenCapture::RunWindowVideo(WgcWindow* wgc, int max_width) {
       return false;
     }
     bool changed = false;
+    bool quick_key = false;  // the first small picture must be whole
     if (fresh) {
       changed = key || fw != sw || fh != sh || shown.size() != frame.size() ||
                 std::memcmp(frame.data(), shown.data(), frame.size()) != 0;
+      // How much of it: lines that are not as before.
+      if (changed && fw == sw && fh == sh && shown.size() == frame.size()) {
+        const size_t line = static_cast<size_t>(sw) * 4;
+        int lines = 0;
+        for (int y = 0; y < sh; y += 4) {
+          lines += std::memcmp(frame.data() + y * line, shown.data() + y * line,
+                               line) != 0;
+        }
+        if (lines * 4 > sh / 6) {
+          const auto now = Clock::now();
+          // The second in a row: a movement, not just something new.
+          if (now - last_big < std::chrono::milliseconds(200) &&
+              sharp_ms > 8) {
+            if (!moving) quick_key = true;
+            moving = true;
+          }
+          last_big = now;
+        }
+      }
       if (changed) {
         std::swap(frame, shown);
         sw = fw;
         sh = fh;
       }
     }
+    // Calm again: the whole picture at once with every pixel.
+    const bool settle =
+        moving && Clock::now() - last_big > std::chrono::milliseconds(180);
+    if (settle) moving = false;
     const int passes = 5;
     const bool sharpen =
         !changed && !key && !shown.empty() && sharpened < passes &&
         Clock::now() - last_change >
             std::chrono::milliseconds(200 + 100 * sharpened);
-    if (shown.empty() || !(changed || key || sharpen)) {
+    if (shown.empty() || !(changed || key || sharpen || settle)) {
       if (key) key_ = true;  // nothing to send yet
       WaitForSingleObject(wake_, sharpened < passes ? 50 : 250);
       continue;
     }
     last_start = Clock::now();
-    const int w = sw & ~1, h = sh & ~1;
-    const double px = static_cast<double>(w) * h * quality_ / 0.8;
+    int w = sw & ~1, h = sh & ~1;
+    const uint8_t* pixels = shown.data();
+    int stride = sw * 4;
+    if (moving) {
+      HalfSize(shown.data(), stride, sw, sh, &half, &w, &h);
+      pixels = half.data();
+      stride = w * 4;
+    }
+    H264Encoder& enc = moving ? quick : encoder;
+    const double px =
+        static_cast<double>(w) * h * quality_ / 0.8 * (moving ? 2 : 1);
     // Room must stay on a 100 Mbit/s port and on Wi-Fi; a still picture is
     // sharpened afterwards.
     const int rate =
         static_cast<int>(std::min(20e6, std::max(4e6, px * 60 * 0.08)));
-    bool whole = key;
-    if (!encoder.ready() || encoder.width() != w || encoder.height() != h) {
-      if (!encoder.Init(w, h, rate)) {
+    bool whole = key || settle || quick_key;
+    if (!enc.ready() || enc.width() != w || enc.height() != h) {
+      if (!enc.Init(w, h, rate)) {
         key_ = true;
         return false;
       }
       whole = true;
     }
-    encoder.SetBitrate(rate);
+    enc.SetBitrate(rate);
     bool is_whole = false;
-    if (!encoder.Encode(shown.data(), sw * 4,
-                        whole, &piece, &is_whole)) {
+    if (!enc.Encode(pixels, stride, whole, &piece, &is_whole)) {
       key_ = true;
       return false;
     }
     const double ms =
         std::chrono::duration<double, std::milli>(Clock::now() - last_start)
             .count();
+    double& mean = moving ? quick_ms : sharp_ms;
+    mean = mean == 0 ? ms : mean * 0.9 + ms * 0.1;
     {
       std::lock_guard<std::mutex> lock(flow_mu_);
-      encode_ms_ = encode_ms_ == 0 ? ms : encode_ms_ * 0.9 + ms * 0.1;
-      how_ = std::to_string(w) + "x" + std::to_string(h);
+      encode_ms_ = sharp_ms;
+      quick_ms_ = quick_ms;
+      if (moving) quick_pictures_++;
+      how_ = std::to_string(sw) + "x" + std::to_string(sh);
     }
-    if (changed || key) {
+    if (changed || key || settle) {
       sharpened = 0;
       last_change = last_start;
     } else {

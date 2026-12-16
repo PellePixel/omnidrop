@@ -77,6 +77,8 @@ class ScreenCapture {
   std::deque<std::chrono::steady_clock::time_point> sent_;
   double trip_ms_ = 0;
   double encode_ms_ = 0;
+  double quick_ms_ = 0;
+  long long quick_pictures_ = 0;
   long long pictures_ = 0;
   std::string how_;
 };

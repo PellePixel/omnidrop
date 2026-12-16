@@ -92,6 +92,7 @@ abstract class InputBackend {
     String key, {
     bool keyFrame = false,
     double? quality,
+    bool ack = false,
   }) async {}
 
   /// Extended screen: creates an extra display on this computer for another
@@ -1047,15 +1048,22 @@ class KvmService {
     final w = shared[id];
     final data = e['data'];
     if (w == null || data is! Uint8List) return;
-    final link = peer(w.peer).pictureLink;
-    if (link == null) return;
-    final bin = peer(w.peer).binary;
     final video = e['v'] as String?;
+    final link = peer(w.peer).pictureLink;
+    if (link == null) {
+      if (video != null) unawaited(backend.captureControl('w$id', ack: true));
+      return;
+    }
+    final bin = peer(w.peer).binary;
     if (video != null) {
-      w.flow.maxInFlight = 2; // shallow: latest wins, little queueing
+      // The capture itself waits for receipts before it makes another
+      // picture, so nothing made is thrown away here (that would cost a
+      // whole picture, and those are big and slow).
+      w.flow.maxInFlight = 8;
       if (!w.flow.take(e['key'] == true, () {
         unawaited(backend.captureControl('w$id', keyFrame: true));
       })) {
+        unawaited(backend.captureControl('w$id', ack: true));
         return;
       }
       unawaited(
@@ -1234,7 +1242,7 @@ class KvmService {
       case 'wack':
         if (shared[id]?.peer != from) return;
         final q = shared[id]?.flow.ack();
-        if (q != null) await backend.captureControl('w$id', quality: q);
+        await backend.captureControl('w$id', quality: q, ack: true);
       case 'wkey?':
         if (shared[id]?.peer != from) return;
         shared[id]!.flow.wantWhole();
@@ -1680,7 +1688,7 @@ class KvmService {
   /// receipt. False if not connected or no receipt came.
   Future<bool> sendSecure(String peerId, Map<String, dynamic> msg) async {
     final link = peer(peerId).link;
-    if (link == null) return false;
+    if (link == null) return _sendOnce(peerId, msg);
     // Older versions show it but never answer: sent is as good as it gets.
     if (!peer(peerId).receipts) {
       await link.send(msg);
@@ -1698,6 +1706,34 @@ class KvmService {
       return false;
     } finally {
       _msgAcks.remove(id);
+    }
+  }
+
+  /// No link to [peerId] (sharing the mouse with it is switched off, here
+  /// or there): an encrypted connection for just this message.
+  Future<bool> _sendOnce(String peerId, Map<String, dynamic> msg) async {
+    final addr = addressOf(peerId);
+    if (pairs[peerId] == null || addr == null) return false;
+    SecureLink? v;
+    try {
+      v = await SecureLink.connect(
+        host: addr,
+        port: portOf?.call(peerId) ?? port,
+        myId: myId,
+        myName: myName,
+        myOs: myOs,
+        expectPeerId: peerId,
+        lookup: (pid) => pairs[pid]?.key,
+        confirm: (_) async => false,
+      ).timeout(const Duration(seconds: 8));
+      await v.send({'t': 'lane', 'kind': 'message'});
+      await v.send(msg);
+      final r = await v.receive().timeout(const Duration(seconds: 8));
+      return r?['t'] == 'msgok' && r?['id'] == msg['id'];
+    } on Object {
+      return false; // not reachable, or a version that doesn't know this
+    } finally {
+      v?.close();
     }
   }
 
@@ -2637,6 +2673,26 @@ class KvmService {
       }
       if (first == null) {
         link.close();
+        return;
+      }
+      if (first['t'] == 'lane' && first['kind'] == 'message') {
+        // One message from a paired device whose mouse sharing is off:
+        // it proved who it is, and gets nothing but this message through.
+        try {
+          if (link.newPairKey == null) {
+            final m = await link.receive().timeout(const Duration(seconds: 8));
+            if (m != null && m['t'] == 'msg') {
+              onMessage?.call({...m, 'from': id, 'secure': true});
+              await link.send({'t': 'msgok', 'id': m['id']});
+              // Read it before we hang up (the other side closes first).
+              await link.receive().timeout(const Duration(seconds: 3));
+            }
+          }
+        } on Object {
+          // gone: the sender sees no receipt
+        } finally {
+          link.close();
+        }
         return;
       }
       if (first['t'] == 'lane') {

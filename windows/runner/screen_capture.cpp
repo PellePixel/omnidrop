@@ -4,10 +4,12 @@
 #include "wgc_capture.h"
 
 #include <objidl.h>
+#include <timeapi.h>
 #include <wincodec.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 
@@ -92,9 +94,168 @@ bool EncodeJpeg(IWICImagingFactory* factory, const uint8_t* bits, UINT w,
 }  // namespace
 
 ScreenCapture::ScreenCapture(FrameFn on_frame, std::function<RECT()> area)
-    : on_frame_(std::move(on_frame)), area_(std::move(area)) {}
+    : on_frame_(std::move(on_frame)), area_(std::move(area)) {
+  wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+}
 
-ScreenCapture::~ScreenCapture() { Stop(); }
+ScreenCapture::~ScreenCapture() {
+  Stop();
+  if (wake_) CloseHandle(wake_);
+}
+
+// Pieces of video underway at once. Enough to keep going over a short gap
+// on Wi-Fi; more would only be a queue, and a queue is delay.
+static constexpr size_t kMaxInFlight = 3;
+
+bool ScreenCapture::Room() {
+  std::lock_guard<std::mutex> lock(flow_mu_);
+  // No receipt for a second: lost (a broken connection), don't wait on.
+  if (!sent_.empty() && std::chrono::steady_clock::now() - sent_.back() >
+                            std::chrono::seconds(1)) {
+    sent_.clear();
+  }
+  return sent_.size() < kMaxInFlight;
+}
+
+void ScreenCapture::Ack() {
+  {
+    std::lock_guard<std::mutex> lock(flow_mu_);
+    if (!sent_.empty()) {
+      const double ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - sent_.front())
+                            .count();
+      trip_ms_ = trip_ms_ == 0 ? ms : trip_ms_ * 0.9 + ms * 0.1;
+      sent_.pop_front();
+    }
+  }
+  SetEvent(wake_);
+}
+
+void ScreenCapture::Send(std::vector<uint8_t> data, RECT area, int w, int h,
+                         bool whole) {
+  {
+    std::lock_guard<std::mutex> lock(flow_mu_);
+    sent_.push_back(std::chrono::steady_clock::now());
+    pictures_++;
+  }
+  if (!on_frame_(std::move(data), area, RECT{0, 0, w, h}, w, h,
+                 whole ? kVideoWhole : kVideo)) {
+    std::lock_guard<std::mutex> lock(flow_mu_);
+    if (!sent_.empty()) sent_.pop_back();
+    key_ = true;
+  }
+}
+
+std::string ScreenCapture::Summary() {
+  std::lock_guard<std::mutex> lock(flow_mu_);
+  char b[160];
+  snprintf(b, sizeof(b), "%s, kodning %.1f ms, fram och visad %.0f ms, %lld bilder",
+           how_.c_str(), encode_ms_, trip_ms_, pictures_);
+  return b;
+}
+
+bool ScreenCapture::RunWindowVideo(WgcWindow* wgc, int max_width) {
+  using Clock = std::chrono::steady_clock;
+  // Windows' timers tick every 15.6 ms unless asked for better.
+  timeBeginPeriod(1);
+  struct Restore {
+    ~Restore() { timeEndPeriod(1); }
+  } restore;
+  H264Encoder encoder;
+  std::vector<uint8_t> frame, shown, piece;
+  int fw = 0, fh = 0, sw = 0, sh = 0;
+  int sharpened = 0;
+  auto last_change = Clock::now();
+  auto last_start = Clock::time_point{};
+  while (running_) {
+    if (wgc->failed() || !IsWindow(window_)) return false;
+    if (!Room()) {
+      WaitForSingleObject(wake_, 100);
+      continue;
+    }
+    // At most 60 pictures a second on the graphics card. On the processor
+    // 30, and as much rest as work, so the PC stays usable.
+    const auto gap = encoder.hardware()
+                         ? std::chrono::microseconds(15000)
+                         : std::chrono::microseconds(std::max(
+                               30000, static_cast<int>(encode_ms_ * 2000)));
+    const auto since = Clock::now() - last_start;
+    if (since < gap) std::this_thread::sleep_for(gap - since);
+
+    // The newest picture, now that there is room for it.
+    const bool fresh = wgc->Latest(&frame, &fw, &fh);
+    const bool key = key_.exchange(false);
+    if (fresh && (fw > max_width || fw < 16 || fh < 16)) {
+      key_ = true;
+      return false;
+    }
+    const size_t row = static_cast<size_t>(fw) * 4;
+    bool changed = false;
+    if (fresh) {
+      changed = key || fw != sw || fh != sh || shown.size() != frame.size() ||
+                std::memcmp(frame.data(), shown.data(), frame.size()) != 0;
+      if (changed) {
+        std::swap(frame, shown);
+        sw = fw;
+        sh = fh;
+      }
+    }
+    const int passes = encoder.hardware() ? 8 : 5;
+    const bool sharpen =
+        !changed && !key && !shown.empty() && sharpened < passes &&
+        Clock::now() - last_change >
+            std::chrono::milliseconds(200 + 100 * sharpened);
+    if (shown.empty() || !(changed || key || sharpen)) {
+      if (key) key_ = true;  // nothing to send yet
+      WaitForSingleObject(wake_, sharpened < passes ? 50 : 250);
+      continue;
+    }
+    last_start = Clock::now();
+    const int w = sw & ~1, h = sh & ~1;
+    const double px = static_cast<double>(w) * h * quality_ / 0.8;
+    // Hardware: for 60 pictures a second. Room must stay on a 100 Mbit/s
+    // port and on Wi-Fi; a still picture is sharpened afterwards.
+    const int rate = static_cast<int>(
+        encoder.hardware() ? std::min(25e6, std::max(6e6, px * 60 * 0.12))
+                           : std::min(16e6, std::max(3e6, px * 30 * 0.08)));
+    bool whole = key;
+    if (!encoder.ready() || encoder.width() != w || encoder.height() != h) {
+      if (!encoder.Init(w, h, rate)) {
+        key_ = true;
+        return false;
+      }
+      whole = true;
+      // The processor's encoder is heavy: the PC's own programs first.
+      SetThreadPriority(GetCurrentThread(),
+                        encoder.hardware() ? THREAD_PRIORITY_NORMAL
+                                           : THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    encoder.SetBitrate(rate);
+    bool is_whole = false;
+    if (!encoder.Encode(shown.data(), static_cast<int>(row == 0 ? 0 : static_cast<size_t>(sw) * 4),
+                        whole, &piece, &is_whole)) {
+      key_ = true;
+      return false;
+    }
+    const double ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - last_start)
+            .count();
+    {
+      std::lock_guard<std::mutex> lock(flow_mu_);
+      encode_ms_ = encode_ms_ == 0 ? ms : encode_ms_ * 0.9 + ms * 0.1;
+      how_ = encoder.name() + " " + std::to_string(w) + "x" + std::to_string(h);
+    }
+    if (changed || key) {
+      sharpened = 0;
+      last_change = last_start;
+    } else {
+      sharpened++;
+    }
+    if (!piece.empty()) Send(std::move(piece), area_(), w, h, is_whole);
+    piece.clear();
+  }
+  return true;
+}
 
 void ScreenCapture::Start(int max_width, int fps) {
   Stop();
@@ -104,6 +265,7 @@ void ScreenCapture::Start(int max_width, int fps) {
 
 void ScreenCapture::Stop() {
   running_ = false;
+  if (wake_) SetEvent(wake_);
   if (thread_.joinable()) thread_.join();
 }
 
@@ -128,7 +290,10 @@ void ScreenCapture::Run(int max_width, int fps) {
   // PrintWindow as before.
   // (Released before COM is, at the end.)
   auto wgc = std::make_unique<WgcWindow>();
-  const bool use_wgc = window_ && wgc->Start(window_);
+  const bool use_wgc = window_ && wgc->Start(window_, wake_);
+  if (use_wgc && video_ && RunWindowVideo(wgc.get(), max_width)) {
+    running_ = false;
+  }
   std::vector<uint8_t> wgc_frame;
   int wgc_w = 0, wgc_h = 0;
   // The whole window as PrintWindow draws it (window mode only).
@@ -165,14 +330,16 @@ void ScreenCapture::Run(int max_width, int fps) {
     bool whole = false;
     if (!encoder.Encode(px, stride, key, &jpeg, &whole)) return false;
     if (jpeg.empty()) return true;  // held back by the encoder for now
-    if (!on_frame_(jpeg, area, RECT{0, 0, w, h}, w, h,
-                   whole ? kVideoWhole : kVideo)) {
-      key_ = true;
-    }
+    Send(std::move(jpeg), area, w, h, whole);
+    jpeg.clear();
     return true;
   };
 
   while (running_ && factory) {
+    if (video && !Room()) {
+      WaitForSingleObject(wake_, 100);
+      continue;
+    }
     const auto started = std::chrono::steady_clock::now();
     const RECT u = area_();
     if (u.right - u.left < 2 || u.bottom - u.top < 2) {
@@ -270,10 +437,12 @@ void ScreenCapture::Run(int max_width, int fps) {
         StretchBlt(mem, 0, 0, w, h, screen, u.left, u.top, uw, uh, SRCCOPY);
       }
 
-      // The real cursor isn't part of a screen grab: draw it in.
+      // The real cursor isn't part of a screen grab: draw it in. Not for a
+      // single window: that is used with the other computer's own cursor,
+      // and this one would trail behind it.
       CURSORINFO ci{};
       ci.cbSize = sizeof(ci);
-      if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor) {
+      if (!window_ && GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor) {
         ICONINFO ii{};
         if (GetIconInfo(ci.hCursor, &ii)) {
           const int x = static_cast<int>(

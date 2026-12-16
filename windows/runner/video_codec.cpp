@@ -10,8 +10,10 @@
 #include <initguid.h>
 
 #include <codecapi.h>
+#include <emmintrin.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 
@@ -55,21 +57,74 @@ inline uint8_t Clamp(int v) {
 }
 
 // BT.709, video range (16-235), both ways; chroma from 2x2 averages.
+// Four pixels at a time (SSE2, every 64-bit PC has it): this runs for every
+// picture of a window in use.
 void BgraToNv12(const uint8_t* src, int stride, int w, int h, uint8_t* dst) {
   uint8_t* uv = dst + static_cast<size_t>(w) * h;
+  const __m128i zero = _mm_setzero_si128();
+  const __m128i ky = _mm_setr_epi16(16, 157, 47, 0, 16, 157, 47, 0);
+  const __m128i round_y = _mm_set1_epi32(128 + (16 << 8));
+  const auto add_pairs = [](__m128i a, __m128i b) {
+    const __m128 x = _mm_castsi128_ps(a), y = _mm_castsi128_ps(b);
+    return _mm_add_epi32(
+        _mm_castps_si128(_mm_shuffle_ps(x, y, _MM_SHUFFLE(2, 0, 2, 0))),
+        _mm_castps_si128(_mm_shuffle_ps(x, y, _MM_SHUFFLE(3, 1, 3, 1))));
+  };
   for (int y = 0; y < h; y++) {
     const uint8_t* s = src + static_cast<size_t>(y) * stride;
     uint8_t* d = dst + static_cast<size_t>(y) * w;
-    for (int x = 0; x < w; x++) {
+    int x = 0;
+    for (; x + 8 <= w; x += 8) {
+      __m128i part[2];
+      for (int k = 0; k < 2; k++) {
+        const __m128i p = _mm_loadu_si128(
+            reinterpret_cast<const __m128i*>(s + (x + k * 4) * 4));
+        part[k] = _mm_srai_epi32(
+            _mm_add_epi32(
+                add_pairs(_mm_madd_epi16(_mm_unpacklo_epi8(p, zero), ky),
+                          _mm_madd_epi16(_mm_unpackhi_epi8(p, zero), ky)),
+                round_y),
+            8);
+      }
+      const __m128i v = _mm_packs_epi32(part[0], part[1]);
+      _mm_storel_epi64(reinterpret_cast<__m128i*>(d + x),
+                       _mm_packus_epi16(v, v));
+    }
+    for (; x < w; x++) {
       const int b = s[x * 4], g = s[x * 4 + 1], r = s[x * 4 + 2];
       d[x] = static_cast<uint8_t>(((47 * r + 157 * g + 16 * b + 128) >> 8) + 16);
     }
   }
+  const __m128i ku = _mm_setr_epi16(113, -87, -26, 0, 113, -87, -26, 0);
+  const __m128i kv = _mm_setr_epi16(-10, -103, 113, 0, -10, -103, 113, 0);
+  const __m128i round_c = _mm_set1_epi32(512 + (128 << 10));
   for (int y = 0; y < h / 2; y++) {
     const uint8_t* s0 = src + static_cast<size_t>(2 * y) * stride;
     const uint8_t* s1 = s0 + stride;
     uint8_t* d = uv + static_cast<size_t>(y) * w;
-    for (int x = 0; x < w / 2; x++) {
+    int x = 0;
+    for (; x + 2 <= w / 2; x += 2) {
+      const __m128i a =
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(s0 + x * 8));
+      const __m128i b =
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(s1 + x * 8));
+      const __m128i lo = _mm_add_epi16(_mm_unpacklo_epi8(a, zero),
+                                       _mm_unpacklo_epi8(b, zero));
+      const __m128i hi = _mm_add_epi16(_mm_unpackhi_epi8(a, zero),
+                                       _mm_unpackhi_epi8(b, zero));
+      const __m128i sum =
+          _mm_add_epi16(_mm_unpacklo_epi64(lo, hi), _mm_unpackhi_epi64(lo, hi));
+      // u0 u1 v0 v1
+      __m128i c =
+          add_pairs(_mm_madd_epi16(sum, ku), _mm_madd_epi16(sum, kv));
+      c = _mm_srai_epi32(_mm_add_epi32(c, round_c), 10);
+      c = _mm_shuffle_epi32(c, _MM_SHUFFLE(3, 1, 2, 0));
+      c = _mm_packs_epi32(c, c);
+      c = _mm_packus_epi16(c, c);
+      const int four = _mm_cvtsi128_si32(c);
+      std::memcpy(d + x * 2, &four, 4);
+    }
+    for (; x < w / 2; x++) {
       const int i = x * 8;
       const int b = s0[i] + s0[i + 4] + s1[i] + s1[i + 4];
       const int g = s0[i + 1] + s0[i + 5] + s1[i + 1] + s1[i + 5];
@@ -160,6 +215,7 @@ bool H264Available() {
 H264Encoder::~H264Encoder() { Release(); }
 
 void H264Encoder::Release() {
+  hw_.reset();
   if (mft_) {
     mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
     mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
@@ -170,10 +226,26 @@ void H264Encoder::Release() {
   header_.clear();
 }
 
-bool H264Encoder::Init(int w, int h, int bitrate) {
+// The graphics card's encoder failed while in use: not again this run.
+static std::atomic<int> g_hw_failures{0};
+
+bool H264Encoder::Init(int w, int h, int bitrate, bool allow_hw) {
   Release();
   StartMF();
   if (w < 16 || h < 16 || (w & 1) || (h & 1)) return false;
+  if (allow_hw && g_hw_failures < 3) {
+    auto hw = std::make_unique<HwEncoder>();
+    if (hw->Init(w, h, 60, bitrate)) {
+      hw_ = std::move(hw);
+      w_ = w;
+      h_ = h;
+      rate_ = bitrate;
+      nv12_.resize(static_cast<size_t>(w) * h * 3 / 2);
+      start_ = std::chrono::steady_clock::now();
+      last_time_ = -1;
+      return true;
+    }
+  }
   if (FAILED(CoCreateInstance(CLSID_CMSH264EncoderMFT, nullptr,
                               CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mft_)))) {
     return false;
@@ -239,8 +311,9 @@ bool H264Encoder::Init(int w, int h, int bitrate) {
 }
 
 void H264Encoder::SetBitrate(int bitrate) {
-  if (!api_ || std::abs(bitrate - rate_) <= rate_ / 20) return;
+  if (std::abs(bitrate - rate_) <= rate_ / 20) return;
   rate_ = bitrate;
+  if (hw_) return hw_->SetBitrate(bitrate);
   SetU32(api_, CODECAPI_AVEncCommonMeanBitRate, static_cast<ULONG>(bitrate));
 }
 
@@ -248,11 +321,8 @@ bool H264Encoder::Encode(const uint8_t* bgra, int stride, bool key,
                          std::vector<uint8_t>* out, bool* whole) {
   out->clear();
   *whole = false;
-  if (!mft_) return false;
-  if (key) SetU32(api_, CODECAPI_AVEncVideoForceKeyFrame, 1);
+  if (!ready()) return false;
   BgraToNv12(bgra, stride, w_, h_, nv12_.data());
-  IMFSample* s = SampleOf(nv12_.data(), nv12_.size());
-  if (!s) return false;
   // Real time stamps (100 ns), so the bit rate is spread over real time.
   long long t = std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - start_)
@@ -260,6 +330,19 @@ bool H264Encoder::Encode(const uint8_t* bgra, int stride, bool key,
                 10;
   if (t <= last_time_) t = last_time_ + 1;
   last_time_ = t;
+  if (hw_) {
+    if (hw_->Encode(nv12_, t, key, out, whole)) return true;
+    // The card's encoder gave up: the processor takes over, from a whole
+    // picture.
+    g_hw_failures++;
+    out->clear();
+    *whole = false;
+    if (!Init(w_, h_, rate_, false)) return false;
+    return Encode(bgra, stride, true, out, whole);
+  }
+  if (key) SetU32(api_, CODECAPI_AVEncVideoForceKeyFrame, 1);
+  IMFSample* s = SampleOf(nv12_.data(), nv12_.size());
+  if (!s) return false;
   s->SetSampleTime(t);
   s->SetSampleDuration(333333);
   HRESULT hr = mft_->ProcessInput(0, s, 0);

@@ -310,7 +310,12 @@ void InputController::HandleCall(
     }
     POINT cur;
     GetCursorPos(&cur);
+    EncodableList video;
+    for (const auto& c : captures_) {
+      video.push_back(EncodableValue(c.first + ": " + c.second->Summary()));
+    }
     result->Success(EncodableValue(EncodableMap{
+        {EncodableValue("video"), EncodableValue(video)},
         {EncodableValue("hooks"), EncodableValue(hooks_ok_.load())},
         {EncodableValue("peerRects"), EncodableValue(armed)},
         {EncodableValue("remote"), EncodableValue(remote_.load())},
@@ -574,6 +579,7 @@ void InputController::HandleCall(
     auto it = captures_.find(GetString(a, "key", "desk"));
     if (it != captures_.end()) {
       if (GetBool(a, "keyFrame", false)) it->second->RequestKeyFrame();
+      if (GetBool(a, "ack", false)) it->second->Ack();
       const double q = GetDouble(a, "quality", 0);
       if (q > 0) it->second->SetQuality(static_cast<float>(q));
     }
@@ -1014,7 +1020,10 @@ bool InputController::EmitFrame(const std::string& id, EncodableMap event) {
         }
       }
     }
-    if (pending >= 2) return false;
+    // (Video holds itself back, see ScreenCapture: dropping a piece of it
+    // would cost a whole picture.)
+    const bool video = event.count(EncodableValue("v")) > 0;
+    if (pending >= (video ? 6 : 2)) return false;
     wake = queue_.empty();
     queue_.push_back(std::move(event));
   }

@@ -29,9 +29,11 @@ struct WgcWindow::Impl {
   winrt::com_ptr<ID3D11Texture2D> staging;
   winrt::Windows::Graphics::SizeInt32 size{0, 0};
   bool failed = false;
+  winrt::event_token token{};
 
   ~Impl() {
     try {
+      if (pool && token) pool.FrameArrived(token);
       if (session) session.Close();
       if (pool) pool.Close();
     } catch (...) {
@@ -44,7 +46,7 @@ WgcWindow::~WgcWindow() = default;
 
 bool WgcWindow::failed() const { return !impl_ || impl_->failed; }
 
-bool WgcWindow::Start(HWND hwnd) {
+bool WgcWindow::Start(HWND hwnd, HANDLE arrived) {
   impl_.reset();
   try {
     if (!wgc::GraphicsCaptureSession::IsSupported()) return false;
@@ -77,6 +79,10 @@ bool WgcWindow::Start(HWND hwnd) {
     m->pool = wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
         m->device, winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, 2,
         m->size);
+    if (arrived) {
+      m->token = m->pool.FrameArrived(
+          [arrived](const auto&, const auto&) { SetEvent(arrived); });
+    }
     m->session = m->pool.CreateCaptureSession(m->item);
     using winrt::Windows::Foundation::Metadata::ApiInformation;
     const wchar_t* cls = L"Windows.Graphics.Capture.GraphicsCaptureSession";

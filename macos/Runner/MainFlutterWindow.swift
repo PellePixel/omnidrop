@@ -273,6 +273,7 @@ final class InputController {
         if #available(macOS 12.3, *), let s = self.streamers[a["key"] as? String ?? "desk"] as? ScreenStreamer {
           if a["keyFrame"] as? Bool == true { s.requestKeyFrame() }
           if let q = a["quality"] as? Double { s.setQuality(q) }
+          if a["ack"] as? Bool == true { s.ack() }
         }
         result(nil)
       case "pointTo":
@@ -1591,6 +1592,32 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     return f()
   }
 
+  /// Video pieces on their way to the viewer. With enough underway the
+  /// next picture waits here, as the newest one, instead of queueing on
+  /// the network (late) or being thrown away after encoding (costs a whole
+  /// picture). Guarded by lock.
+  private var inFlight = 0
+  private var sentAt = Date.distantPast
+  private static let maxInFlight = 3
+  private var room: Bool {  // call with the lock held
+    if inFlight > 0, Date().timeIntervalSince(sentAt) > 1 { inFlight = 0 }
+    return !video || inFlight < ScreenStreamer.maxInFlight
+  }
+
+  /// The viewer shows a piece: room for the newest picture.
+  func ack() {
+    queue.async {
+      let next: CVPixelBuffer? = self.locked {
+        self.inFlight = max(0, self.inFlight - 1)
+        guard !self.stopped, !self.pending, self.room, let n = self.latest else { return nil }
+        self.latest = nil
+        self.pending = true
+        return n
+      }
+      if let n = next { self.process(n) }
+    }
+  }
+
   /// The next picture is sent whole (a viewer missed a part).
   func requestKeyFrame() { locked { wantKey = true } }
 
@@ -1715,7 +1742,13 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
       // picture a few more times: video gets sharper with every one.
       var again = false
       let pb: CVPixelBuffer? = locked {
-        if stopped || pending || lastPB == nil { return nil }
+        if stopped || pending || lastPB == nil || !room { return nil }
+        if let n = latest {  // waited for room, and no receipt came
+          latest = nil
+          pending = true
+          lastPB = n
+          return n
+        }
         if !wantKey {
           let still = Date().timeIntervalSince(lastLossy)
           guard sharpened < 5, still > 0.25 + 0.12 * Double(sharpened) else { return nil }
@@ -1814,10 +1847,11 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     // One picture on its way at a time; keep the newest for afterwards.
     let busy: Bool = locked {
       if stopped { return true }
-      if pending {
+      if pending || !room {
         latest = pb
         return true
       }
+      latest = nil
       pending = true
       return false
     }
@@ -1967,7 +2001,13 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
           return
         }
         DispatchQueue.main.async {
-          if !self.locked({ self.stopped }) { self.onVideo?(data, rect, whole, w, h) }
+          let go: Bool = self.locked {
+            if self.stopped { return false }
+            self.inFlight += 1
+            self.sentAt = Date()
+            return true
+          }
+          if go { self.onVideo?(data, rect, whole, w, h) }
           self.queue.async { self.finishOne() }
         }
       }
@@ -1977,9 +2017,12 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
   /// One picture is done: handle the newest one that waited, if any.
   private func finishOne() {
     let next: CVPixelBuffer? = locked {
-      let n = stopped ? nil : latest
+      guard !stopped, room, let n = latest else {
+        if stopped { latest = nil }
+        pending = false
+        return nil
+      }
       latest = nil
-      if n == nil { pending = false }
       return n
     }
     if let n = next { process(n) }

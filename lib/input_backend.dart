@@ -383,12 +383,14 @@ class ChannelInputBackend implements InputBackend {
     String key, {
     bool keyFrame = false,
     double? quality,
+    bool ack = false,
   }) async {
     try {
       await _ch.invokeMethod('captureControl', {
         'key': key,
         'keyFrame': keyFrame,
         'quality': ?quality,
+        if (ack) 'ack': true,
       });
     } on Object catch (e, st) {
       Health.instance.error('captureControl: $e', st);
@@ -523,6 +525,7 @@ class NullInputBackend implements InputBackend {
     String key, {
     bool keyFrame = false,
     double? quality,
+    bool ack = false,
   }) async {}
   @override
   Future<void> proxyClose(String key) async {}

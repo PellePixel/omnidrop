@@ -5,6 +5,7 @@
 #include "flutter_window.h"
 #include "utils.h"
 #include "vdd_installer.h"
+#include "video_bench.h"
 
 #include <cstdio>
 
@@ -49,6 +50,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // Elevated helper mode: install/remove the virtual display driver.
   const int vdd_result = vdd::HandleCommandLine(command_line);
   if (vdd_result >= 0) return vdd_result;
+  if (RunVideoBench(command_line)) return EXIT_SUCCESS;
   SetUnhandledExceptionFilter(OnCrash);
   // One OmniDrop per user: two would install two mouse hooks fighting over
   // the cursor (choppy, jumping) and over the ports and settings file.

@@ -4,6 +4,10 @@
 #include <windows.h>
 
 #include <atomic>
+#include <string>
+#include <mutex>
+#include <deque>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <thread>
@@ -11,6 +15,8 @@
 
 // Captures the desktop on its own thread and hands out JPEG pictures
 // (only when something changed), for showing this PC on another device.
+class WgcWindow;
+
 class ScreenCapture {
  public:
   // [patch]: the changed part, in picture pixels, of a picture [pw]x[ph];
@@ -30,7 +36,15 @@ class ScreenCapture {
   void Start(int max_width, int fps);
   void Stop();
   // The next picture is sent whole (a viewer missed a patch).
-  void RequestKeyFrame() { key_ = true; }
+  void RequestKeyFrame() {
+    key_ = true;
+    SetEvent(wake_);
+  }
+  // Video: the viewer shows a piece (or it was dropped on the way): room
+  // for the next one.
+  void Ack();
+  // For troubleshooting: encoder, size, how long things take.
+  std::string Summary();
   // JPEG quality 0.2-0.9, lowered on slow connections.
   void SetQuality(float q) { quality_ = q; }
   // Capture this window itself (PrintWindow) instead of the screen area:
@@ -41,6 +55,12 @@ class ScreenCapture {
 
  private:
   void Run(int max_width, int fps);
+  // A window as video, picture by picture as it changes. True: stopped;
+  // false: not possible (any more), the general way takes over.
+  bool RunWindowVideo(WgcWindow* wgc, int max_width);
+  bool Room();
+  // Hands a piece of video on; keeps count of what is underway.
+  void Send(std::vector<uint8_t> data, RECT area, int w, int h, bool whole);
 
   FrameFn on_frame_;
   std::function<RECT()> area_;
@@ -50,6 +70,15 @@ class ScreenCapture {
   std::atomic<float> quality_{0.8f};
   HWND window_ = nullptr;
   bool video_ = false;
+
+  // Something happened (new frame, receipt, stop): look right away.
+  HANDLE wake_ = nullptr;
+  std::mutex flow_mu_;
+  std::deque<std::chrono::steady_clock::time_point> sent_;
+  double trip_ms_ = 0;
+  double encode_ms_ = 0;
+  long long pictures_ = 0;
+  std::string how_;
 };
 
 #endif  // RUNNER_SCREEN_CAPTURE_H_

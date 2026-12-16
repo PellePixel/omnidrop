@@ -137,6 +137,7 @@ class FakeBackend implements InputBackend {
     String key, {
     bool keyFrame = false,
     double? quality,
+    bool ack = false,
   }) async {}
   @override
   Future<void> proxyClose(String key) async {}

@@ -222,8 +222,8 @@ class Messenger {
       ..why = ok
           ? null
           : isPaired(m.peer)
-          ? 'Inte ansluten. Ihopkopplade enheter får meddelanden krypterat: '
-                'slå på enheten under musikonen.'
+          ? 'Kom inte fram. Kontrollera att OmniDrop är öppet och uppdaterat '
+                'på den andra enheten.'
           : 'Enheten svarade inte.';
     _changes.add(null);
     await _save();

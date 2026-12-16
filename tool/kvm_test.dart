@@ -175,9 +175,11 @@ class FakeBackend implements InputBackend {
     String key, {
     bool keyFrame = false,
     double? quality,
+    bool ack = false,
   }) async => calls.add(
     'captureControl $key${keyFrame ? ' key' : ''}'
-    '${quality == null ? '' : ' q${quality.toStringAsFixed(2)}'}',
+    '${quality == null ? '' : ' q${quality.toStringAsFixed(2)}'}'
+    '${ack ? ' ack' : ''}',
   );
   @override
   Future<void> proxyClose(String key) async => calls.add('proxyClose $key');
@@ -616,6 +618,25 @@ Future<void> main() async {
     'till en äldre version: räknas som skickat direkt',
   );
   b.peer('aaa').receipts = true;
+  // Mouse sharing switched off at the other side: messages still arrive,
+  // encrypted and with a receipt, but nothing else opens.
+  gotMsg = null;
+  a.enabled.remove('bbb');
+  final kept = b.peer('aaa').link;
+  b.peer('aaa').link = null;
+  final once = await b.sendSecure('aaa', {
+    't': 'msg',
+    'id': 'm3',
+    'from': 'zzz',
+    'name': 'PC',
+    'text': 'fast den är avstängd',
+  });
+  check(
+    once && gotMsg?['from'] == 'bbb' && gotMsg?['secure'] == true,
+    'meddelande fram även när musdelning är avstängd',
+  );
+  b.peer('aaa').link = kept;
+  a.enabled.add('bbb');
 
   // 9b2. Only the changed part of the screen is sent.
   ma.calls.clear();

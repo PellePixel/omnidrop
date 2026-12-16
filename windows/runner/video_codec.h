@@ -5,7 +5,11 @@
 
 #include <chrono>
 #include <cstdint>
+#include <memory>
+#include <string>
 #include <vector>
+
+#include "hw_encoder.h"
 
 struct IMFTransform;
 struct ICodecAPI;
@@ -27,7 +31,8 @@ class H264Encoder {
   H264Encoder& operator=(const H264Encoder&) = delete;
 
   // False: no H.264 encoder on this PC (then JPEG as before).
-  bool Init(int w, int h, int bitrate);
+  // The graphics card's encoder when there is one, else the processor.
+  bool Init(int w, int h, int bitrate, bool allow_hw = true);
   void SetBitrate(int bitrate);
   // Top-down 32-bit BGRX pixels in. [out]: one picture's pieces (may be
   // empty while the encoder holds it), [whole]: it is a whole picture.
@@ -35,12 +40,15 @@ class H264Encoder {
               std::vector<uint8_t>* out, bool* whole);
   int width() const { return w_; }
   int height() const { return h_; }
-  bool ready() const { return mft_ != nullptr; }
+  bool ready() const { return hw_ || mft_ != nullptr; }
+  bool hardware() const { return hw_ != nullptr; }
+  std::string name() const { return hw_ ? hw_->name() : "processorn"; }
 
  private:
   void Release();
   bool Drain(std::vector<uint8_t>* out, bool* whole);
 
+  std::unique_ptr<HwEncoder> hw_;
   IMFTransform* mft_ = nullptr;
   ICodecAPI* api_ = nullptr;
   int w_ = 0;

@@ -598,7 +598,11 @@ class _HomePageState extends State<HomePage> {
       port: port,
       text: text,
     );
-    _snack(m.failed ? 'Kom inte fram till $name' : 'Skickat till $name: $text');
+    _snack(
+      m.failed
+          ? 'Taggen lästes ($text) men kom inte fram till $name. ${m.why ?? ''}'
+          : 'Skickat till $name: $text',
+    );
   }
 
   Future<void> _sendGuarded(

@@ -19,7 +19,8 @@ class WgcWindow {
   WgcWindow& operator=(const WgcWindow&) = delete;
 
   // False: not available here (older Windows, no GPU…): use PrintWindow.
-  bool Start(HWND hwnd);
+  // [arrived] (an event) is set for every new frame.
+  bool Start(HWND hwnd, HANDLE arrived = nullptr);
   // The newest frame since the last call, as top-down BGRA ([w]x[h],
   // stride w*4). False: nothing new (the window didn't change).
   bool Latest(std::vector<uint8_t>* bgra, int* w, int* h);

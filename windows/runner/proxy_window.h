@@ -31,6 +31,9 @@ class ProxyWindows {
   // The cursor was put there by another computer, not by someone here.
   static void CursorPutAt(POINT p);
 
+  // "min", "show" or "max": what happened to the real window.
+  void Act(const std::string& key, const std::string& act);
+
   void Show(const std::string& key, RECT r, const std::wstring& title);
   // [patch] (x, y, w, h; may be null = whole picture): the part of a
   // [pw]x[ph] picture that [jpeg] shows. [video]: [jpeg] is a piece of
@@ -65,6 +68,7 @@ class ProxyWindows {
     // and size; the real window over there follows as far as it can, and
     // its picture is fitted into this one.
     bool pinned = false;
+    bool away = false;  // minimized because the real window was
     bool applying = false;  // our own SetWindowPos (from the other side)
     RECT size_from{0, 0, 0, 0};
     std::unique_ptr<H264Decoder> decoder;
@@ -78,6 +82,7 @@ class ProxyWindows {
   void Pointer(Proxy* p, LPARAM lp, bool real = false);
   void Button(Proxy* p, LPARAM lp, int b, bool down);
   void AskWhole(Proxy* p);
+  void Tell(Proxy* p, const char* what);
   // The visible rect (client area) on screen, and telling the other
   // computer where it is now ([live]: still being dragged).
   static RECT Visible(HWND hwnd);

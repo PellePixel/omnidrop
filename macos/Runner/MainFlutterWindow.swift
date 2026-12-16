@@ -339,6 +339,16 @@ final class InputController {
       case "bringBackWindow":
         self.bringBackWindow(id: a["id"] as? Int ?? 0)
         result(nil)
+      case "windowState":
+        result(self.windowState(id: a["id"] as? Int ?? 0))
+      case "windowAct":
+        self.windowAct(id: a["id"] as? Int ?? 0, act: a["act"] as? String ?? "")
+        result(nil)
+      case "windowButton":
+        result(self.windowButton(id: a["id"] as? Int ?? 0))
+      case "proxyAct":
+        self.proxies[a["key"] as? String ?? ""]?.act(a["act"] as? String ?? "")
+        result(nil)
       case "focusWindow":
         self.focusWindow(id: a["id"] as? Int ?? 0)
         result(nil)
@@ -1400,6 +1410,83 @@ final class InputController {
     }
   }
 
+  /// Our window [id]: closed, minimized or neither.
+  private func windowState(id: Int) -> String {
+    guard
+      let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(id))
+        as? [[String: Any]])?.first
+    else { return "gone" }
+    if (info[kCGWindowIsOnscreen as String] as? Bool) == true { return "ok" }
+    guard let (w, _) = axWindow(id: id) else {
+      // Some apps keep a closed window around, unseen.
+      return axNote.hasPrefix("(0,") ? "gone" : "ok"
+    }
+    var v: CFTypeRef?
+    AXUIElementCopyAttributeValue(w, kAXMinimizedAttribute as CFString, &v)
+    return (v as? Bool) == true ? "min" : "ok"
+  }
+
+  private func windowAct(id: Int, act: String) {
+    guard let (w, _) = axWindow(id: id) else { return }
+    switch act {
+    case "restore":
+      AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+    case "close":
+      if let b = axButton(w, kAXCloseButtonAttribute) {
+        AXUIElementPerformAction(b, kAXPressAction as CFString)
+      }
+    default: break
+    }
+  }
+
+  private func axButton(_ w: AXUIElement, _ attr: String) -> AXUIElement? {
+    var v: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(w, attr as CFString, &v) == .success, let b = v,
+      CFGetTypeID(b) == AXUIElementGetTypeID()
+    else { return nil }
+    return (b as! AXUIElement)
+  }
+
+  /// Clicked from the other computer on one of the three round buttons?
+  /// Close and minimize are done here, for sure and at once. The green one
+  /// would make a full screen of a display nobody sees: the copy is
+  /// maximized over there instead, and this window follows.
+  private func windowButton(id: Int) -> String? {
+    guard let p = injPos,
+      let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(id))
+        as? [[String: Any]])?.first,
+      let bd = info[kCGWindowBounds as String] as? NSDictionary,
+      let r = CGRect(dictionaryRepresentation: bd as CFDictionary),
+      p.y - r.minY < 60, p.x - r.minX < 120,  // else no need to ask the app
+      let (w, _) = axWindow(id: id)
+    else { return nil }
+    func hit(_ attr: String) -> AXUIElement? {
+      guard let b = axButton(w, attr) else { return nil }
+      var pv: CFTypeRef?, sv: CFTypeRef?
+      var pos = CGPoint.zero, size = CGSize.zero
+      guard AXUIElementCopyAttributeValue(b, kAXPositionAttribute as CFString, &pv) == .success,
+        AXUIElementCopyAttributeValue(b, kAXSizeAttribute as CFString, &sv) == .success,
+        let pAX = pv, let sAX = sv,
+        AXValueGetValue(pAX as! AXValue, .cgPoint, &pos),
+        AXValueGetValue(sAX as! AXValue, .cgSize, &size),
+        CGRect(origin: pos, size: size).insetBy(dx: -2, dy: -2).contains(p)
+      else { return nil }
+      return b
+    }
+    if let b = hit(kAXCloseButtonAttribute) {
+      AXUIElementPerformAction(b, kAXPressAction as CFString)
+      return "done"
+    }
+    if hit(kAXMinimizeButtonAttribute) != nil {
+      AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+      return "done"
+    }
+    if hit(kAXFullScreenButtonAttribute) != nil || hit(kAXZoomButtonAttribute) != nil {
+      return "max"
+    }
+    return nil
+  }
+
   /// Keys typed into this window's copy elsewhere go to the front app here:
   /// make it the app that owns the window.
   private func focusWindow(id: Int) {
@@ -1416,8 +1503,19 @@ final class InputController {
   /// Shows another computer's window here, at [rect] (top-left origin).
   private func proxyShow(key: String, rect: CGRect, title: String) {
     let h = NSScreen.screens.first?.frame.height ?? 0
-    let frame = NSRect(x: rect.minX, y: h - rect.maxY, width: rect.width, height: rect.height)
+    var frame = NSRect(x: rect.minX, y: h - rect.maxY, width: rect.width, height: rect.height)
+    // Never under the menu bar (a PC window has no menu bar to respect,
+    // e.g. maximized): its title bar and buttons would be out of reach.
+    if let s = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: frame.midX, y: frame.midY)) }),
+      frame.maxY > s.visibleFrame.maxY, frame.maxY <= s.frame.maxY + 1
+    {
+      frame.origin.y = s.visibleFrame.maxY - frame.height
+    }
     if let p = proxies[key] {
+      if p.isMiniaturized {
+        p.title = title
+        return
+      }
       // Being dragged here: it follows the mouse, not the (later) updates.
       if p.frame != frame, !((p.contentView as? ProxyView)?.dragging ?? false) {
         p.setFrame(frame, display: false)  // same picture, just moved
@@ -2127,11 +2225,12 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
 
 /// Another computer's window shown here as a window of its own. The
 /// picture comes from there; mouse, wheel and keys go back there.
-final class ProxyWindow: NSWindow {
+final class ProxyWindow: NSWindow, NSWindowDelegate {
   init(frame: NSRect, key: String, emit: @escaping ([String: Any]) -> Void) {
     let view = ProxyView(key: key, emit: emit)
-    super.init(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
+    super.init(contentRect: frame, styleMask: [.borderless, .miniaturizable], backing: .buffered, defer: false)
     isReleasedWhenClosed = false
+    delegate = self
     hasShadow = true
     acceptsMouseMovedEvents = true
     backgroundColor = .black
@@ -2141,6 +2240,37 @@ final class ProxyWindow: NSWindow {
 
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { true }
+
+  /// Minimized because the real window was; its size before it filled the
+  /// screen.
+  private var away = false
+  private var before: NSRect?
+
+  func act(_ what: String) {
+    switch what {
+    case "min":
+      away = true
+      miniaturize(nil)
+    case "show":
+      away = false
+      if isMiniaturized { deminiaturize(nil) }
+    case "max":
+      guard let v = (screen ?? NSScreen.main)?.visibleFrame else { return }
+      let full = abs(frame.width - v.width) < 8 && abs(frame.height - v.height) < 8
+      if full, before == nil { return }
+      let to = full ? before! : v
+      before = full ? nil : frame
+      setFrame(to, display: true)
+      (contentView as? ProxyView)?.tellMoved()
+    default: break
+    }
+  }
+
+  func windowDidDeminiaturize(_ n: Notification) {
+    guard away else { return }
+    away = false
+    (contentView as? ProxyView)?.tell("restored")
+  }
 
   private var canvas: CGContext?
   private var decoder: H264Decoder?
@@ -2257,7 +2387,18 @@ final class ProxyView: NSView {
     emit(["t": "wev", "key": key, "k": "btn", "b": b, "d": down])
   }
 
-  func askWhole() { emit(["t": "wev", "key": key, "k": "whole"]) }
+  func askWhole() { tell("whole") }
+  func tell(_ what: String) { emit(["t": "wev", "key": key, "k": what]) }
+
+  /// The real window goes where this copy is now, in its size.
+  func tellMoved() {
+    guard let f = window?.frame else { return }
+    let h = NSScreen.screens.first?.frame.height ?? 0
+    emit([
+      "t": "wev", "key": key, "k": "moved",
+      "rect": [f.minX, h - f.maxY, f.width, f.height],
+    ])
+  }
 
   override func mouseMoved(with e: NSEvent) { pointer(e) }
   override func mouseDragged(with e: NSEvent) {

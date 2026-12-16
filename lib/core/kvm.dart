@@ -192,6 +192,23 @@ abstract class InputBackend {
   }) async {}
   Future<void> proxyClose(String key) async {}
 
+  /// The copy [key] here follows what happened to the real window: 'min'
+  /// (to the Dock or taskbar), 'show' (back) or 'max' (fills this screen, or
+  /// back to its size). When the user brings a minimized copy back it
+  /// arrives as {t: wev, key, k: restored}; closing it from here as 'close'.
+  Future<void> proxyAct(String key, String act) async {}
+
+  /// Our window [id]: 'gone' (closed), 'min' (minimized) or 'ok'.
+  Future<String> windowState(int id) async => 'ok';
+
+  /// 'restore' or 'close' our window [id].
+  Future<void> windowAct(int id, String act) async {}
+
+  /// Our window [id] was clicked (left button) where the cursor is. On its
+  /// maximize button: 'max' (its copy does that, on the screen the user
+  /// sees); another button handled here: 'done'; else null: click.
+  Future<String?> windowButton(int id) async => null;
+
   Future<void> move(double dx, double dy);
   Future<void> button(int b, bool down);
   Future<void> wheel(double dx, double dy);
@@ -384,6 +401,9 @@ class PeerState {
   /// It can move its cursor relatively (a phone used as a touchpad).
   bool touchpad = false;
 
+  /// It knows about minimized and maximized windows.
+  bool winButtons = false;
+
   /// Video formats it can show our windows in (older versions: none).
   List<String> video = const [];
 
@@ -405,6 +425,9 @@ class SharedWindow {
 
   /// The last pointer position from its copy was used (see pointTo).
   bool pointed = true;
+
+  /// Minimized: its copy is in the other computer's Dock or taskbar.
+  bool minimized = false;
 }
 
 /// One picture of another computer's screen.
@@ -953,6 +976,22 @@ class KvmService {
             _captureFailedAt[id] = DateTime.now();
             await _unshare(id, 'kunde inte fångas');
           }
+        } else if (cur.minimized) {
+          // Back from the Dock or taskbar, here or over there.
+          _winFast();
+          cur
+            ..minimized = false
+            ..local = local
+            ..remote = remote
+            ..title = title
+            ..flow.reset();
+          final link = peer(to).link;
+          await link
+              ?.send({'t': 'win', 'id': id, 'rect': remote, 'title': title});
+          await link?.send({'t': 'wdo', 'id': id, 'a': 'show'});
+          if (await _startWindowCapture(id) != null) {
+            await _unshare(id, 'kunde inte fångas efter minimering');
+          }
         } else if (!_sameRect(cur.remote, remote) || cur.title != title) {
           _winFast();
           final resized =
@@ -981,6 +1020,23 @@ class KvmService {
         // One scan that misses it (moving, minimize animation, a title
         // change mid-list) must not close and reopen it over there: only
         // when it stayed away for about a second.
+        final w = shared[id]!;
+        final state = await backend.windowState(id);
+        if (state == 'gone') {
+          await _unshare(id, 'stängt');
+          continue;
+        }
+        if (state == 'min' && peer(w.peer).winButtons) {
+          _missed.remove(id);
+          if (!w.minimized) {
+            w.minimized = true;
+            _log('fönstret "${w.title}" minimerades');
+            await _releaseFrom(w.peer, windowsOnly: true);
+            await backend.stopWindowCapture(id);
+            await peer(w.peer).link?.send({'t': 'wdo', 'id': id, 'a': 'min'});
+          }
+          continue;
+        }
         final since = _missed.putIfAbsent(id, DateTime.now);
         if (DateTime.now().difference(since).inMilliseconds >= 1000) {
           await _unshare(id, 'inte längre på den skärmen');
@@ -1241,6 +1297,10 @@ class KvmService {
             unawaited(backend.proxyShow(key, last.$1, last.$2));
           }
         });
+      case 'restored':
+        await link.send({'t': 'wact', 'id': id, 'a': 'restore'});
+      case 'close':
+        await link.send({'t': 'wact', 'id': id, 'a': 'close'});
       case 'key':
         final hid = toHid(myOs, e['code'] as int);
         if (hid != null) {
@@ -1287,7 +1347,19 @@ class KvmService {
         _proxies.remove(key);
         _proxyRect.remove(key);
         await backend.proxyClose(key);
+      case 'wdo':
+        final act = m['a'];
+        if (_proxies.contains(key) &&
+            const {'min', 'max', 'show'}.contains(act)) {
+          await backend.proxyAct(key, act as String);
+        }
       // Ours, used from there:
+      case 'wact':
+        final act = m['a'];
+        if (shared[id]?.peer != from) return;
+        if (act != 'restore' && act != 'close') return;
+        _winFast();
+        await backend.windowAct(id, act as String);
       case 'wmove':
         if (shared[id]?.peer != from) return;
         _winFast();
@@ -1336,6 +1408,14 @@ class KvmService {
           // Never click where our own mouse happens to be.
           if (down && !w.pointed) return;
           if (!down && !peer(from).heldWinButtons.contains(m['b'])) return;
+          if (down && m['b'] == 0 && peer(from).winButtons) {
+            final hit = await backend.windowButton(id);
+            if (hit != null) _winFast();
+            if (hit == 'max') {
+              await peer(from).link?.send({'t': 'wdo', 'id': id, 'a': 'max'});
+            }
+            if (hit != null) return; // done (its release is dropped above)
+          }
           await _press(peer(from), m['b'] as int, down, window: true);
         }
       case 'wwheel':
@@ -2990,6 +3070,7 @@ class KvmService {
       'bin': true,
       'msgok': true, // we answer messages with a receipt
       'vid': await _videoCodecs(),
+      'wbtns': true, // minimize, maximize and close of shared windows
       'rel': true, // relative pointer movement (touchpad)
       'vlane': true, // pictures may come on a connection of their own
     });
@@ -3328,7 +3409,9 @@ class KvmService {
     'wbtn',
     'wwheel',
     'wkey',
-    'wmove', //
+    'wmove',
+    'wdo',
+    'wact', //
     'wkey?',
   };
   static const _viewTypes = {
@@ -3495,6 +3578,7 @@ class KvmService {
         p.receipts = m['msgok'] == true;
         p.vlane = m['vlane'] == true;
         p.touchpad = m['rel'] == true;
+        p.winButtons = m['wbtns'] == true;
         if (p.vlane) unawaited(_dialPictures(from));
         p.video = [
           for (final c in m['vid'] as List? ?? const [])

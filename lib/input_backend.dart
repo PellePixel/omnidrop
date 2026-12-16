@@ -457,6 +457,42 @@ class ChannelInputBackend implements InputBackend {
   }
 
   @override
+  Future<void> proxyAct(String key, String act) async {
+    try {
+      await _ch.invokeMethod('proxyAct', {'key': key, 'act': act});
+    } on Object {
+      // older app shell
+    }
+  }
+
+  @override
+  Future<String> windowState(int id) async {
+    try {
+      return await _ch.invokeMethod<String>('windowState', {'id': id}) ?? 'ok';
+    } on Object {
+      return 'ok';
+    }
+  }
+
+  @override
+  Future<void> windowAct(int id, String act) async {
+    try {
+      await _ch.invokeMethod('windowAct', {'id': id, 'act': act});
+    } on Object {
+      // older app shell
+    }
+  }
+
+  @override
+  Future<String?> windowButton(int id) async {
+    try {
+      return await _ch.invokeMethod<String>('windowButton', {'id': id});
+    } on Object {
+      return null; // an ordinary click
+    }
+  }
+
+  @override
   Future<void> proxyClose(String key) async {
     try {
       await _ch.invokeMethod('proxyClose', {'key': key});
@@ -602,6 +638,14 @@ class NullInputBackend implements InputBackend {
   }) async {}
   @override
   Future<void> proxyClose(String key) async {}
+  @override
+  Future<void> proxyAct(String key, String act) async {}
+  @override
+  Future<String> windowState(int id) async => 'ok';
+  @override
+  Future<void> windowAct(int id, String act) async {}
+  @override
+  Future<String?> windowButton(int id) async => null;
   @override
   Future<void> move(double dx, double dy) async {}
   @override

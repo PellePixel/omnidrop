@@ -708,6 +708,45 @@ void InputController::HandleCall(
                    (resize ? 0 : SWP_NOSIZE) | SWP_NOZORDER | SWP_NOACTIVATE);
     }
     result->Success();
+  } else if (name == "windowState") {
+    const HWND hwnd = reinterpret_cast<HWND>(
+        static_cast<intptr_t>(static_cast<int64_t>(GetDouble(a, "id", 0))));
+    const char* state = !IsWindow(hwnd) || !IsWindowVisible(hwnd) ? "gone"
+                        : IsIconic(hwnd)                          ? "min"
+                                                                  : "ok";
+    result->Success(EncodableValue(state));
+  } else if (name == "windowAct") {
+    const HWND hwnd = reinterpret_cast<HWND>(
+        static_cast<intptr_t>(static_cast<int64_t>(GetDouble(a, "id", 0))));
+    const std::string act = GetString(a, "act", "");
+    if (IsWindow(hwnd)) {
+      if (act == "restore" && IsIconic(hwnd)) ShowWindowAsync(hwnd, SW_RESTORE);
+      if (act == "close") PostMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0);
+    }
+    result->Success();
+  } else if (name == "windowButton") {
+    // Where the cursor was put last (GetCursorPos may lag behind).
+    const HWND hwnd = reinterpret_cast<HWND>(
+        static_cast<intptr_t>(static_cast<int64_t>(GetDouble(a, "id", 0))));
+    POINT at = inj_pos_;
+    if (!inj_valid_) GetCursorPos(&at);
+    // The button can belong to a window inside it (new Windows apps).
+    const HWND under = WindowFromPoint(at);
+    DWORD_PTR hit = HTNOWHERE;
+    if (under && GetAncestor(under, GA_ROOT) == hwnd) {
+      const LPARAM where = MAKELPARAM(at.x, at.y);
+      SendMessageTimeoutW(under, WM_NCHITTEST, 0, where, SMTO_ABORTIFHUNG, 60,
+                          &hit);
+      if (hit != HTMAXBUTTON && under != hwnd) {
+        SendMessageTimeoutW(hwnd, WM_NCHITTEST, 0, where, SMTO_ABORTIFHUNG, 60,
+                            &hit);
+      }
+    }
+    if (hit == HTMAXBUTTON && !IsZoomed(hwnd)) {
+      result->Success(EncodableValue("max"));
+    } else {
+      result->Success();  // an ordinary click (also closes and minimizes)
+    }
   } else if (name == "focusWindow") {
     // Keys typed into this window's copy on the other computer go to the
     // front window here: make it this one.
@@ -779,7 +818,7 @@ void InputController::HandleCall(
     captures_.erase("w" + std::to_string(static_cast<int64_t>(GetDouble(a, "id", 0))));
     result->Success();
   } else if (name == "proxyShow" || name == "proxyFrame" ||
-             name == "proxyClose") {
+             name == "proxyClose" || name == "proxyAct") {
     if (!proxies_) {
       proxies_ = std::make_unique<ProxyWindows>(
           [this](EncodableMap e) { Emit(std::move(e)); },
@@ -790,6 +829,8 @@ void InputController::HandleCall(
     const std::string key = GetString(a, "key", "");
     if (name == "proxyClose") {
       proxies_->Close(key);
+    } else if (name == "proxyAct") {
+      proxies_->Act(key, GetString(a, "act", ""));
     } else if (name == "proxyFrame") {
       if (a) {
         auto it = a->find(EncodableValue("data"));
@@ -2160,7 +2201,12 @@ struct WindowScan {
 BOOL CALLBACK ScanWindow(HWND hwnd, LPARAM data) {
   auto* s = reinterpret_cast<WindowScan*>(data);
   if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
-  if (GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;
+  // Windows that belong to another one: only dialogs ("Save changes?"),
+  // which would otherwise wait unseen.
+  if (GetWindow(hwnd, GW_OWNER) != nullptr &&
+      (GetWindowLongW(hwnd, GWL_STYLE) & WS_CAPTION) != WS_CAPTION) {
+    return TRUE;
+  }
   if (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
   DWORD pid = 0;
   GetWindowThreadProcessId(hwnd, &pid);

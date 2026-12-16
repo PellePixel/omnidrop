@@ -121,10 +121,33 @@ void ProxyWindows::Close(const std::string& key) {
   proxies_.erase(it);
 }
 
-void ProxyWindows::AskWhole(Proxy* p) {
+void ProxyWindows::AskWhole(Proxy* p) { Tell(p, "whole"); }
+
+void ProxyWindows::Tell(Proxy* p, const char* what) {
   emit_(EncodableMap{{EncodableValue("t"), EncodableValue("wev")},
                      {EncodableValue("key"), EncodableValue(p->key)},
-                     {EncodableValue("k"), EncodableValue("whole")}});
+                     {EncodableValue("k"), EncodableValue(what)}});
+}
+
+void ProxyWindows::Act(const std::string& key, const std::string& act) {
+  auto it = proxies_.find(key);
+  if (it == proxies_.end() || !it->second->hwnd) return;
+  Proxy* p = it->second.get();
+  HWND hwnd = p->hwnd;
+  if (act == "min") {
+    p->away = true;
+    p->applying = true;
+    ShowWindow(hwnd, SW_MINIMIZE);
+    p->applying = false;
+  } else if (act == "show") {
+    p->away = false;
+    p->applying = true;
+    if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    p->applying = false;
+  } else if (act == "max") {
+    // Like its own maximize button: the real window follows (EmitMoved).
+    ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+  }
 }
 
 RECT ProxyWindows::Visible(HWND hwnd) {
@@ -491,7 +514,7 @@ LRESULT ProxyWindows::Handle(Proxy* p, UINT msg, WPARAM wp, LPARAM lp) {
         POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         DefWindowProcW(hwnd, msg, wp, lp);
         const RECT after = Visible(hwnd);
-        if (EqualRect(&before, &after) && !IsZoomed(hwnd)) {
+        if (EqualRect(&before, &after) && !IsIconic(hwnd)) {
           ScreenToClient(hwnd, &pt);
           const LPARAM cl = MAKELPARAM(pt.x, pt.y);
           Button(p, cl, 0, true);
@@ -517,7 +540,7 @@ LRESULT ProxyWindows::Handle(Proxy* p, UINT msg, WPARAM wp, LPARAM lp) {
       const auto* pos = reinterpret_cast<const WINDOWPOS*>(lp);
       const bool changed = (pos->flags & (SWP_NOMOVE | SWP_NOSIZE)) !=
                            (SWP_NOMOVE | SWP_NOSIZE);
-      if (changed && !p->applying && !IsIconic(hwnd)) {
+      if (changed && !p->applying && !p->away && !IsIconic(hwnd)) {
         if (p->sizing) {
           // Being dragged: the real window follows (30 times a second).
           const ULONGLONG now = GetTickCount64();
@@ -541,7 +564,16 @@ LRESULT ProxyWindows::Handle(Proxy* p, UINT msg, WPARAM wp, LPARAM lp) {
       }
       break;
     case WM_CLOSE:
-      return 0;  // closed from the other computer, not here
+      // The real window closes (it may ask about saving first); this copy
+      // goes when that one is gone.
+      Tell(p, "close");
+      return 0;
+    case WM_SIZE:
+      if (wp != SIZE_MINIMIZED && p->away && !p->applying) {
+        p->away = false;
+        Tell(p, "restored");
+      }
+      break;
   }
   return DefWindowProcW(hwnd, msg, wp, lp);
 }

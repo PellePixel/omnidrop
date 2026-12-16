@@ -204,6 +204,18 @@ class FakeBackend implements InputBackend {
   @override
   Future<void> proxyClose(String key) async => calls.add('proxyClose $key');
   @override
+  Future<void> proxyAct(String key, String act) async =>
+      calls.add('proxyAct $key $act');
+  String winState = 'ok';
+  String? winHit;
+  @override
+  Future<String> windowState(int id) async => winState;
+  @override
+  Future<void> windowAct(int id, String act) async =>
+      calls.add('windowAct $id $act');
+  @override
+  Future<String?> windowButton(int id) async => winHit;
+  @override
   Future<void> move(double dx, double dy) async => calls.add('move $dx $dy');
   @override
   Future<void> button(int b, bool down) async => calls.add('button $b $down');
@@ -865,6 +877,54 @@ Future<void> main() async {
     () => ma.calls.contains('pointTo $ex,$ey any'),
     'fönstret kan inte styra något utanför sig självt',
   );
+  // The window's own buttons. Maximize: its copy does it, on the PC.
+  ma.calls.clear();
+  mb.calls.clear();
+  ma.winHit = 'max';
+  mb.fire({'t': 'wev', 'key': 'aaa|42', 'k': 'btn', 'b': 0, 'd': false});
+  mb.fire({'t': 'wev', 'key': 'aaa|42', 'k': 'btn', 'b': 0, 'd': true});
+  await until(
+    () => mb.calls.contains('proxyAct aaa|42 max'),
+    'maximera sker på den skärm man ser',
+  );
+  check(
+    !ma.calls.contains('button 0 true'),
+    'och knappen trycks inte också i det riktiga fönstret',
+  );
+  ma.winHit = null;
+  // Minimized: the copy goes to the PC's taskbar and comes back.
+  final windowsNow = ma.windows;
+  ma
+    ..winState = 'min'
+    ..windows = [];
+  await until(
+    () => mb.calls.contains('proxyAct aaa|42 min'),
+    'minimerat: kopian läggs i aktivitetsfältet',
+  );
+  await Future<void>.delayed(const Duration(milliseconds: 1600));
+  check(
+    !mb.calls.contains('proxyClose aaa|42'),
+    'ett minimerat fönster försvinner inte',
+  );
+  mb.fire({'t': 'wev', 'key': 'aaa|42', 'k': 'restored'});
+  await until(
+    () => ma.calls.contains('windowAct 42 restore'),
+    'tas det fram på PC:n tas det fram på Macen',
+  );
+  ma
+    ..winState = 'ok'
+    ..windows = windowsNow;
+  await until(
+    () => mb.calls.contains('proxyAct aaa|42 show'),
+    'och syns igen',
+  );
+  mb.fire({'t': 'wev', 'key': 'aaa|42', 'k': 'close'});
+  await until(
+    () => ma.calls.contains('windowAct 42 close'),
+    'stäng på PC:n stänger fönstret på Macen',
+  );
+  mb.fire({'t': 'wev', 'key': 'aaa|42', 'k': 'btn', 'b': 0, 'd': true});
+  await until(() => ma.calls.contains('button 0 true'), 'vanliga klick går fram');
   // Two cursors never pull at each other: the Mac's own mouse is in use.
   ma.calls.clear();
   ma.ownMouse = true;

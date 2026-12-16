@@ -428,6 +428,9 @@ class SharedWindow {
 
   /// Minimized: its copy is in the other computer's Dock or taskbar.
   bool minimized = false;
+
+  /// Captures refused in a row.
+  int refused = 0;
 }
 
 /// One picture of another computer's screen.
@@ -957,6 +960,14 @@ class KvmService {
         if (old != null && old.peer != to)
           await _unshare(id, 'flyttad till en annan dator');
         final cur = shared[id];
+        // On its way into the Dock (or out of it) macOS shrinks the window:
+        // that is not a new size to show over there.
+        if (cur != null &&
+            (cur.minimized || _resized(cur.local, local)) &&
+            await backend.windowState(id) == 'min') {
+          seen.remove(id);
+          continue;
+        }
         if (cur == null) {
           _winFast();
           shared[id] = SharedWindow(to, local, remote, title);
@@ -989,14 +1000,10 @@ class KvmService {
           await link
               ?.send({'t': 'win', 'id': id, 'rect': remote, 'title': title});
           await link?.send({'t': 'wdo', 'id': id, 'a': 'show'});
-          if (await _startWindowCapture(id) != null) {
-            await _unshare(id, 'kunde inte fångas efter minimering');
-          }
+          await _recapture(id, cur);
         } else if (!_sameRect(cur.remote, remote) || cur.title != title) {
           _winFast();
-          final resized =
-              (cur.local[2] - local[2]).abs() > 1 ||
-              (cur.local[3] - local[3]).abs() > 1;
+          final resized = _resized(cur.local, local);
           cur
             ..local = local
             ..remote = remote
@@ -1007,8 +1014,7 @@ class KvmService {
           if (resized) {
             await backend.stopWindowCapture(id);
             cur.flow.reset();
-            if (await _startWindowCapture(id) != null)
-              await _unshare(id, 'kunde inte fångas i ny storlek');
+            await _recapture(id, cur);
           }
         }
       }
@@ -1055,6 +1061,23 @@ class KvmService {
 
   /// When a stopped window capture was last restarted in place.
   final _captureRestartAt = <int, DateTime>{};
+
+  static bool _resized(List<double> a, List<double> b) =>
+      (a[2] - b[2]).abs() > 1 || (a[3] - b[3]).abs() > 1;
+
+  /// Captures [id] anew after a change. A window in the middle of an
+  /// animation can refuse: the next look tries again, a few times.
+  Future<void> _recapture(int id, SharedWindow w) async {
+    if (await _startWindowCapture(id) == null) {
+      w.refused = 0;
+    } else if (++w.refused >= 6) {
+      await _unshare(id, 'kunde inte fångas i ny storlek');
+    } else {
+      w
+        ..local = [w.local[0], w.local[1], 0, 0]
+        ..remote = [0, 0, 0, 0];
+    }
+  }
 
   Future<void> _unshare(int id, [String? why]) async {
     final w = shared.remove(id);

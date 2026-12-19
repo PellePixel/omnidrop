@@ -1,4 +1,7 @@
+import CryptoKit
 import Flutter
+import LocalAuthentication
+import Security
 import UIKit
 import UniformTypeIdentifiers
 
@@ -6,6 +9,7 @@ import UniformTypeIdentifiers
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var clipboardChannel: FlutterMethodChannel?
   private var screenChannel: FlutterMethodChannel?
+  private var unlockChannel: FlutterMethodChannel?
 
   override func application(
     _ application: UIApplication,
@@ -43,6 +47,29 @@ import UniformTypeIdentifiers
       result(nil)
     }
     screenChannel = screen
+
+    // Unlocking a computer's sign-in screen with Face ID.
+    let unlock = FlutterMethodChannel(
+      name: "omnidrop/unlock", binaryMessenger: registrar.messenger())
+    unlock.setMethodCallHandler { call, result in
+      let a = call.arguments as? [String: Any] ?? [:]
+      switch call.method {
+      case "store":
+        PhoneUnlock.store(
+          pc: a["pc"] as? String ?? "", name: a["name"] as? String ?? "datorn",
+          k: a["k"] as? String ?? "", rk: a["rk"] as? String ?? "", done: result)
+      case "answer":
+        PhoneUnlock.answer(a["request"] as? String ?? "", done: result)
+      case "list":
+        result(PhoneUnlock.list())
+      case "remove":
+        PhoneUnlock.remove(pc: a["pc"] as? String ?? "")
+        result(true)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+    unlockChannel = unlock
   }
 
   /// Copies every file on the pasteboard (e.g. "Kopiera" in the Files app or
@@ -93,3 +120,138 @@ import UniformTypeIdentifiers
     }
   }
 }
+
+/// "Lås upp med telefonen" (protocol: windows/runner/unlock_crypto.h). Each
+/// computer's key K is kept in the keychain, readable only right after Face
+/// ID (or the iPhone's code) and never leaving this iPhone; it answers that
+/// computer's sign-in screen with K, encrypted for that one request.
+enum PhoneUnlock {
+  private static let service = "se.omnidrop.unlock"
+  private static let defaults = UserDefaults.standard
+  private static func metaKey(_ pc: String) -> String { "omnidrop-unlock.\(pc)" }
+
+  /// [name, rk] of each computer set up here.
+  private static func meta(_ pc: String) -> [String: String]? {
+    defaults.dictionary(forKey: metaKey(pc)) as? [String: String]
+  }
+
+  static func list() -> [[String: String]] {
+    defaults.dictionaryRepresentation().keys
+      .filter { $0.hasPrefix("omnidrop-unlock.") }
+      .map { key in
+        let pc = String(key.dropFirst("omnidrop-unlock.".count))
+        return ["pc": pc, "name": meta(pc)?["name"] ?? ""]
+      }
+  }
+
+  static func remove(pc: String) {
+    SecItemDelete(
+      [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: pc]
+        as CFDictionary)
+    defaults.removeObject(forKey: metaKey(pc))
+  }
+
+  /// Setup from computer [pc]: the owner confirms, then K is kept.
+  static func store(
+    pc: String, name: String, k: String, rk: String, done: @escaping (Any?) -> Void
+  ) {
+    guard !pc.isEmpty, let key = Data(base64Encoded: k), Data(base64Encoded: rk) != nil,
+      let access = SecAccessControlCreateWithFlags(
+        nil, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly, .userPresence, nil)
+    else { return done(false) }
+    LAContext().evaluatePolicy(
+      .deviceOwnerAuthentication, localizedReason: "Låsa upp \(name) med iPhonen"
+    ) { ok, _ in
+      var saved = false
+      if ok {
+        remove(pc: pc)
+        saved =
+          SecItemAdd(
+            [
+              kSecClass: kSecClassGenericPassword, kSecAttrService: service,
+              kSecAttrAccount: pc, kSecValueData: key, kSecAttrAccessControl: access,
+            ] as CFDictionary, nil) == errSecSuccess
+        if saved { defaults.set(["name": name, "rk": rk], forKey: metaKey(pc)) }
+      }
+      DispatchQueue.main.async { done(saved) }
+    }
+  }
+
+  /// A sign-in screen asks: the answer to send back (nil: not for us).
+  static func answer(_ request: String, done: @escaping (Any?) -> Void) {
+    guard let r = (try? JSONSerialization.jsonObject(with: Data(request.utf8))) as? [String: Any],
+      let pc = r["pc"] as? String, let n64 = r["n"] as? String,
+      let m = meta(pc), let rk = m["rk"].flatMap({ Data(base64Encoded: $0) }),
+      UnlockCore.genuine(request: r, rk: rk)
+    else { return done(nil) }
+    let name = m["name"] ?? "datorn"
+    let declined = UnlockCore.declined(n64)
+    let context = LAContext()
+    context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Låsa upp \(name)") {
+      ok, _ in
+      var reply = declined
+      if ok {
+        var out: CFTypeRef?
+        let st = SecItemCopyMatching(
+          [
+            kSecClass: kSecClassGenericPassword, kSecAttrService: service,
+            kSecAttrAccount: pc, kSecReturnData: true,
+            kSecUseAuthenticationContext: context,
+          ] as CFDictionary, &out)
+        if st == errSecSuccess, var k = out as? Data {
+          reply = UnlockCore.seal(request: r, k: k) ?? declined
+          k.resetBytes(in: 0..<k.count)
+        }
+      }
+      DispatchQueue.main.async { done(reply) }
+    }
+  }
+}
+
+// MARK: unlock-core begin (also tested on the Mac against its sign-in side)
+enum UnlockCore {
+  /// Only a computer holding rk (given at setup) can ask.
+  static func genuine(request r: [String: Any], rk: Data) -> Bool {
+    guard r["t"] as? String == "unlock?", let pc = r["pc"] as? String,
+      let n = r["n"] as? String, let e = r["e"] as? String,
+      let m = (r["m"] as? String).flatMap({ Data(base64Encoded: $0) })
+    else { return false }
+    return HMAC<SHA256>.isValidAuthenticationCode(
+      m, authenticating: Data("unlock?|\(pc)|\(n)|\(e)".utf8), using: SymmetricKey(data: rk))
+  }
+
+  static func declined(_ n64: String) -> String {
+    json(["t": "unlock", "v": 1, "n": n64, "ok": false])
+  }
+
+  /// K for that one request: ECDH with its one-time key, AES-256-GCM.
+  static func seal(request r: [String: Any], k: Data) -> String? {
+    guard let pc = r["pc"] as? String, let n64 = r["n"] as? String,
+      let nonce = Data(base64Encoded: n64),
+      let pe = (r["e"] as? String).flatMap({ Data(base64Encoded: $0) }),
+      let peer = try? P256.KeyAgreement.PublicKey(x963Representation: pe)
+    else { return nil }
+    let mine = P256.KeyAgreement.PrivateKey()
+    guard let secret = try? mine.sharedSecretFromKeyAgreement(with: peer) else { return nil }
+    var material = secret.withUnsafeBytes { Data($0) }
+    material.append(nonce)
+    let key = SymmetricKey(data: Data(SHA256.hash(data: material)))
+    material.resetBytes(in: 0..<material.count)
+    guard
+      let box = try? AES.GCM.seal(
+        k, using: key, authenticating: Data("omnidrop-unlock|\(pc)|\(n64)".utf8)),
+      let c = box.combined
+    else { return nil }
+    return json([
+      "t": "unlock", "v": 1, "n": n64,
+      "e": mine.publicKey.x963Representation.base64EncodedString(),
+      "c": c.base64EncodedString(),
+    ])
+  }
+
+  private static func json(_ o: [String: Any]) -> String {
+    (try? JSONSerialization.data(withJSONObject: o)).flatMap { String(data: $0, encoding: .utf8) }
+      ?? "{}"
+  }
+}
+// MARK: unlock-core end

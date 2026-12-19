@@ -3,12 +3,14 @@
 // windows/runner/unlock_crypto.h; tile: unlock_provider.cpp; phone:
 // android/.../Unlock.kt. The password is kept only encrypted with a
 // key K that lives on the phone, behind its fingerprint.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 
 import 'core/kvm.dart';
 import 'core/win_scripts.dart';
@@ -17,7 +19,81 @@ import 'core/win_scripts.dart';
 /// by android/.../UnlockService.kt, also when the app isn't open.
 class PhoneUnlock {
   static const _ch = MethodChannel('omnidrop/unlock');
-  static bool get supported => Platform.isAndroid;
+  static bool get supported => Platform.isAndroid || Platform.isIOS;
+
+  /// iPhone: the sign-in screen's questions are heard here (Android has a
+  /// service for it, ios/Runner/AppDelegate.swift answers with Face ID). iOS
+  /// stops apps in the background: only while OmniDrop is open.
+  static Future<void> listenOnIphone() async {
+    if (!Platform.isIOS || _listening) return;
+    _listening = true;
+    AppLifecycleListener(onResume: _bind);
+    await _bind();
+  }
+
+  static bool _listening = false;
+  static RawDatagramSocket? _sock;
+
+  /// Answers by request (the computer asks again every few seconds, and
+  /// must not get a new Face ID prompt for each).
+  static final _answers = <String, String>{};
+  static final _asking = <String>{};
+
+  static Future<void> _bind() async {
+    _sock?.close();
+    _sock = null;
+    try {
+      final s = await RawDatagramSocket.bind(
+        InternetAddress.anyIPv4,
+        47823,
+        reuseAddress: true,
+      );
+      _sock = s;
+      s.listen(
+        (ev) {
+          if (ev != RawSocketEvent.read) return;
+          final dg = s.receive();
+          if (dg != null) unawaited(_onRequest(s, dg));
+        },
+        onError: (_) {},
+        onDone: () {
+          if (identical(_sock, s)) _sock = null;
+        },
+      );
+    } on Object {
+      // the port is taken: the next time the app is opened
+    }
+  }
+
+  static Future<void> _onRequest(RawDatagramSocket s, Datagram dg) async {
+    final String text;
+    final Object? m;
+    try {
+      text = utf8.decode(dg.data);
+      m = jsonDecode(text);
+    } on Object {
+      return;
+    }
+    if (m is! Map || m['t'] != 'unlock?' || m['n'] is! String) return;
+    final n = m['n'] as String;
+    final known = _answers[n];
+    if (known != null) {
+      s.send(utf8.encode(known), dg.address, dg.port);
+      return;
+    }
+    if (!_asking.add(n)) return;
+    try {
+      final reply = await _ch.invokeMethod<String>('answer', {'request': text});
+      if (reply == null) return;
+      if (_answers.length > 20) _answers.clear();
+      _answers[n] = reply;
+      (_sock ?? s).send(utf8.encode(reply), dg.address, dg.port);
+    } on Object {
+      // not answered: the computer gives up by itself
+    } finally {
+      _asking.remove(n);
+    }
+  }
 
   /// Setup from a computer: keep its key behind the owner's fingerprint.
   static Future<bool> store(String pc, String name, String k, String rk) async {

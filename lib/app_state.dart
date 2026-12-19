@@ -319,6 +319,7 @@ class AppState {
       // A phone confirms what a computer asks with the fingerprint.
       if (PhoneUnlock.supported) {
         k.storeUnlockKey = PhoneUnlock.store;
+        unawaited(PhoneUnlock.listenOnIphone());
       }
       if (Sensors.supported) {
         k.confirmWithOwner = (from, title, detail) => Sensors.confirm(

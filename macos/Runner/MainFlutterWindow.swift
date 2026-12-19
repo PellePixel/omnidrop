@@ -315,6 +315,9 @@ final class InputController {
         }
       case "unlockConfigure":
         result(MacUnlock.shared.configure(a["config"] as? String ?? ""))
+      case "unlockPhones":
+        MacUnlock.shared.setPhones(a["phones"] as? [String] ?? [])
+        result(nil)
       case "unlockRemove":
         MacUnlock.shared.remove()
         result(nil)

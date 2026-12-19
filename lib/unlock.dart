@@ -212,6 +212,41 @@ class ComputerUnlock {
     return null;
   }
 
+  /// The sign-in screen asks the phone at the address it had at setup.
+  /// Phones get new addresses, and a sleeping phone doesn't hear what is
+  /// sent to everyone: the address is kept current while they are linked.
+  static void keepPhonesCurrent(KvmService kvm) {
+    if (!supported) return;
+    var last = '';
+    Future<void> look() async {
+      if (configuredWith() == null) return;
+      final now = <String>[
+        for (final id in kvm.pairs.keys)
+          if (kvm.pairs[id]?.os == 'android' || kvm.pairs[id]?.os == 'ios')
+            ?kvm.peer(id).link?.remoteAddress.address,
+      ]..sort();
+      if (now.isEmpty || now.join(',') == last) return;
+      try {
+        if (Platform.isMacOS) {
+          await _input.invokeMethod<void>('unlockPhones', {'phones': now});
+        } else {
+          final f = File(
+            '${Platform.environment['ProgramData'] ?? r'C:\ProgramData'}'
+            r'\OmniDrop\unlock-phones.json',
+          );
+          if (!f.existsSync()) return; // set up by an older version
+          await f.writeAsString(jsonEncode({'phones': now}));
+        }
+        last = now.join(',');
+      } on Object {
+        // again next time
+      }
+    }
+
+    Timer.periodic(const Duration(seconds: 20), (_) => look());
+    unawaited(look());
+  }
+
   static Future<void> remove() async {
     Platform.isMacOS
         ? await _input.invokeMethod<void>('unlockRemove')

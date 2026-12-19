@@ -328,6 +328,7 @@ class AppState {
         );
       }
       await k.start();
+      ComputerUnlock.keepPhonesCurrent(k);
       kvm = k;
       await _applyAutomation();
       // Diagnostics for troubleshooting: kvm-status.json next to settings.

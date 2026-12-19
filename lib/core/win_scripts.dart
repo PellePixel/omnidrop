@@ -135,6 +135,11 @@ Copy-Item -LiteralPath '@DLL@' -Destination (Join-Path $dir $name) -Force
 $cfg = Join-Path $dir 'unlock.json'
 [IO.File]::WriteAllText($cfg, '@CONFIG@')
 icacls $cfg /inheritance:r /grant '*S-1-5-32-544:F' '*S-1-5-18:F' | Out-Null
+# Where the phone is: the app (this user) keeps it current.
+$where = Join-Path $dir 'unlock-phones.json'
+if (-not (Test-Path $where)) { [IO.File]::WriteAllText($where, '{"phones":[]}') }
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+icacls $where /inheritance:r /grant '*S-1-5-32-544:F' '*S-1-5-18:F' "*${me}:M" | Out-Null
 $clsid = '{B7C4E2D1-6A3F-4E59-9C1D-0D5A7E3F2B81}'
 $c = "HKLM:\SOFTWARE\Classes\CLSID\$clsid"
 New-Item -Path "$c\InprocServer32" -Force | Out-Null
@@ -156,6 +161,7 @@ Remove-Item -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Authenticatio
 Remove-Item -Path "HKLM:\SOFTWARE\Classes\CLSID\$clsid" -Recurse -Force -ErrorAction SilentlyContinue
 $dir = Join-Path $env:ProgramData 'OmniDrop'
 Remove-Item -LiteralPath (Join-Path $dir 'unlock.json') -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath (Join-Path $dir 'unlock-phones.json') -Force -ErrorAction SilentlyContinue
 Get-ChildItem $dir -Filter 'omnidrop_unlock-*.dll' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 ''';
 

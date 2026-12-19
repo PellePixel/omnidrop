@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstring>
 #include <new>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -123,6 +124,28 @@ bool LoadConfig(Config* c) {
   c->user = Widen(JsonStr(j, "user"));
   c->domain = Widen(JsonStr(j, "domain"));
   c->phones = JsonList(j, "phones");
+  // Where the phone is now: kept up to date by the app, as its user (the
+  // file above is for administrators only). A wrong address costs nothing:
+  // only the phone holding the key can answer.
+  if (ExpandEnvironmentStringsW(L"%ProgramData%\\OmniDrop\\unlock-phones.json",
+                                path, MAX_PATH)) {
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, 0, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+      std::string p(4096, '\0');
+      DWORD n = 0;
+      ReadFile(h, p.data(), static_cast<DWORD>(p.size()), &n, nullptr);
+      CloseHandle(h);
+      p.resize(n);
+      for (const auto& ip : JsonList(p, "phones")) {
+        if (c->phones.size() < 12 &&
+            std::find(c->phones.begin(), c->phones.end(), ip) ==
+                c->phones.end()) {
+          c->phones.insert(c->phones.begin(), ip);
+        }
+      }
+    }
+  }
   return !c->pc.empty() && !c->rk.empty() && !c->pw.empty() &&
          !c->user.empty();
 }

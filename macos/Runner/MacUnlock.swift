@@ -71,6 +71,16 @@ final class MacUnlock {
     return true
   }
 
+  /// Where the phone is now (it may have a new address since setup).
+  func setPhones(_ phones: [String]) {
+    guard var c = current(), c.phones != phones,
+      let data = try? JSONEncoder().encode({ c.phones = phones; return c }())
+    else { return }
+    try? data.write(to: file, options: .atomic)
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    load()
+  }
+
   func remove() {
     try? FileManager.default.removeItem(at: file)
     load()

@@ -194,4 +194,80 @@ bool Ecdh::Agree(const Bytes& peer, Bytes* secret) const {
   return ok;
 }
 
+namespace {
+
+// A text field of a flat JSON object (the messages here have no nesting).
+std::string Field(const std::string& j, const char* key) {
+  const std::string k = std::string("\"") + key + "\":\"";
+  const size_t p = j.find(k);
+  if (p == std::string::npos) return std::string();
+  std::string out;
+  for (size_t i = p + k.size(); i < j.size(); i++) {
+    if (j[i] == '\\' && i + 1 < j.size()) {
+      out += j[++i];  // \/ and \" (base64 has nothing else to escape)
+    } else if (j[i] == '"') {
+      return out;
+    } else {
+      out += j[i];
+    }
+  }
+  return std::string();
+}
+
+}  // namespace
+
+bool WakeGuard::AllowedSource(uint32_t ip) {
+  const auto in = [ip](uint32_t net, int bits) {
+    return (ip >> (32 - bits)) == (net >> (32 - bits));
+  };
+  return in(0x0A000000, 8) ||   // 10/8
+         in(0xAC100000, 12) ||  // 172.16/12
+         in(0xC0A80000, 16) ||  // 192.168/16
+         in(0xA9FE0000, 16) ||  // 169.254/16 (cable)
+         in(0x64400000, 10);    // 100.64/10 (Tailscale)
+}
+
+bool WakeGuard::Accept(const std::string& msg, const std::string& pc,
+                       const Bytes& rk, uint32_t ip, unsigned long long mono,
+                       long long unix_now) {
+  const auto recent = [mono](std::vector<unsigned long long>* v) {
+    v->erase(std::remove_if(v->begin(), v->end(),
+                            [mono](unsigned long long t) {
+                              return mono - t > 60;
+                            }),
+             v->end());
+    return v->size();
+  };
+  if (!AllowedSource(ip) || recent(&tries_) >= 30 ||
+      recent(&accepted_) >= 6) {
+    return false;
+  }
+  tries_.push_back(mono);
+  if (msg.size() > 1024 || Field(msg, "t") != "unlock!" ||
+      Field(msg, "pc") != pc) {
+    return false;
+  }
+  const std::string ts = Field(msg, "ts"), n = Field(msg, "n");
+  Bytes m, want, nb;
+  if (ts.empty() || ts.size() > 12 ||
+      ts.find_first_not_of("0123456789") != std::string::npos ||
+      !FromBase64(n, &nb) || nb.size() != 16 ||
+      !FromBase64(Field(msg, "m"), &m) || m.size() != 32) {
+    return false;
+  }
+  const long long t = std::stoll(ts);
+  if (t < unix_now - 30 || t > unix_now + 30) return false;
+  if (std::find(seen_.begin(), seen_.end(), n) != seen_.end()) return false;
+  if (!HmacSha256(rk, "unlock!|" + pc + "|" + ts + "|" + n, &want)) {
+    return false;
+  }
+  uint8_t diff = 0;
+  for (size_t i = 0; i < 32; i++) diff |= m[i] ^ want[i];
+  if (diff != 0) return false;
+  seen_.push_back(n);
+  if (seen_.size() > 64) seen_.erase(seen_.begin());
+  accepted_.push_back(mono);
+  return true;
+}
+
 }  // namespace unlock

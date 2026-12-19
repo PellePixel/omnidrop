@@ -16,6 +16,8 @@
 #include <strsafe.h>
 
 #include <atomic>
+#include <ctime>
+#include <functional>
 #include <cstring>
 #include <new>
 #include <algorithm>
@@ -153,7 +155,8 @@ bool LoadConfig(Config* c) {
 // Asks the phone; [keep] says whether to keep waiting. The password, or an
 // empty string with [why].
 std::wstring AskPhone(const Config& c, const std::atomic<bool>& keep,
-                      std::wstring* why) {
+                      std::wstring* why,
+                      const std::function<std::vector<std::string>()>& extra) {
   using unlock::Bytes;
   WSADATA wsa;
   if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
@@ -208,17 +211,28 @@ std::wstring AskPhone(const Config& c, const std::atomic<bool>& keep,
         *why = L"Telefonen svarade inte. Är OmniDrop öppet på den?";
         break;
       }
-      if (now - sent_at > 2500) {
+      // Often at first: a phone waking from sleep may miss the first ones.
+      if (now - sent_at > (now - start < 15000 ? 600u : 2500u)) {
         sent_at = now;
         for (const auto& a : to) {
           sendto(s, req.data(), static_cast<int>(req.size()), 0,
                  reinterpret_cast<const sockaddr*>(&a), sizeof(a));
         }
+        // Phones that asked to be asked (see WakeListener).
+        for (const auto& ip : extra()) {
+          sockaddr_in a{};
+          a.sin_family = AF_INET;
+          a.sin_port = htons(unlock::kPort);
+          if (inet_pton(AF_INET, ip.c_str(), &a.sin_addr) == 1) {
+            sendto(s, req.data(), static_cast<int>(req.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&a), sizeof(a));
+          }
+        }
       }
       fd_set rd;
       FD_ZERO(&rd);
       FD_SET(s, &rd);
-      timeval tv{0, 300000};
+      timeval tv{0, 100000};
       if (select(0, &rd, nullptr, nullptr, &tv) <= 0) continue;
       char buf[4096];
       const int got = recvfrom(s, buf, sizeof(buf) - 1, 0, nullptr, nullptr);
@@ -457,6 +471,23 @@ class Credential : public ICredentialProviderCredential {
   }
 
   void Start();
+  // A phone asked to be asked (from [ip]): ask it now, there.
+  void Wake(const std::string& ip) {
+    AcquireSRWLockExclusive(&woke_lock_);
+    if (std::find(woke_.begin(), woke_.end(), ip) == woke_.end()) {
+      woke_.push_back(ip);
+    }
+    ReleaseSRWLockExclusive(&woke_lock_);
+    again_ = true;
+    Start();
+  }
+  std::vector<std::string> Woke() {
+    AcquireSRWLockShared(&woke_lock_);
+    auto v = woke_;
+    ReleaseSRWLockShared(&woke_lock_);
+    return v;
+  }
+  const Config& config() const { return config_; }
   // The sign-in screen goes away.
   void Cancel() { keep_ = false; }
 
@@ -479,12 +510,15 @@ class Credential : public ICredentialProviderCredential {
   std::atomic<bool> busy_{false};
   std::atomic<bool> again_{false};  // "Lås upp" pressed while waiting
   HANDLE worker_ = nullptr;
+  SRWLOCK woke_lock_ = SRWLOCK_INIT;
+  std::vector<std::string> woke_;
 };
 
 class Provider : public ICredentialProvider {
  public:
   Provider() { g_refs++; }
   ~Provider() {
+    StopListening();
     if (cred_) {
       cred_->Cancel();
       cred_->Release();
@@ -543,10 +577,14 @@ class Provider : public ICredentialProvider {
   IFACEMETHODIMP Advise(ICredentialProviderEvents* e, UINT_PTR ctx) override {
     SetEvents(e, ctx);
     // The sign-in screen is here: ask the phone at once.
-    if (cred_) cred_->Start();
+    if (cred_) {
+      cred_->Start();
+      StartListening();
+    }
     return S_OK;
   }
   IFACEMETHODIMP UnAdvise() override {
+    StopListening();
     if (cred_) cred_->Cancel();
     SetEvents(nullptr, 0);
     return S_OK;
@@ -598,6 +636,68 @@ class Provider : public ICredentialProvider {
     if (old) old->Release();
   }
 
+  // "unlock!" from the phone (see unlock_crypto.h): ask it right away.
+  void StartListening() {
+    if (listener_) return;
+    listening_ = true;
+    AddRef();
+    listener_ = CreateThread(nullptr, 0, &Provider::Listen, this, 0, nullptr);
+    if (!listener_) Release();
+  }
+  void StopListening() {
+    listening_ = false;
+    if (listener_) {
+      WaitForSingleObject(listener_, 3000);
+      CloseHandle(listener_);
+      listener_ = nullptr;
+    }
+  }
+  static DWORD WINAPI Listen(void* p) {
+    auto* self = static_cast<Provider*>(p);
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) {
+      SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+      sockaddr_in me{};
+      me.sin_family = AF_INET;
+      me.sin_port = htons(unlock::kWakePort);
+      if (s != INVALID_SOCKET &&
+          bind(s, reinterpret_cast<sockaddr*>(&me), sizeof(me)) == 0) {
+        unlock::WakeGuard guard;
+        while (self->listening_) {
+          fd_set rd;
+          FD_ZERO(&rd);
+          FD_SET(s, &rd);
+          timeval tv{0, 300000};
+          if (select(0, &rd, nullptr, nullptr, &tv) <= 0) continue;
+          char buf[2048];
+          sockaddr_in from{};
+          int fl = sizeof(from);
+          const int got = recvfrom(s, buf, sizeof(buf), 0,
+                                   reinterpret_cast<sockaddr*>(&from), &fl);
+          if (got <= 0 || !self->cred_) continue;
+          const std::string msg(buf, static_cast<size_t>(got));
+          const Config& c = self->cred_->config();
+          unlock::Bytes rk;
+          if (!unlock::FromBase64(c.rk, &rk)) continue;
+          if (!guard.Accept(msg, c.pc, rk, ntohl(from.sin_addr.s_addr),
+                            GetTickCount64() / 1000,
+                            static_cast<long long>(time(nullptr)))) {
+            continue;
+          }
+          char ip[INET_ADDRSTRLEN] = {};
+          inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
+          self->cred_->Wake(ip);
+        }
+      }
+      if (s != INVALID_SOCKET) closesocket(s);
+      WSACleanup();
+    }
+    self->Release();
+    return 0;
+  }
+
+  std::atomic<bool> listening_{false};
+  HANDLE listener_ = nullptr;
   std::atomic<long> refs_{1};
   SRWLOCK lock_ = SRWLOCK_INIT;
   Credential* cred_ = nullptr;
@@ -634,7 +734,8 @@ DWORD WINAPI Credential::Work(void* p) {
   while (self->keep_) {
     why.clear();
     self->again_ = false;
-    pw = AskPhone(self->config_, self->keep_, &why);
+    pw = AskPhone(self->config_, self->keep_, &why,
+                  [self] { return self->Woke(); });
     if (!pw.empty() || !self->keep_) break;
     // Declined, or nobody there: asked again when someone comes back to
     // this PC (mouse or keys after a while of nothing), or on the button.

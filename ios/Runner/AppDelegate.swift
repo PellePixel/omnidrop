@@ -1,3 +1,4 @@
+import AppIntents
 import CryptoKit
 import Flutter
 import LocalAuthentication
@@ -62,6 +63,10 @@ import UniformTypeIdentifiers
         PhoneUnlock.answer(a["request"] as? String ?? "", done: result)
       case "list":
         result(PhoneUnlock.list())
+      case "wake":
+        result(PhoneUnlock.wake(pc: a["pc"] as? String ?? ""))
+      case "takeWake":
+        result(PhoneUnlock.takeWake())
       case "remove":
         PhoneUnlock.remove(pc: a["pc"] as? String ?? "")
         result(true)
@@ -70,6 +75,9 @@ import UniformTypeIdentifiers
       }
     }
     unlockChannel = unlock
+    NotificationCenter.default.addObserver(forName: .omniDropWake, object: nil, queue: .main) {
+      [weak self] _ in self?.unlockChannel?.invokeMethod("wakeRequested", arguments: nil)
+    }
   }
 
   /// Copies every file on the pasteboard (e.g. "Kopiera" in the Files app or
@@ -177,6 +185,21 @@ enum PhoneUnlock {
     }
   }
 
+  /// "Ask me now" for computer [pc] (unlock_crypto.h): signed with its rk.
+  static func wake(pc: String) -> String? {
+    guard let rk = meta(pc)?["rk"].flatMap({ Data(base64Encoded: $0) }) else { return nil }
+    return UnlockCore.wake(pc: pc, rk: rk, now: Date())
+  }
+
+  /// "Lås upp dator" was run (button, Back Tap, Shortcuts) since last asked.
+  static func takeWake() -> Bool {
+    guard let at = defaults.object(forKey: "omnidrop-unlock-wake") as? Date else { return false }
+    defaults.removeObject(forKey: "omnidrop-unlock-wake")
+    return Date().timeIntervalSince(at) < 60
+  }
+
+  static func requestWake() { defaults.set(Date(), forKey: "omnidrop-unlock-wake") }
+
   /// A sign-in screen asks: the answer to send back (nil: not for us).
   static func answer(_ request: String, done: @escaping (Any?) -> Void) {
     guard let r = (try? JSONSerialization.jsonObject(with: Data(request.utf8))) as? [String: Any],
@@ -220,6 +243,17 @@ enum UnlockCore {
       m, authenticating: Data("unlock?|\(pc)|\(n)|\(e)".utf8), using: SymmetricKey(data: rk))
   }
 
+  static func wake(pc: String, rk: Data, now: Date) -> String {
+    let ts = String(Int(now.timeIntervalSince1970))
+    let n = Data((0..<16).map { _ in UInt8.random(in: 0...255) }).base64EncodedString()
+    let m = HMAC<SHA256>.authenticationCode(
+      for: Data("unlock!|\(pc)|\(ts)|\(n)".utf8), using: SymmetricKey(data: rk))
+    return json([
+      "t": "unlock!", "v": 1, "pc": pc, "ts": ts, "n": n,
+      "m": Data(m).base64EncodedString(),
+    ])
+  }
+
   static func declined(_ n64: String) -> String {
     json(["t": "unlock", "v": 1, "n": n64, "ok": false])
   }
@@ -250,8 +284,40 @@ enum UnlockCore {
   }
 
   private static func json(_ o: [String: Any]) -> String {
-    (try? JSONSerialization.data(withJSONObject: o)).flatMap { String(data: $0, encoding: .utf8) }
+    (try? JSONSerialization.data(withJSONObject: o, options: .withoutEscapingSlashes)).flatMap { String(data: $0, encoding: .utf8) }
       ?? "{}"
   }
 }
 // MARK: unlock-core end
+
+/// "Lås upp dator": from the Action button, Back Tap (via Shortcuts), the
+/// lock screen or Control Center. Opens OmniDrop, which asks the computers
+/// to ask; nothing opens before Face ID.
+@available(iOS 16.0, *)
+struct UnlockComputerIntent: AppIntent {
+  static var title: LocalizedStringResource = "Lås upp dator"
+  static var description = IntentDescription("Låser upp datorn med OmniDrop och Face ID.")
+  static var openAppWhenRun = true
+
+  @MainActor
+  func perform() async throws -> some IntentResult {
+    PhoneUnlock.requestWake()
+    NotificationCenter.default.post(name: .omniDropWake, object: nil)
+    return .result()
+  }
+}
+
+@available(iOS 16.0, *)
+struct OmniDropShortcuts: AppShortcutsProvider {
+  static var appShortcuts: [AppShortcut] {
+    AppShortcut(
+      intent: UnlockComputerIntent(),
+      phrases: ["Lås upp datorn med \(.applicationName)", "Unlock computer with \(.applicationName)"],
+      shortTitle: "Lås upp dator",
+      systemImageName: "lock.open.laptopcomputer")
+  }
+}
+
+extension Notification.Name {
+  static let omniDropWake = Notification.Name("omnidrop.wake")
+}

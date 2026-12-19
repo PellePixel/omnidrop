@@ -16,6 +16,17 @@
 //     ciphertext of K | tag(16), key = SHA-256(ECDH secret (big-endian X) |
 //     n bytes), additional data "omnidrop-unlock|" + pc + "|" + n (base64).
 //
+// The phone may also ask to be asked (a button or gesture on it), to the
+// computer's UDP 47824:
+//
+//   phone → computer  {"t":"unlock!","v":1,"pc","ts","n","m"}
+//     ts: Unix seconds as text, n: 16 random bytes (base64),
+//     m: HMAC-SHA256(rk, "unlock!|" + pc + "|" + ts + "|" + n).
+//   The computer then asks that address as above. It accepts this only
+//   from home-network and Tailscale addresses, within 30 s of its clock,
+//   each n once, a few times a minute. Nothing opens without the owner's
+//   approval on the phone: a forged one can only make it ask.
+//
 // The password blob is iv(12) | AES-256-GCM(K, UTF-8 password) | tag(16),
 // additional data "omnidrop-pw".
 
@@ -30,6 +41,7 @@ namespace unlock {
 using Bytes = std::vector<uint8_t>;
 
 constexpr unsigned short kPort = 47823;
+constexpr unsigned short kWakePort = 47824;
 
 bool Random(uint8_t* out, size_t n);
 std::string Base64(const Bytes& b);
@@ -41,6 +53,20 @@ bool AesGcmOpen(const Bytes& key, const Bytes& sealed, const std::string& aad,
                 Bytes* plain);
 
 // One-time P-256 key pair for ECDH.
+// Checks "unlock!" messages (see above); remembers what it has seen.
+class WakeGuard {
+ public:
+  // [ip]: the sender, host byte order. [mono]: a clock in seconds that
+  // never goes back; [unix_now]: the wall clock.
+  bool Accept(const std::string& msg, const std::string& pc, const Bytes& rk,
+              uint32_t ip, unsigned long long mono, long long unix_now);
+  static bool AllowedSource(uint32_t ip);
+
+ private:
+  std::vector<std::string> seen_;
+  std::vector<unsigned long long> tries_, accepted_;
+};
+
 class Ecdh {
  public:
   Ecdh();

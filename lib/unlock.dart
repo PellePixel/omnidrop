@@ -24,11 +24,70 @@ class PhoneUnlock {
   /// iPhone: the sign-in screen's questions are heard here (Android has a
   /// service for it, ios/Runner/AppDelegate.swift answers with Face ID). iOS
   /// stops apps in the background: only while OmniDrop is open.
-  static Future<void> listenOnIphone() async {
+  static Future<void> listenOnIphone({
+    required List<InternetAddress> Function(String pc) addressesOf,
+  }) async {
     if (!Platform.isIOS || _listening) return;
     _listening = true;
-    AppLifecycleListener(onResume: _bind);
+    _addressesOf = addressesOf;
+    AppLifecycleListener(
+      onResume: () async {
+        await _bind();
+        await _wakeIfAsked();
+      },
+    );
+    _ch.setMethodCallHandler((call) async {
+      if (call.method == 'wakeRequested') await _wakeIfAsked();
+    });
     await _bind();
+    await _wakeIfAsked();
+  }
+
+  static List<InternetAddress> Function(String pc)? _addressesOf;
+  static bool _waking = false;
+
+  /// "Lås upp dator" (the iPhone's Action button, Back Tap, Shortcuts):
+  /// tells each computer set up here to ask now. Its question then comes
+  /// to [_bind]'s socket and Face ID decides.
+  static Future<void> _wakeIfAsked() async {
+    if (_waking) return;
+    final bool asked;
+    try {
+      asked = await _ch.invokeMethod<bool>('takeWake') ?? false;
+    } on Object {
+      return;
+    }
+    if (!asked) return;
+    _waking = true;
+    try {
+      final pcs = [
+        for (final e in await _ch.invokeListMethod<Map>('list') ?? <Map>[])
+          '${e['pc']}',
+      ];
+      final s = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      final sent = <String>{};
+      // For a while: the link to a computer may come up only now.
+      for (var round = 0; round < 12; round++) {
+        for (final pc in pcs) {
+          final to = _addressesOf?.call(pc) ?? const [];
+          if (to.isEmpty) continue;
+          final msg = await _ch.invokeMethod<String>('wake', {'pc': pc});
+          if (msg == null) continue;
+          for (final a in to) {
+            s.send(utf8.encode(msg), a, 47824);
+            sent.add(pc);
+          }
+        }
+        // Answered (or on the way): stop knocking.
+        if (sent.length == pcs.length && round >= 2) break;
+        await Future<void>.delayed(const Duration(milliseconds: 700));
+      }
+      s.close();
+    } on Object {
+      // nothing more to do
+    } finally {
+      _waking = false;
+    }
   }
 
   static bool _listening = false;

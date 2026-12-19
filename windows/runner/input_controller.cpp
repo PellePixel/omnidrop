@@ -648,6 +648,8 @@ void InputController::HandleCall(
                       static_cast<LONG>(std::lround(GetDouble(a, "y", 0))));
     result->Success(EncodableValue(ok));
     OnDisplayChange();
+  } else if (name == "lockScreen") {
+    result->Success(EncodableValue(LockWorkStation() != FALSE));
   } else if (name == "idleSeconds") {
     LASTINPUTINFO li{};
     li.cbSize = sizeof(li);

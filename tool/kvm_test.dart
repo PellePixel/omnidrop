@@ -204,6 +204,11 @@ class FakeBackend implements InputBackend {
   @override
   Future<void> proxyClose(String key) async => calls.add('proxyClose $key');
   @override
+  Future<bool> lockScreen() async {
+    calls.add('lockScreen');
+    return true;
+  }
+  @override
   Future<void> proxyAct(String key, String act) async =>
       calls.add('proxyAct $key $act');
   String winState = 'ok';
@@ -877,6 +882,11 @@ Future<void> main() async {
     () => ma.calls.contains('pointTo $ex,$ey any'),
     'fönstret kan inte styra något utanför sig självt',
   );
+  // Locking from another device: the other one locks itself.
+  mb.calls.clear();
+  final locked = await a.lockComputers();
+  await until(() => mb.calls.contains('lockScreen'), 'lås datorn från den andra enheten');
+  check(locked.isNotEmpty, 'namnet på den låsta datorn kommer tillbaka');
   // The window's own buttons. Maximize: its copy does it, on the PC.
   ma.calls.clear();
   mb.calls.clear();

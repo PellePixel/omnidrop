@@ -86,6 +86,9 @@ abstract class InputBackend {
   }) async => 'Skärmdelning stöds inte på den här enheten';
   Future<void> stopCapture({String? ext}) async {}
 
+  /// Locks this computer's screen (asked by a paired phone).
+  Future<bool> lockScreen() async => false;
+
   /// [key]: 'desk', a device id or 'w<id>'. Asks for a whole picture next
   /// and/or sets the JPEG quality (0.2-0.9).
   Future<void> captureControl(
@@ -1131,6 +1134,20 @@ class KvmService {
     } finally {
       _approvals.remove(id);
     }
+  }
+
+  /// Phone side: locks every linked computer. The names of those asked.
+  Future<List<String>> lockComputers() async {
+    final done = <String>[];
+    for (final id in pairs.keys) {
+      final os = pairs[id]!.os;
+      if (os != 'windows' && os != 'macos' && os != 'linux') continue;
+      final link = peer(id).link;
+      if (link == null) continue;
+      await link.send({'t': 'lockScreen'});
+      done.add(pairs[id]!.name);
+    }
+    return done;
   }
 
   /// Phone side: keep computer [from]'s unlock key (Lås upp med telefonen)
@@ -3628,6 +3645,11 @@ class KvmService {
           }
           await p.link?.send({'t': 'approve', 'id': id, 'ok': ok});
         }());
+      case 'lockScreen':
+        // Any paired device that is linked may lock (it can't open).
+        if (pair == null) return;
+        _log('${pair.name} låser skärmen');
+        await backend.lockScreen();
       case 'unlockKey':
         final store = storeUnlockKey;
         final id = m['id'];

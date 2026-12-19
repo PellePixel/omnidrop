@@ -325,6 +325,7 @@ class AppState {
               ?k.peer(pc).link?.remoteAddress,
               ?discovery.peers[pc]?.address,
             }.toList(),
+            lockAll: k.lockComputers,
           ),
         );
       }

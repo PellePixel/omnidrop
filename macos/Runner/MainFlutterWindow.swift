@@ -321,6 +321,8 @@ final class InputController {
       case "unlockRemove":
         MacUnlock.shared.remove()
         result(nil)
+      case "lockScreen":
+        result(Self.lockScreen())
       case "idleSeconds":
         // kCGAnyInputEventType
         result(CGEventSource.secondsSinceLastEventType(
@@ -1414,6 +1416,17 @@ final class InputController {
       }
       return
     }
+  }
+
+  /// Locks the screen at once, as Ctrl-Cmd-Q does.
+  static func lockScreen() -> Bool {
+    guard
+      let h = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_NOW),
+      let f = dlsym(h, "SACLockScreenImmediate")
+    else { return false }
+    typealias Lock = @convention(c) () -> Int32
+    _ = unsafeBitCast(f, to: Lock.self)()
+    return true
   }
 
   /// Our window [id]: closed, minimized or neither.

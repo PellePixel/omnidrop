@@ -26,24 +26,56 @@ class PhoneUnlock {
   /// stops apps in the background: only while OmniDrop is open.
   static Future<void> listenOnIphone({
     required List<InternetAddress> Function(String pc) addressesOf,
+    required Future<List<String>> Function() lockAll,
   }) async {
     if (!Platform.isIOS || _listening) return;
     _listening = true;
     _addressesOf = addressesOf;
+    _lockAll = lockAll;
     AppLifecycleListener(
       onResume: () async {
         await _bind();
+        unawaited(_lockIfAsked());
         await _wakeIfAsked();
       },
     );
     _ch.setMethodCallHandler((call) async {
-      if (call.method == 'wakeRequested') await _wakeIfAsked();
+      if (call.method == 'wakeRequested') {
+        unawaited(_lockIfAsked());
+        await _wakeIfAsked();
+      }
     });
     await _bind();
+    unawaited(_lockIfAsked());
     await _wakeIfAsked();
   }
 
   static List<InternetAddress> Function(String pc)? _addressesOf;
+  static Future<List<String>> Function()? _lockAll;
+  static bool _locking = false;
+
+  /// "Lås dator": locks the linked computers. Just opened, the links may
+  /// need a moment to come up.
+  static Future<void> _lockIfAsked() async {
+    if (_locking) return;
+    final bool asked;
+    try {
+      asked = await _ch.invokeMethod<bool>('takeLock') ?? false;
+    } on Object {
+      return;
+    }
+    if (!asked) return;
+    _locking = true;
+    try {
+      for (var i = 0; i < 20; i++) {
+        final done = await _lockAll?.call() ?? const [];
+        if (done.isNotEmpty) return;
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+      }
+    } finally {
+      _locking = false;
+    }
+  }
   static bool _waking = false;
 
   /// "Lås upp dator" (the iPhone's Action button, Back Tap, Shortcuts):

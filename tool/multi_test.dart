@@ -156,6 +156,8 @@ class FakeBackend implements InputBackend {
   @override
   Future<void> proxyClose(String key) async {}
   @override
+  Future<bool> lockScreen() async => false;
+  @override
   Future<void> proxyAct(String key, String act) async {}
   @override
   Future<String> windowState(int id) async => 'ok';

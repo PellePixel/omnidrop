@@ -438,6 +438,15 @@ class ChannelInputBackend implements InputBackend {
   }
 
   @override
+  Future<bool> lockScreen() async {
+    try {
+      return await _ch.invokeMethod<bool>('lockScreen') ?? false;
+    } on Object {
+      return false; // older app shell
+    }
+  }
+
+  @override
   Future<void> captureControl(
     String key, {
     bool keyFrame = false,
@@ -638,6 +647,8 @@ class NullInputBackend implements InputBackend {
   }) async {}
   @override
   Future<void> proxyClose(String key) async {}
+  @override
+  Future<bool> lockScreen() async => false;
   @override
   Future<void> proxyAct(String key, String act) async {}
   @override

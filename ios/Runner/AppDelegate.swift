@@ -67,6 +67,8 @@ import UniformTypeIdentifiers
         result(PhoneUnlock.wake(pc: a["pc"] as? String ?? ""))
       case "takeWake":
         result(PhoneUnlock.takeWake())
+      case "takeLock":
+        result(PhoneUnlock.take("omnidrop-lock-request"))
       case "remove":
         PhoneUnlock.remove(pc: a["pc"] as? String ?? "")
         result(true)
@@ -200,6 +202,13 @@ enum PhoneUnlock {
 
   static func requestWake() { defaults.set(Date(), forKey: "omnidrop-unlock-wake") }
 
+  /// A request made in the last minute, now handled.
+  static func take(_ key: String) -> Bool {
+    guard let at = defaults.object(forKey: key) as? Date else { return false }
+    defaults.removeObject(forKey: key)
+    return Date().timeIntervalSince(at) < 60
+  }
+
   /// A sign-in screen asks: the answer to send back (nil: not for us).
   static func answer(_ request: String, done: @escaping (Any?) -> Void) {
     guard let r = (try? JSONSerialization.jsonObject(with: Data(request.utf8))) as? [String: Any],
@@ -307,14 +316,36 @@ struct UnlockComputerIntent: AppIntent {
   }
 }
 
+/// "Lås dator": locks the linked computers (nothing to confirm: locking
+/// opens nothing).
+@available(iOS 16.0, *)
+struct LockComputerIntent: AppIntent {
+  static var title: LocalizedStringResource = "Lås dator"
+  static var description = IntentDescription("Låser datorerna som är länkade med OmniDrop.")
+  static var openAppWhenRun = true
+
+  @MainActor
+  func perform() async throws -> some IntentResult {
+    UserDefaults.standard.set(Date(), forKey: "omnidrop-lock-request")
+    NotificationCenter.default.post(name: .omniDropWake, object: nil)
+    return .result()
+  }
+}
+
 @available(iOS 16.0, *)
 struct OmniDropShortcuts: AppShortcutsProvider {
+  @AppShortcutsBuilder
   static var appShortcuts: [AppShortcut] {
     AppShortcut(
       intent: UnlockComputerIntent(),
       phrases: ["Lås upp datorn med \(.applicationName)", "Unlock computer with \(.applicationName)"],
       shortTitle: "Lås upp dator",
       systemImageName: "lock.open.laptopcomputer")
+    AppShortcut(
+      intent: LockComputerIntent(),
+      phrases: ["Lås datorn med \(.applicationName)", "Lock computer with \(.applicationName)"],
+      shortTitle: "Lås dator",
+      systemImageName: "lock.laptopcomputer")
   }
 }
 

@@ -213,6 +213,7 @@ class UnlockService : Service() {
         private const val PORT = 47823
         private const val QUIET = "unlock-quiet"
         private const val ASK = "unlock-ask"
+        private var askedFullScreen = false
         var instance: UnlockService? = null
             private set
 
@@ -239,6 +240,33 @@ class UnlockService : Service() {
                 PackageManager.PERMISSION_GRANTED
             ) {
                 a.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 4783)
+            }
+            // Android 14 and later: showing over the lock screen is the
+            // owner's choice, off by default. Without it the question is only
+            // a line among the notifications.
+            if (Build.VERSION.SDK_INT >= 34 && !askedFullScreen &&
+                !a.getSystemService(NotificationManager::class.java).canUseFullScreenIntent()
+            ) {
+                askedFullScreen = true
+                android.app.AlertDialog.Builder(a)
+                    .setTitle("Visa frågan på låsskärmen?")
+                    .setMessage(
+                        "För att \"Lås upp datorn\" ska dyka upp direkt när telefonen är låst " +
+                            "behöver OmniDrop få visa i helskärm. Slå på det på nästa sida.",
+                    )
+                    .setPositiveButton("Öppna inställningen") { _, _ ->
+                        try {
+                            a.startActivity(
+                                Intent(
+                                    android.provider.Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                                    android.net.Uri.parse("package:${a.packageName}"),
+                                ),
+                            )
+                        } catch (e: Exception) {
+                        }
+                    }
+                    .setNegativeButton("Inte nu", null)
+                    .show()
             }
         }
     }

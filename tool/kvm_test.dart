@@ -7,6 +7,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:cryptography/cryptography.dart' show Hmac, SecretKey;
 import 'package:omnidrop/core/keymap.dart';
 import 'package:omnidrop/core/automation.dart';
 import 'package:omnidrop/core/kvm.dart';
@@ -882,6 +883,37 @@ Future<void> main() async {
     () => ma.calls.contains('pointTo $ex,$ey any'),
     'fönstret kan inte styra något utanför sig självt',
   );
+  // Locking without a link (the phone's button in the background).
+  {
+    final pairKey = b.pairs[a.myId]!.key;
+    Future<List<int>> msg({
+      String? to,
+      int? ts,
+      String n = 'abc123',
+      bool badMac = false,
+    }) async {
+      final t = '${ts ?? DateTime.now().millisecondsSinceEpoch ~/ 1000}';
+      final dest = to ?? b.myId;
+      final mac = (await Hmac.sha256().calculateMac(
+        utf8.encode('lock!|${a.myId}|$dest|$t|$n'),
+        secretKey: SecretKey(await KvmService.lockKey(badMac ? [1, 2, 3] : pairKey)),
+      )).bytes;
+      return utf8.encode(jsonEncode({
+        't': 'lock!', 'from': a.myId, 'to': dest, 'ts': t, 'n': n,
+        'm': base64Encode(mac),
+      }));
+    }
+    final home = InternetAddress('192.168.1.5');
+    mb.calls.clear();
+    check(await b.onLockDatagram(await msg(), home), 'signerad låsning godtas');
+    check(mb.calls.contains('lockScreen'), 'och datorn låser sig');
+    check(!await b.onLockDatagram(await msg(), home), 'samma igen avvisas');
+    check(!await b.onLockDatagram(await msg(n: 'x2', to: 'någon'), home), 'till en annan dator avvisas');
+    check(!await b.onLockDatagram(await msg(n: 'x3'), InternetAddress('8.8.8.8')), 'från internet avvisas');
+    check(!await b.onLockDatagram(await msg(n: 'x4', ts: 1000), home), 'gammal avvisas');
+    check(!await b.onLockDatagram(await msg(n: 'x5', badMac: true), home), 'fel nyckel avvisas');
+    check(await b.onLockDatagram(await msg(n: 'x6'), InternetAddress('100.101.1.2')), 'från Tailscale godtas');
+  }
   // Locking from another device: the other one locks itself.
   mb.calls.clear();
   final locked = await a.lockComputers();

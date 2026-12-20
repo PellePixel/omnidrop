@@ -25,7 +25,12 @@ enum OmniDropLink {
     guard url.scheme?.lowercased() == "omnidrop" else { return }
     switch url.host?.lowercased() {
     case "unlock": PhoneUnlock.requestWake()
-    case "lock": UserDefaults.standard.set(Date(), forKey: "omnidrop-lock-request")
+    case "lock":
+      // At once, without waiting for links; the app tries again over its
+      // links if there was nobody to send to.
+      if BackgroundLock.lockAll().isEmpty {
+        UserDefaults.standard.set(Date(), forKey: "omnidrop-lock-request")
+      }
     default: return
     }
     NotificationCenter.default.post(name: .omniDropWake, object: nil)

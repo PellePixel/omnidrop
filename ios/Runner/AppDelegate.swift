@@ -321,14 +321,81 @@ struct UnlockComputerIntent: AppIntent {
 @available(iOS 16.0, *)
 struct LockComputerIntent: AppIntent {
   static var title: LocalizedStringResource = "Lås dator"
-  static var description = IntentDescription("Låser datorerna som är länkade med OmniDrop.")
-  static var openAppWhenRun = true
+  static var description = IntentDescription("Låser datorerna som är parkopplade med OmniDrop.")
+  static var openAppWhenRun = false
 
-  @MainActor
-  func perform() async throws -> some IntentResult {
-    UserDefaults.standard.set(Date(), forKey: "omnidrop-lock-request")
-    NotificationCenter.default.post(name: .omniDropWake, object: nil)
-    return .result()
+  func perform() async throws -> some IntentResult & ProvidesDialog {
+    let names = BackgroundLock.lockAll()
+    if names.isEmpty {
+      return .result(
+        dialog: "Hittade ingen dator att låsa. Öppna OmniDrop en gång medan datorn är på.")
+    }
+    return .result(dialog: "Låser \(names.joined(separator: ", "))")
+  }
+}
+
+/// Sends the signed "lock!" (lib/core/kvm.dart, kLockPort) to each paired
+/// computer at its last known addresses, without the app or a link: the
+/// keys from kvm.json, the addresses from lock-targets.json.
+enum BackgroundLock {
+  static func lockAll() -> [String] {
+    let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    func read(_ name: String) -> [String: Any]? {
+      (try? Data(contentsOf: dir.appendingPathComponent(name)))
+        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    }
+    guard let kvm = read("kvm.json"), let targets = read("lock-targets.json"),
+      let me = targets["me"] as? String
+    else { return [] }
+    var keys: [String: Data] = [:]
+    for p in kvm["pairs"] as? [[String: Any]] ?? [] {
+      if let id = p["id"] as? String, let k = (p["key"] as? String).flatMap({ Data(base64Encoded: $0) }) {
+        keys[id] = k
+      }
+    }
+    let s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    guard s >= 0 else { return [] }
+    defer { close(s) }
+    var names: [String] = []
+    for t in targets["targets"] as? [[String: Any]] ?? [] {
+      guard let id = t["id"] as? String, let key = keys[id],
+        let addrs = t["addrs"] as? [String], !addrs.isEmpty
+      else { continue }
+      let lk = Data(HMAC<SHA256>.authenticationCode(
+        for: Data("omnidrop-lock-v1".utf8), using: SymmetricKey(data: key)))
+      let ts = String(Int(Date().timeIntervalSince1970))
+      let n = Data((0..<16).map { _ in UInt8.random(in: 0...255) }).base64EncodedString()
+      let m = HMAC<SHA256>.authenticationCode(
+        for: Data("lock!|\(me)|\(id)|\(ts)|\(n)".utf8), using: SymmetricKey(data: lk))
+      guard
+        let msg = try? JSONSerialization.data(
+          withJSONObject: [
+            "t": "lock!", "from": me, "to": id, "ts": ts, "n": n,
+            "m": Data(m).base64EncodedString(),
+          ], options: .withoutEscapingSlashes)
+      else { continue }
+      // A few times: one may be lost while the Wi-Fi wakes.
+      for _ in 0..<3 {
+        for ip in addrs { send(s, msg, ip) }
+        usleep(150_000)
+      }
+      names.append(t["name"] as? String ?? "datorn")
+    }
+    return names
+  }
+
+  private static func send(_ s: Int32, _ data: Data, _ ip: String) {
+    var a = sockaddr_in()
+    a.sin_family = sa_family_t(AF_INET)
+    a.sin_port = UInt16(47825).bigEndian
+    guard inet_pton(AF_INET, ip, &a.sin_addr) == 1 else { return }
+    _ = data.withUnsafeBytes { b in
+      withUnsafePointer(to: &a) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          sendto(s, b.baseAddress, data.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+      }
+    }
   }
 }
 

@@ -4,6 +4,8 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
 
+import 'package:cryptography/cryptography.dart' show Hmac, SecretKey;
+
 import 'keymap.dart';
 import 'discovery.dart';
 import 'drives.dart';
@@ -2012,7 +2014,99 @@ class KvmService {
     };
   }
 
+  /// "Lock" from a paired phone without a link (its button runs in the
+  /// background, too briefly to connect): UDP [kLockPort],
+  /// {"t":"lock!","from","to","ts","n","m"} with m = HMAC-SHA256(lk,
+  /// "lock!|from|to|ts|n"), lk = HMAC-SHA256(pair key, "omnidrop-lock-v1").
+  /// Home network and Tailscale only, within 30 s, each n once.
+  static const kLockPort = 47825;
+  RawDatagramSocket? _lockSock;
+  final _lockSeen = <String>[];
+  final _lockTries = <DateTime>[];
+
+  static bool lockSourceAllowed(InternetAddress a) {
+    if (a.type != InternetAddressType.IPv4) return false;
+    final b = a.rawAddress;
+    return b[0] == 10 ||
+        (b[0] == 172 && b[1] >= 16 && b[1] < 32) ||
+        (b[0] == 192 && b[1] == 168) ||
+        (b[0] == 169 && b[1] == 254) ||
+        (b[0] == 100 && b[1] >= 64 && b[1] < 128) ||
+        b[0] == 127;
+  }
+
+  static Future<List<int>> lockKey(List<int> pairKey) async => (await Hmac.sha256()
+          .calculateMac(utf8.encode('omnidrop-lock-v1'), secretKey: SecretKey(pairKey)))
+      .bytes;
+
+  Future<void> _listenForLock() async {
+    if (!const {'macos', 'windows', 'linux'}.contains(myOs)) return;
+    try {
+      final s = await RawDatagramSocket.bind(
+        InternetAddress.anyIPv4,
+        kLockPort,
+        reuseAddress: true,
+      );
+      _lockSock = s;
+      s.listen((ev) {
+        if (ev != RawSocketEvent.read) return;
+        final dg = s.receive();
+        if (dg != null) unawaited(onLockDatagram(dg.data, dg.address));
+      });
+    } on Object {
+      // the port is taken: locking then needs the app on the phone
+    }
+  }
+
+  /// True when it locked (public for the tests).
+  Future<bool> onLockDatagram(List<int> data, InternetAddress from) async {
+    final now = DateTime.now();
+    _lockTries.removeWhere((t) => now.difference(t).inSeconds > 60);
+    if (!lockSourceAllowed(from) || _lockTries.length >= 20) return false;
+    _lockTries.add(now);
+    final Object? m;
+    try {
+      if (data.length > 1024) return false;
+      m = jsonDecode(utf8.decode(data));
+    } on Object {
+      return false;
+    }
+    if (m is! Map || m['t'] != 'lock!' || m['to'] != myId) return false;
+    final sender = m['from'], ts = m['ts'], n = m['n'], mac = m['m'];
+    if (sender is! String || ts is! String || n is! String || mac is! String) {
+      return false;
+    }
+    final pair = pairs[sender];
+    final t = int.tryParse(ts);
+    if (pair == null || t == null || n.length > 64 || _lockSeen.contains(n)) {
+      return false;
+    }
+    if ((t - now.millisecondsSinceEpoch ~/ 1000).abs() > 30) return false;
+    final List<int> got;
+    try {
+      got = base64Decode(mac);
+    } on Object {
+      return false;
+    }
+    final want = (await Hmac.sha256().calculateMac(
+      utf8.encode('lock!|$sender|$myId|$ts|$n'),
+      secretKey: SecretKey(await lockKey(pair.key)),
+    )).bytes;
+    if (got.length != want.length) return false;
+    var diff = 0;
+    for (var i = 0; i < want.length; i++) {
+      diff |= got[i] ^ want[i];
+    }
+    if (diff != 0) return false;
+    _lockSeen.add(n);
+    if (_lockSeen.length > 64) _lockSeen.removeAt(0);
+    _log('${pair.name} låser skärmen');
+    await backend.lockScreen();
+    return true;
+  }
+
   Future<void> start() async {
+    unawaited(_listenForLock());
     _server = await ServerSocket.bind(
       InternetAddress.anyIPv4,
       port,
@@ -2039,6 +2133,7 @@ class KvmService {
       _winFastUntil = DateTime.now().add(const Duration(milliseconds: 1500));
 
   Future<void> stop() async {
+    _lockSock?.close();
     _timer?.cancel();
     _winTimer?.cancel();
     await _evSub?.cancel();

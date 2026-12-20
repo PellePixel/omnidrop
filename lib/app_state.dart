@@ -98,7 +98,7 @@ class AppState {
       final tmp = File('${f.path}.tmp');
       // Pairing keys live in here: only this user may read it (Linux in
       // particular leaves new files readable by everyone).
-      if (!Platform.isWindows) {
+      if (!Platform.isWindows && !Platform.isIOS && !Platform.isAndroid) {
         await tmp.writeAsString('');
         try {
           await Process.run('chmod', ['600', tmp.path]);
@@ -337,8 +337,14 @@ class AppState {
       }
       await k.start();
       ComputerUnlock.keepPhonesCurrent(k);
+      if (Platform.isIOS) _keepLockTargets(k);
       kvm = k;
-      await _applyAutomation();
+      try {
+        await _applyAutomation();
+      } on Object catch (e, st) {
+        // Never worth losing the links over.
+        Health.instance.error('automation: $e', st);
+      }
       // Diagnostics for troubleshooting: kvm-status.json next to settings.
       final status = File('${_kvmFile.parent.path}/kvm-status.json');
       Timer.periodic(const Duration(seconds: 2), (_) async {
@@ -358,6 +364,51 @@ class AppState {
       kvm = null; // port taken (second instance)
       _kvm = null;
     }
+  }
+
+  /// iPhone: where each computer was last seen, for "Lås dator" when it
+  /// runs in the background without the app (ios/Runner/AppDelegate.swift
+  /// BackgroundLock reads this, and the keys from kvm.json).
+  void _keepLockTargets(KvmService k) {
+    final file = File('${_kvmFile.parent.path}/lock-targets.json');
+    final known = <String, List<String>>{};
+    try {
+      final j = jsonDecode(file.readAsStringSync()) as Map<String, dynamic>;
+      for (final t in (j['targets'] as List? ?? [])) {
+        final m = t as Map<String, dynamic>;
+        known[m['id'] as String] = (m['addrs'] as List).cast<String>();
+      }
+    } on Object {
+      // first time
+    }
+    var last = '';
+    void look() {
+      final targets = <Map<String, Object>>[];
+      for (final p in k.pairs.values) {
+        if (!const {'macos', 'windows', 'linux'}.contains(p.os)) continue;
+        final now = <String>{
+          ?k.peer(p.id).link?.remoteAddress.address,
+          ?discovery.peers[p.id]?.address.address,
+        };
+        // Newest first, a few kept (home network, Tailscale, cable).
+        final addrs = [...now, ...?known[p.id]]
+            .where((a) => !a.contains(':'))
+            .toSet()
+            .take(4)
+            .toList();
+        known[p.id] = addrs;
+        if (addrs.isNotEmpty) {
+          targets.add({'id': p.id, 'name': p.name, 'addrs': addrs});
+        }
+      }
+      final text = jsonEncode({'me': id, 'targets': targets});
+      if (text == last) return;
+      last = text;
+      unawaited(_writeAtomic(file, text));
+    }
+
+    look();
+    Timer.periodic(const Duration(seconds: 15), (_) => look());
   }
 
   void _saveKvm() {

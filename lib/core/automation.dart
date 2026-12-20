@@ -31,8 +31,13 @@ class Automation {
     final s = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     _server = s;
     await file.writeAsString(jsonEncode({'port': s.port, 'token': _token}));
-    if (!Platform.isWindows) {
-      await Process.run('chmod', ['600', file.path]);
+    // Phones keep each app's files to itself, and start no programs.
+    if (!Platform.isWindows && !Platform.isIOS && !Platform.isAndroid) {
+      try {
+        await Process.run('chmod', ['600', file.path]);
+      } on Object {
+        // best effort
+      }
     }
     s.listen((r) => unawaited(_handle(r)));
   }

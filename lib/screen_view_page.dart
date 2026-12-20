@@ -727,38 +727,45 @@ class _ScreenViewPageState extends State<ScreenViewPage> {
                   ),
                 ),
               ),
-            // Touch screens have no hover: a faint close button instead,
-            // bottom right (top left is where a Mac's menu is).
+            // Touch screens have no hover: a close button instead, bottom
+            // right (top left is where a Mac's menu is), clear of rounded
+            // corners and the home bar.
             if (widget.extend && _phone)
               Positioned(
-                bottom: 4,
-                right: 4,
-                child: Opacity(
-                  opacity: 0.35,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (peer.touchpad)
-                        IconButton(
-                          tooltip: _padOn
-                              ? 'Styrplatta (tryck för direkt pekning)'
-                              : 'Direkt pekning (tryck för styrplatta)',
-                          color: Colors.white,
-                          icon: Icon(
-                            _padOn ? Icons.mouse_outlined : Icons.touch_app,
+                bottom: 0,
+                right: 0,
+                child: SafeArea(
+                  child: Container(
+                    margin: const EdgeInsets.all(6),
+                    decoration: BoxDecoration(
+                      color: Colors.black54,
+                      borderRadius: BorderRadius.circular(24),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (peer.touchpad)
+                          IconButton(
+                            tooltip: _padOn
+                                ? 'Styrplatta (tryck för direkt pekning)'
+                                : 'Direkt pekning (tryck för styrplatta)',
+                            color: Colors.white,
+                            icon: Icon(
+                              _padOn ? Icons.mouse_outlined : Icons.touch_app,
+                            ),
+                            onPressed: () => setState(() {
+                              _pad.cancel();
+                              _padOn = !_padOn;
+                            }),
                           ),
-                          onPressed: () => setState(() {
-                            _pad.cancel();
-                            _padOn = !_padOn;
-                          }),
+                        IconButton(
+                          tooltip: 'Sluta vara skärm',
+                          color: Colors.white,
+                          icon: const Icon(Icons.close),
+                          onPressed: () => Navigator.of(context).maybePop(),
                         ),
-                      IconButton(
-                        tooltip: 'Sluta vara skärm',
-                        color: Colors.white,
-                        icon: const Icon(Icons.close),
-                        onPressed: () => Navigator.of(context).maybePop(),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),

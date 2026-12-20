@@ -109,8 +109,9 @@ class _HomePageState extends State<HomePage> {
     if (kvm != null) {
       _subs
         ..add(kvm.changes.listen((_) => _refresh()))
-        // A computer wants this device as its extra screen: show it.
-        ..add(kvm.extendRequests.listen(_openExtend));
+        // A computer wants this device as its extra screen: offer it, never
+        // open it unasked (the user taps every time).
+        ..add(kvm.extendRequests.listen(_offerExtend));
     }
     _subs
       ..add(app.messenger.changes.listen((_) => _refresh()))
@@ -182,6 +183,29 @@ class _HomePageState extends State<HomePage> {
   }
 
   String? _extendOpen;
+  final _extendOffered = <String, DateTime>{};
+
+  void _offerExtend(String peerId) {
+    if (_extendOpen != null || !mounted || ScreenViewPage.isOpen(peerId)) {
+      return;
+    }
+    // Asked on every reconnect: once in a while is enough.
+    final last = _extendOffered[peerId];
+    final now = DateTime.now();
+    if (last != null && now.difference(last).inMinutes < 10) return;
+    _extendOffered[peerId] = now;
+    final name = app.kvm?.pairs[peerId]?.name ?? 'Datorn';
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('$name kan använda den här telefonen som extra skärm.'),
+        duration: const Duration(seconds: 8),
+        action: SnackBarAction(
+          label: 'Visa',
+          onPressed: () => _openExtend(peerId),
+        ),
+      ),
+    );
+  }
 
   Future<void> _openExtend(String peerId) async {
     // Already some computer's screen: one at a time.

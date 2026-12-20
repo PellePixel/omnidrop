@@ -405,6 +405,24 @@ class AppState {
       if (text == last) return;
       last = text;
       unawaited(_writeAtomic(file, text));
+      unawaited(() async {
+        // For iOS Tweaks: the derived lock key only (it can lock, not
+        // connect or control). Empty when nothing is paired any more.
+        final share = <Map<String, Object>>[];
+        for (final t in targets) {
+          final key = k.pairs[t['id']]?.key;
+          if (key == null) continue;
+          share.add({...t, 'lk': base64Encode(await KvmService.lockKey(key))});
+        }
+        try {
+          await const MethodChannel('omnidrop/unlock').invokeMethod(
+            'lockShare',
+            {'json': jsonEncode({'me': id, 'targets': share})},
+          );
+        } on Object {
+          // no shared group (older build): only OmniDrop's own button
+        }
+      }());
     }
 
     look();

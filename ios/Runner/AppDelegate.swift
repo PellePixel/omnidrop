@@ -85,6 +85,9 @@ import UniformTypeIdentifiers
         } else {
           result("ingen delad mapp")
         }
+      case "leave":
+        PhoneUnlock.leave()
+        result(true)
       case "takeLock":
         result(PhoneUnlock.take("omnidrop-lock-request"))
       case "remove":
@@ -154,6 +157,17 @@ import UniformTypeIdentifiers
 /// ID (or the iPhone's code) and never leaving this iPhone; it answers that
 /// computer's sign-in screen with K, encrypted for that one request.
 enum PhoneUnlock {
+  /// To the Home Screen, as the Home button would (there's no public way
+  /// back to the app that was open before): after a gesture or link did
+  /// its work.
+  static func leave() {
+    DispatchQueue.main.async {
+      guard UIApplication.shared.applicationState == .active else { return }
+      UIControl().sendAction(
+        NSSelectorFromString("suspend"), to: UIApplication.shared, for: nil)
+    }
+  }
+
   private static let service = "se.omnidrop.unlock"
   private static let defaults = UserDefaults.standard
   private static func metaKey(_ pc: String) -> String { "omnidrop-unlock.\(pc)" }

@@ -30,6 +30,9 @@ enum OmniDropLink {
       // links if there was nobody to send to.
       if BackgroundLock.lockAll().isEmpty {
         UserDefaults.standard.set(Date(), forKey: "omnidrop-lock-request")
+      } else {
+        // Sent: away again, the app was only the way there.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { PhoneUnlock.leave() }
       }
     default: return
     }

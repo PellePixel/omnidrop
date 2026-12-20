@@ -91,6 +91,10 @@ class PhoneUnlock {
     }
     if (!asked) return;
     _waking = true;
+    // Started by a gesture or link: go away again once Face ID is done, or
+    // after a while if no computer asks.
+    _leaveAfter = true;
+    _leaveLater(const Duration(seconds: 25));
     try {
       final pcs = [
         for (final e in await _ch.invokeListMethod<Map>('list') ?? <Map>[])
@@ -124,6 +128,20 @@ class PhoneUnlock {
 
   static bool _listening = false;
   static RawDatagramSocket? _sock;
+  static bool _leaveAfter = false;
+  static Timer? _leaveTimer;
+
+  /// Back out of the app (to the Home Screen: iOS has no way back to the
+  /// app before) once nothing is asking any more.
+  static void _leaveLater(Duration after) {
+    if (!_leaveAfter) return;
+    _leaveTimer?.cancel();
+    _leaveTimer = Timer(after, () {
+      if (_asking.isNotEmpty || !_leaveAfter) return;
+      _leaveAfter = false;
+      unawaited(_ch.invokeMethod<void>('leave').catchError((_) {}));
+    });
+  }
 
   /// Answers by request (the computer asks again every few seconds, and
   /// must not get a new Face ID prompt for each).
@@ -173,6 +191,7 @@ class PhoneUnlock {
       return;
     }
     if (!_asking.add(n)) return;
+    _leaveTimer?.cancel();
     try {
       final reply = await _ch.invokeMethod<String>('answer', {'request': text});
       if (reply == null) return;
@@ -183,6 +202,8 @@ class PhoneUnlock {
       // not answered: the computer gives up by itself
     } finally {
       _asking.remove(n);
+      // A moment for another computer's question (one Face ID each).
+      _leaveLater(const Duration(milliseconds: 1500));
     }
   }
 

@@ -415,12 +415,13 @@ class AppState {
           share.add({...t, 'lk': base64Encode(await KvmService.lockKey(key))});
         }
         try {
-          await const MethodChannel('omnidrop/unlock').invokeMethod(
+          final r = await const MethodChannel('omnidrop/unlock').invokeMethod(
             'lockShare',
             {'json': jsonEncode({'me': id, 'targets': share})},
           );
-        } on Object {
-          // no shared group (older build): only OmniDrop's own button
+          if (r != true) Health.instance.error('lock-share.json: $r', StackTrace.current);
+        } on Object catch (e) {
+          Health.instance.error('lock-share.json: $e', StackTrace.current);
         }
       }());
     }

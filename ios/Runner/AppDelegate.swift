@@ -75,10 +75,15 @@ import UniformTypeIdentifiers
           let text = a["json"] as? String
         {
           let f = dir.appendingPathComponent("lock-share.json")
-          try? Data(text.utf8).write(to: f, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-          result(true)
+          do {
+            try Data(text.utf8).write(
+              to: f, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            result(true)
+          } catch {
+            result("\(error)")
+          }
         } else {
-          result(false)
+          result("ingen delad mapp")
         }
       case "takeLock":
         result(PhoneUnlock.take("omnidrop-lock-request"))
